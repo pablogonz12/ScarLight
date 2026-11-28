@@ -565,6 +565,80 @@ struct Lanes {
     since: Option<std::time::Instant>,
 }
 
+#[cfg(feature = "diagnostics")]
+mod stats {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+    use victory_gpu::stream_stats::Histogram;
+
+    pub static ENQ: AtomicU64 = AtomicU64::new(0);
+    pub static DONE: AtomicU64 = AtomicU64::new(0);
+    pub static SUBMITS: AtomicU64 = AtomicU64::new(0);
+    pub static DEPTH: AtomicU64 = AtomicU64::new(0);
+    static MAX_DEPTH: AtomicU64 = AtomicU64::new(0);
+    static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+    static OUT_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static PAGE_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static PAGE_MS: AtomicU64 = AtomicU64::new(0);
+    pub static WAIT: Histogram = Histogram::new();
+    static READ: Histogram = Histogram::new();
+    pub static PUBLISH: Histogram = Histogram::new();
+    pub static TOTAL: Histogram = Histogram::new();
+
+    pub fn enqueue() {
+        static START: OnceLock<()> = OnceLock::new();
+        START.get_or_init(|| {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(5));
+                report();
+            });
+        });
+        ENQ.fetch_add(1, Ordering::Relaxed);
+        let depth = DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
+        MAX_DEPTH.fetch_max(depth, Ordering::Relaxed);
+    }
+
+    pub fn read_done(job: &Job, done: Instant, result: &Result<(), HRESULT>, lanes: &mut Lanes) {
+        DEPTH.fetch_sub(1, Ordering::Relaxed);
+        DONE.fetch_add(1, Ordering::Relaxed);
+        if result.is_ok() {
+            READ_BYTES.fetch_add(job.request.source_size as u64, Ordering::Relaxed);
+            OUT_BYTES.fetch_add(job.request.destination_size as u64, Ordering::Relaxed);
+        }
+        if let Some(submitted) = job.note.submitted {
+            READ.record(done.duration_since(submitted).as_millis() as u64);
+        }
+        if let Some(lane) = lanes.lanes.get_mut(&job.lane) {
+            if !lane.closed {
+                lane.completed.insert(job.seq, (job.note, done));
+            }
+        }
+    }
+
+    fn report() {
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let enq = take(&ENQ);
+        let done = take(&DONE);
+        let submits = take(&SUBMITS);
+        let read = take(&READ_BYTES) as f64 / 1_000_000.0;
+        let out = take(&OUT_BYTES) as f64 / 1_000_000.0;
+        let depth = DEPTH.load(Ordering::Relaxed);
+        let max = MAX_DEPTH.swap(depth, Ordering::Relaxed).max(depth);
+        let wait = WAIT.take();
+        let read_ms = READ.take();
+        let publish = PUBLISH.take();
+        let total = TOTAL.take();
+        let page_waits = take(&PAGE_WAITS);
+        let page_ms = take(&PAGE_MS);
+        if enq != 0 || done != 0 {
+            tracing::info!("stream: enq={enq} done={done} submits={submits} read_mb={read:.1} out_mb={out:.1} depth={depth}/{max} wait_submit_ms={}/{}/{} read_ms={}/{}/{} publish_wait_ms={}/{}/{} total_ms={}/{}/{} pagelist_waits={page_waits}/{page_ms}",
+                wait.0, wait.1, wait.2, read_ms.0, read_ms.1, read_ms.2,
+                publish.0, publish.1, publish.2, total.0, total.1, total.2);
+        }
+    }
+}
+
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
@@ -579,6 +653,8 @@ struct Lane {
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    #[cfg(feature = "diagnostics")]
+    completed: BTreeMap<u64, (Note, std::time::Instant)>,
     closed: bool,
 }
 
@@ -784,6 +860,8 @@ fn work(scheduler: &'static Scheduler) {
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
+        #[cfg(feature = "diagnostics")]
+        let read_done = std::time::Instant::now();
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -791,6 +869,8 @@ fn work(scheduler: &'static Scheduler) {
             traced.end(&job, &result);
         }
         lanes = scheduler.lock();
+        #[cfg(feature = "diagnostics")]
+        stats::read_done(&job, read_done, &result, &mut lanes);
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
@@ -883,6 +963,8 @@ impl Lanes {
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
     fn submit(&mut self, id: u64, early: bool) {
+        #[cfg(feature = "diagnostics")]
+        stats::SUBMITS.fetch_add(1, Ordering::Relaxed);
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -908,6 +990,10 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    #[cfg(feature = "diagnostics")]
+                    if let (Some(enqueued), Some(submitted)) = (read.note.enqueued, read.note.submitted) {
+                        stats::WAIT.record(submitted.duration_since(enqueued).as_millis() as u64);
+                    }
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
@@ -928,6 +1014,8 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            #[cfg(feature = "diagnostics")]
+            completed: BTreeMap::new(),
             closed: false,
         }
     }
@@ -959,6 +1047,18 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            {
+                let later = self.completed.split_off(&seq);
+                let completed = std::mem::replace(&mut self.completed, later);
+                let published = std::time::Instant::now();
+                for (_, (note, done)) in completed {
+                    stats::PUBLISH.record(published.duration_since(done).as_millis() as u64);
+                    if let Some(enqueued) = note.enqueued {
+                        stats::TOTAL.record(published.duration_since(enqueued).as_millis() as u64);
+                    }
+                }
+            }
         }
     }
 }
@@ -986,6 +1086,11 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    #[cfg(feature = "diagnostics")]
+    stats::DEPTH.fetch_sub(
+        (lane.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count() + lane.reads.len()) as u64,
+        Ordering::Relaxed,
+    );
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
@@ -1072,6 +1177,10 @@ struct Note {
 
 impl Note {
     fn enqueued(request: &Request) -> Note {
+        #[cfg(feature = "diagnostics")]
+        if trace() == 0 {
+            return Note { enqueued: Some(std::time::Instant::now()), ..Note::default() };
+        }
         match trace() {
             0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
@@ -1085,7 +1194,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if cfg!(feature = "diagnostics") || trace() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -1340,6 +1449,10 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    if matches!(&command, Command::Read(_)) {
+        stats::enqueue();
+    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
@@ -1761,6 +1874,11 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = read_list(list, offset, len);
         known = super::xmem::pages_known(&pages, offset, len);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        stats::PAGE_WAITS.fetch_add(1, Ordering::Relaxed);
+        stats::PAGE_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
     tracing::warn!(
         ms = started.elapsed().as_millis() as u64,
