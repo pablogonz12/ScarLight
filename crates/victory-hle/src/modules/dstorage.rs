@@ -2569,6 +2569,118 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_load_measurement() {
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::time::{Duration, Instant};
+
+        fn run(batches: usize, chained: bool) {
+            const N: usize = 1700;
+            let mut lanes = lanes(STAGING);
+            lanes.lanes.insert(0, Lane::new(0, u16::MAX));
+            let shared = Arc::new((Mutex::new(lanes), Condvar::new()));
+            let barrier = Arc::new(Barrier::new(25));
+            let stop = AtomicBool::new(false);
+            let start = Instant::now();
+            let finished: Vec<_> = (0..batches).map(|_| AtomicUsize::new(0)).collect();
+            let released: Vec<_> = (0..batches).map(|_| AtomicU64::new(0)).collect();
+            let latency: Vec<_> = (0..batches).map(|_| AtomicU64::new(0)).collect();
+            let first_pick = AtomicU64::new(0);
+            let active = AtomicUsize::new(0);
+            let max_active = AtomicUsize::new(0);
+            let sleep_us = AtomicU64::new(0);
+            let mut holds = Vec::new();
+            let mut enqueues = Vec::new();
+            let pickers: Vec<_> = (0..10_000).map(|_| AtomicU64::new(0)).collect();
+            std::thread::scope(|scope| {
+                for worker in 0..24 {
+                    let shared = Arc::clone(&shared);
+                    let barrier = Arc::clone(&barrier);
+                    let (finished, latency, stop, first_pick, active, max_active, sleep_us) =
+                        (&finished, &latency, &stop, &first_pick, &active, &max_active, &sleep_us);
+                    let pickers = &pickers;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        loop {
+                            let mut l = shared.0.lock().unwrap();
+                            let job = loop {
+                                if let Some(job) = l.start() { break job; }
+                                if stop.load(Ordering::Relaxed) { return; }
+                                l = shared.1.wait(l).unwrap();
+                            };
+                            let pick = start.elapsed().as_micros() as u64 + 1;
+                            if let Some(bucket) = pickers.get((pick / 1000) as usize) {
+                                bucket.fetch_or(1 << worker, Ordering::Relaxed);
+                            }
+                            let _ = first_pick.compare_exchange(0, pick, Ordering::Relaxed, Ordering::Relaxed);
+                            if chained { shared.1.notify_one(); }
+                            drop(l);
+                            let n = active.fetch_add(1, Ordering::Relaxed) + 1;
+                            max_active.fetch_max(n, Ordering::Relaxed);
+                            let before = Instant::now();
+                            let delay = if batches > 1 && job.seq % 100 == 0 { 50 } else { 1 };
+                            std::thread::sleep(Duration::from_millis(delay));
+                            sleep_us.fetch_add(before.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            active.fetch_sub(1, Ordering::Relaxed);
+                            let mut l = shared.0.lock().unwrap();
+                            l.finish(&job, Ok(()));
+                            let batch = job.seq as usize / N;
+                            if finished[batch].fetch_add(1, Ordering::AcqRel) + 1 == N {
+                                latency[batch].store(start.elapsed().as_micros() as u64 + 1, Ordering::Release);
+                                shared.1.notify_all();
+                            }
+                            drop(l);
+                        }
+                    });
+                }
+                barrier.wait();
+                for batch in 0..batches {
+                    if batch > 0 {
+                        let due = start + Duration::from_micros(
+                            released[0].load(Ordering::Acquire) + 25_000 * batch as u64,
+                        );
+                        if let Some(wait) = due.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
+                    }
+                    let mut l = shared.0.lock().unwrap();
+                    let enqueue_start = Instant::now();
+                    for _ in 0..N { read(&mut l, 0, 0, 80_000); }
+                    enqueues.push(enqueue_start.elapsed().as_micros());
+                    let began = Instant::now();
+                    l.submit(0, false);
+                    holds.push(began.elapsed().as_micros());
+                    released[batch].store(start.elapsed().as_micros() as u64 + 1, Ordering::Release);
+                    if chained { shared.1.notify_one(); } else { shared.1.notify_all(); }
+                }
+                let mut l = shared.0.lock().unwrap();
+                while finished.iter().any(|n| n.load(Ordering::Acquire) != N) {
+                    l = shared.1.wait(l).unwrap();
+                }
+                stop.store(true, Ordering::Relaxed);
+                shared.1.notify_all();
+            });
+            let total = start.elapsed().as_millis();
+            let mut published = 0;
+            let mut times: Vec<_> = latency.iter().zip(&released).map(|(done, release)| {
+                published = published.max(done.load(Ordering::Acquire));
+                published.saturating_sub(release.load(Ordering::Acquire))
+            }).collect();
+            times.sort_unstable();
+            let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+            let first = first_pick.load(Ordering::Relaxed).saturating_sub(released[0].load(Ordering::Relaxed));
+            println!("batches={batches} wake={} total_ms={total} batch_p95_us={p95} hold_avg_us={} hold_max_us={} enqueue_avg_us={} first_pick_us={first} max_active={} avg_sleep_us={} pickers_first_20ms={:?}",
+                if chained { "chain" } else { "all" }, holds.iter().sum::<u128>() / batches as u128,
+                holds.iter().max().unwrap(), enqueues.iter().sum::<u128>() / batches as u128,
+                max_active.load(Ordering::Relaxed), sleep_us.load(Ordering::Relaxed) / (batches * N) as u64,
+                pickers.iter().skip((released[0].load(Ordering::Relaxed) / 1000) as usize)
+                    .take(20).map(|b| b.load(Ordering::Relaxed).count_ones()).collect::<Vec<_>>());
+        }
+        run(1, false);
+        run(1, true);
+        run(30, false);
+        run(30, true);
+    }
+
+    #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 4096));
