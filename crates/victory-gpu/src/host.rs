@@ -2800,6 +2800,7 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    handed: std::time::Instant,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
@@ -2815,6 +2816,8 @@ struct Sent {
 /// what is to be done once it has run.
 struct Flight {
     number: u64,
+    handed: std::time::Instant,
+    list_count: usize,
     /// The value signalled on the host's fence behind it.
     fence: u64,
     lists: Vec<crate::list::Detached>,
@@ -2838,6 +2841,8 @@ enum Late {
 
 struct Line {
     line: Vec<Late>,
+    /// Completed flights are counted while the relay already holds this lock.
+    flight_times: Option<FlightTimes>,
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
@@ -2868,6 +2873,7 @@ unsafe impl Send for Line {}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
+    flight_times: None,
     written: Vec::new(),
     lists: 0,
     target: 0,
@@ -2906,6 +2912,7 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+static LATE_WAIT_MAX: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
@@ -3568,6 +3575,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    LATE_WAIT_MAX[why.min(10)].fetch_max(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
@@ -3633,6 +3641,15 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                // The fence query above is the first time this thread sees
+                // these completions; queueing and observation delay are included.
+                let seen = std::time::Instant::now();
+                for item in &items {
+                    if let Late::Run(flight) = item {
+                        line.flight_times.get_or_insert_with(FlightTimes::default)
+                            .add(seen.saturating_duration_since(flight.handed), flight.list_count);
+                    }
+                }
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -3812,6 +3829,8 @@ fn late_line(frames: f64) {
             w[WHY_WRITES],
             w[WHY_FENCE],
         );
+        let m = LATE_WAIT_MAX.each_ref().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0);
+        tracing::info!("{}", WaitMax(m));
     }
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -5442,6 +5461,8 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number: sent.number,
+                handed: sent.handed,
+                list_count: order.len(),
                 fence: *target,
                 lists,
                 order,
@@ -5497,6 +5518,8 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number,
+                handed: sent.handed,
+                list_count: 1,
                 fence: *target,
                 lists: Vec::new(),
                 order: Vec::new(),
@@ -5583,6 +5606,7 @@ impl Host {
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+                LATE_WAIT_MAX[why.min(10)].fetch_max(gpu.as_micros() as u64, Ordering::Relaxed);
                 SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -5993,6 +6017,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let handed = std::time::Instant::now();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6024,6 +6049,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                handed,
                 card,
                 back,
                 own,
@@ -9361,6 +9387,49 @@ impl std::fmt::Display for FrameTimes {
     }
 }
 
+#[derive(Default)]
+struct FlightTimes {
+    times: FrameTimes,
+    slowest_lists: usize,
+}
+
+impl FlightTimes {
+    fn add(&mut self, duration: std::time::Duration, lists: usize) {
+        if self.times.count == 0 || duration.as_micros() > u128::from(self.times.max) {
+            self.slowest_lists = lists;
+        }
+        self.times.add(duration);
+    }
+}
+
+impl std::fmt::Display for FlightTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "relay flight times, handed to completion seen: {} flights, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; slowest: {} lists, draws and dispatches unknown (percentiles rounded up)",
+            self.times.count,
+            self.times.percentile(50),
+            self.times.percentile(99),
+            self.times.max as f64 / 1000.0,
+            self.slowest_lists
+        )
+    }
+}
+
+struct WaitMax([f64; 11]);
+
+impl std::fmt::Display for WaitMax {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let w = &self.0;
+        write!(
+            f,
+            "longest settle waits, ms: synchronous/present {:.2}, card done {:.2}, memory value {:.2}, changed under writes {:.2}, memory read {:.2}, our step {:.2}, lists in air {:.2}, bottom-of-pipe writes {:.2}, fence {:.2}",
+            w[WHY_SYNC], w[WHY_CARD_DONE], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ],
+            w[WHY_RUN], w[WHY_MOST], w[WHY_WRITES], w[WHY_FENCE]
+        )
+    }
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -9671,6 +9740,10 @@ impl Meter {
                 );
                 if let Some(frame_times) = frame_times {
                     tracing::info!("{frame_times}");
+                    if relay() {
+                        let flight_times = line().flight_times.take().unwrap_or_default();
+                        tracing::info!("{flight_times}");
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -9731,7 +9804,7 @@ impl Meter {
 
 #[cfg(test)]
 mod frame_times_tests {
-    use super::FrameTimes;
+    use super::{FlightTimes, FrameTimes, WaitMax, WHY_READ};
     use std::time::Duration;
 
     #[test]
@@ -9755,6 +9828,21 @@ mod frame_times_tests {
         assert_eq!(times.count, 0);
         times.add(Duration::from_micros(50_001));
         assert_eq!(times.over, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn flight_and_wait_lines() {
+        let mut flights = FlightTimes::default();
+        flights.add(Duration::from_millis(20), 2);
+        flights.add(Duration::from_millis(2000), 7);
+        flights.add(Duration::from_millis(40), 3);
+        assert_eq!(flights.slowest_lists, 7);
+        assert_eq!(flights.times.count, 3);
+        assert!(flights.times.percentile(99) <= flights.times.max as f64 / 1000.0);
+        println!("{flights}");
+        let mut waits = [0.0; 11];
+        waits[WHY_READ] = 13000.0;
+        println!("{}", WaitMax(waits));
     }
 }
 
