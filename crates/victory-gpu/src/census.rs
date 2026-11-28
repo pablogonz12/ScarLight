@@ -382,21 +382,43 @@ mod tests {
 
     #[test]
     fn guarded_pages_count_each_touch_once_and_let_it_go_on() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-        // SAFETY: fresh pages of our own, freed at the end.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
-        if base / PAGE + 4 > PAGES {
-            // SAFETY: as above.
-            unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
-            return;
+        use windows_sys::Win32::System::{
+            Diagnostics::Debug::{AddVectoredExceptionHandler, RemoveVectoredExceptionHandler},
+            Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree},
+        };
+        struct Fixture {
+            allocation: usize,
+            handler: *mut std::ffi::c_void,
         }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                owned().write().unwrap().remove(self.allocation + PAGE, self.allocation + 5 * PAGE);
+                // SAFETY: the handler and allocation belong to this fixture.
+                unsafe {
+                    if !self.handler.is_null() {
+                        RemoveVectoredExceptionHandler(self.handler);
+                    }
+                    VirtualFree(self.allocation as _, 0, MEM_RELEASE);
+                }
+            }
+        }
+        // Test interior heap pages. On Wine the allocation can begin
+        // exactly at this thread's stack upper limit; raw VirtualProtect +
+        // vectored handling shows a guard there can clear without delivery.
+        // The leading page separates the tested pages from that boundary.
+        // SAFETY: fresh pages of our own, freed by the fixture.
+        let allocation = unsafe { VirtualAlloc(std::ptr::null(), 5 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(allocation, 0);
+        let mut fixture = Fixture { allocation, handler: std::ptr::null_mut() };
+        let base = allocation + PAGE;
+        assert!(base / PAGE + 4 <= PAGES, "fixture must lie inside the census range");
         // SAFETY: inside the pages.
         unsafe { (base as *mut u8).write_volatile(7) };
         // Pages 0-2 are the ranges' (page 2 only in part); page 3 is not.
         owned().write().unwrap().add(base, base + 2 * PAGE + 100);
-        // SAFETY: a handler that lives forever.
-        unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(on_guard)) };
+        // SAFETY: the handler outlives its registration.
+        fixture.handler = unsafe { AddVectoredExceptionHandler(1, Some(on_guard)) };
+        assert!(!fixture.handler.is_null());
         let before: Vec<u64> = COUNT.iter().map(|c| c.load(Relaxed)).collect();
         assert_eq!(guard_run(base / PAGE, base / PAGE + 3), 3);
         // SAFETY: inside the pages; each access faults once at most.
@@ -416,8 +438,5 @@ mod tests {
         // SAFETY: as above.
         unsafe { ((base + 2 * PAGE + 200) as *const u8).read_volatile() };
         assert_eq!(COUNT[EDGE].load(Relaxed) - after[EDGE], 1);
-        owned().write().unwrap().remove(base, base + 4 * PAGE);
-        // SAFETY: as above.
-        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
     }
 }
