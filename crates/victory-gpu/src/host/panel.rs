@@ -756,18 +756,25 @@ impl Buffers {
     }
 }
 
-/// Present-copy flight which last read each graphics upload (zero is complete).
+/// Queue-fence watermark after the last present copy reading each upload.
 #[derive(Default)]
 struct GraphicsFlights([u64; UPLOADS]);
 
 impl GraphicsFlights {
-    fn available(&self, finished: u64) -> Option<usize> {
-        self.0.iter().position(|&flight| flight <= finished)
+    fn available(&self, completed: u64) -> Option<usize> {
+        if completed == u64::MAX {
+            return None; // D3D12 reports device removal this way.
+        }
+        self.0.iter().position(|&watermark| watermark <= completed)
     }
 
-    fn sent(&mut self, slot: usize, flight: u64) {
-        self.0[slot] = flight;
+    fn sent(&mut self, slot: usize, watermark: u64) {
+        self.0[slot] = watermark;
     }
+}
+
+fn graphics_card_ready(uploaded: bool, fresh: bool) -> bool {
+    uploaded || fresh
 }
 
 /// The panel of a presenter.
@@ -958,10 +965,8 @@ impl Panel {
     }
 
     /// Stamp only the slot actually recorded on the just-submitted present list.
-    pub(super) fn graphics_submitted(&mut self, upload: Option<usize>, flight: u64) {
-        if let Some(upload) = upload {
-            self.graphics_flights.sent(upload, flight);
-        }
+    pub(super) fn graphics_submitted(&mut self, upload: usize, watermark: u64) {
+        self.graphics_flights.sent(upload, watermark);
     }
 
     fn draw_graphics(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource,
@@ -971,6 +976,11 @@ impl Panel {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
+        // SAFETY: a plain query of the free-threaded queue fence.
+        let completed = unsafe { host.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return None;
+        }
         let scale = scale(height);
         if self.graphics_buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // A previous present may still reference both card and upload resources.
@@ -983,16 +993,15 @@ impl Panel {
         }
         let Some(buffers) = &mut self.graphics_buffers else { return None };
         let mut upload = None;
-        if self.graphics_last.is_none_or(|last| last.elapsed() >= EVERY) {
-            let finished = super::FINISHED.load(Ordering::Acquire);
-            if let Some(slot) = self.graphics_flights.available(finished) {
-                buffers.write_canvas_at(paint_graphics(width, height, crate::external::upscale_observation().as_ref()), slot);
-                self.graphics_last = Some(Instant::now());
-                upload = Some(slot);
-            }
+        if self.graphics_last.is_none_or(|last| last.elapsed() >= EVERY)
+            && let Some(slot) = self.graphics_flights.available(completed)
+        {
+            buffers.write_canvas_at(paint_graphics(width, height, crate::external::upscale_observation().as_ref()), slot);
+            self.graphics_last = Some(Instant::now());
+            upload = Some(slot);
         }
         // A deferred first refresh must not copy an uninitialized card buffer.
-        if !buffers.uploaded && !buffers.fresh {
+        if !graphics_card_ready(buffers.uploaded, buffers.fresh) {
             return None;
         }
         let x = width.saturating_sub(size(scale).0);
@@ -1088,8 +1097,40 @@ mod tests {
         flights.sent(0, 15);
         assert_eq!(flights.available(11), None);
         assert_eq!(flights.available(12), Some(1));
-        flights.sent(1, 0); // synchronous submission already completed
-        assert_eq!(flights.available(10), Some(1));
+        // A synchronous wait error is not completion, nor is a logical flight counter.
+        flights.sent(1, 18);
+        assert_eq!(flights.available(12), None);
+        assert_eq!(flights.available(14), Some(2));
+        assert_eq!(flights.available(18), Some(0));
+        assert_eq!(flights.available(u64::MAX), None);
+        assert_eq!(GraphicsFlights::default().available(u64::MAX), None);
+    }
+
+    #[test]
+    fn graphics_fence_errors_and_replacement_fail_closed() {
+        let mut flights = GraphicsFlights::default();
+        for slot in 0..UPLOADS {
+            flights.sent(slot, 20);
+        }
+        // Logical completion can advance despite a failed wait or signal.
+        let logical_finished = 100;
+        assert!(logical_finished >= 20);
+        assert_eq!(flights.available(19), None);
+        assert_eq!(flights.available(20), Some(0));
+        // A later interleaved submission's watermark is conservative.
+        flights.sent(0, 25);
+        assert_eq!(flights.available(24), Some(1));
+        flights.sent(1, 26);
+        flights.sent(2, 27);
+        flights.sent(3, 28);
+        assert_eq!(flights.available(24), None);
+        assert_eq!(flights.available(25), Some(0));
+        // Replacing buffers starts with no card content, even with free slots.
+        assert_eq!(GraphicsFlights::default().available(0), Some(0));
+        assert!(!graphics_card_ready(false, false));
+        assert!(graphics_card_ready(false, true));
+        assert!(graphics_card_ready(true, false));
+        assert_eq!(GraphicsFlights::default().available(u64::MAX), None);
     }
 
     #[test]

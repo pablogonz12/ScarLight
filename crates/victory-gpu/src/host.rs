@@ -6506,7 +6506,8 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            // The graphics-list interface inherits this base; unlike QueryInterface it cannot drop a list.
+            lists.push(Some(<&ID3D12CommandList>::from(&*list.list).clone()));
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -10803,9 +10804,12 @@ impl Host {
                     0
                 }
             };
-            // The presenter lock covers both recording the upload and stamping
-            // its actual submission, before another present can reuse a slot.
-            p.panel.graphics_submitted(graphics_upload, flown);
+            if let Some(upload) = graphics_upload {
+                // The presenter lock spans recording and stamping. A later queue
+                // submission may interleave; its watermark is conservative.
+                let watermark = *self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                p.panel.graphics_submitted(upload, watermark);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
