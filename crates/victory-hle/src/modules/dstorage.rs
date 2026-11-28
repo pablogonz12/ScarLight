@@ -681,10 +681,10 @@ mod stats {
         if let Some(submitted) = job.note.submitted {
             READ.record(done.duration_since(submitted).as_millis() as u64);
         }
-        if let Some(lane) = lanes.lanes.get_mut(&job.lane) {
-            if !lane.closed {
-                lane.completed.insert(job.seq, (job.note, done));
-            }
+        if let Some(lane) = lanes.lanes.get_mut(&job.lane)
+            && !lane.closed
+        {
+            lane.completed.insert(job.seq, (job.note, done));
         }
     }
 
@@ -1061,12 +1061,11 @@ impl Lanes {
         self.staged -= job.staging;
         #[cfg(feature = "diagnostics")]
         for lane in self.lanes.values_mut() {
-            if let Some((_, read)) = lane.reads.front_mut() {
-                if self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging {
-                    if let Some(since) = read.note.staging_since.take() {
-                        read.note.staging_ns += since.elapsed().as_nanos() as u64;
-                    }
-                }
+            if let Some((_, read)) = lane.reads.front_mut()
+                && (self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging)
+                && let Some(since) = read.note.staging_since.take()
+            {
+                read.note.staging_ns += since.elapsed().as_nanos() as u64;
             }
         }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
