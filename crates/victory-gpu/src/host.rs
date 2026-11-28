@@ -296,7 +296,11 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut submit_us = 0u64;
     let mut fence_us = 0u64;
     let lock_started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let lock_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedLock);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    drop(lock_timeline);
     mutex_us += lock_started.elapsed().as_micros() as u64;
     while state.epoch.pending {
         let wait_started = std::time::Instant::now();
@@ -307,6 +311,8 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         drop(state);
     } else {
     let submit_started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let probe_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedProbe);
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if state.aside.is_none() {
@@ -362,17 +368,27 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         let event = a.event;
         state.epoch.covered = covered;
         submit_us += submit_started.elapsed().as_micros() as u64;
+        #[cfg(feature = "diagnostics")]
+        drop(probe_timeline);
         // Only the submitting thread owns the auto-reset event.
         if shared {
             state.epoch.pending = true;
             drop(state);
             let fence_started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let fence_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedFence);
             let result = if fence.GetCompletedValue() < value {
                 fence.SetEventOnCompletion(value, event).map(|()| { WaitForSingleObject(event, INFINITE); })
             } else { Ok(()) };
+            #[cfg(feature = "diagnostics")]
+            drop(fence_timeline);
             fence_us += fence_started.elapsed().as_micros() as u64;
             let lock_started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let lock_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedLock);
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            drop(lock_timeline);
             mutex_us += lock_started.elapsed().as_micros() as u64;
             if result.is_ok() {
                 state.epoch.completed = state.epoch.covered;
@@ -383,10 +399,14 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         } else {
             // Preserve the original path: hold the mutex for the whole wait.
             let fence_started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let fence_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedFence);
             if fence.GetCompletedValue() < value {
                 fence.SetEventOnCompletion(value, event)?;
                 WaitForSingleObject(event, INFINITE);
             }
+            #[cfg(feature = "diagnostics")]
+            drop(fence_timeline);
             fence_us += fence_started.elapsed().as_micros() as u64;
             drop(state);
         }
@@ -3878,6 +3898,10 @@ fn relay_worker() {
                 let seen = std::time::Instant::now();
                 for item in &items {
                     if let Late::Run(flight) = item {
+                        #[cfg(feature = "diagnostics")]
+                        crate::event_timeline::point_at(crate::event_timeline::Stage::RelaySeen, seen);
+                        #[cfg(feature = "diagnostics")]
+                        crate::event_timeline::interval(crate::event_timeline::Stage::RelayFlightObserved, flight.handed, seen);
                         line.flight_times.get_or_insert_with(FlightTimes::default)
                             .add(seen.saturating_duration_since(flight.handed), flight.list_count);
                     }
@@ -5239,18 +5263,24 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
+                    #[cfg(feature = "diagnostics")]
+                    crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    let _wait_result = WaitForSingleObject(event, INFINITE);
+                    #[cfg(feature = "diagnostics")]
+                    if _wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 { crate::event_timeline::point(crate::event_timeline::Stage::CopyFenceSeen); }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5260,7 +5290,9 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                let _wait_result = WaitForSingleObject(event, INFINITE);
+                #[cfg(feature = "diagnostics")]
+                if _wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 { crate::event_timeline::point(crate::event_timeline::Stage::CopyFenceSeen); }
                 Ok(after)
             })()
         };
@@ -5559,13 +5591,17 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    let _wait_result = WaitForSingleObject(self.event, INFINITE);
+                    #[cfg(feature = "diagnostics")]
+                    if _wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 { crate::event_timeline::point(crate::event_timeline::Stage::CopyFenceSeen); }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6261,6 +6297,8 @@ impl Host {
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             let handed = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            crate::event_timeline::point_at(crate::event_timeline::Stage::RelayHandoff, handed);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -9785,6 +9823,8 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::event_timeline::present(now, self.last_frame);
         if let Some(last) = self.last_frame.replace(now) {
             self.frame_times.add(now.duration_since(last));
         }

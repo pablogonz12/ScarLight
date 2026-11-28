@@ -177,6 +177,8 @@ pub(super) unsafe fn send(
                 at += bytes.next_multiple_of(256);
             }
             slot.list.Close()?;
+            #[cfg(feature = "diagnostics")]
+            crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
             q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
             q.sent += 1;
             q.queue.Signal(&q.fence, q.sent)?;

@@ -71,6 +71,7 @@ mod counters {
     }
 
     pub(in crate::pipeline::make) fn queued() {
+        crate::event_timeline::point(crate::event_timeline::Stage::PipelineQueued);
         start_reporter();
         QUEUED.fetch_add(1, Ordering::Relaxed);
     }
@@ -85,6 +86,7 @@ mod counters {
     }
 
     pub(in crate::pipeline::make) fn finished(key: &str, kind: &str, origin: &str, queue: Option<Duration>, build: Duration, total: Option<Duration>) {
+        crate::event_timeline::point(crate::event_timeline::Stage::PipelineFinished);
         start_reporter();
         FINISHED.fetch_add(1, Ordering::Relaxed);
         if let Some(total) = total {

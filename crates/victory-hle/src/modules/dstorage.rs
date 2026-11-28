@@ -668,6 +668,7 @@ mod stats {
     }
 
     pub fn batch_published(status: &Status, start: Option<Instant>, now: Instant) {
+        victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StoragePublish);
         if let Some(start) = start {
             BATCH.record(now.duration_since(start));
         }
@@ -787,6 +788,8 @@ mod stats {
     }
 
     pub fn read_done(job: &Job, done: Instant, result: &Result<(), HRESULT>, lanes: &mut Lanes) {
+        victory_gpu::event_timeline::point_at(victory_gpu::event_timeline::Stage::StorageDone, done);
+        if let Some(submitted) = job.note.submitted { victory_gpu::event_timeline::interval(victory_gpu::event_timeline::Stage::StorageWork, submitted, done); }
         DEPTH.fetch_sub(1, Ordering::Relaxed);
         DONE.fetch_add(1, Ordering::Relaxed);
         if result.is_ok() {
@@ -1251,9 +1254,14 @@ impl Lanes {
                     if let (Some(inserted), Some(called)) = (read.note.inserted, called) {
                         stats::UNSUBMITTED.record(called.saturating_duration_since(inserted));
                     }
+                    #[cfg(feature = "diagnostics")]
+                    victory_gpu::event_timeline::end_token(read.note.hold.take(), called.unwrap_or_else(std::time::Instant::now));
                     read.note.submitted(&read.request, early);
                     #[cfg(feature = "diagnostics")]
+                    victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StorageSubmit);
+                    #[cfg(feature = "diagnostics")]
                     if let (Some(enqueued), Some(submitted)) = (read.note.enqueued, read.note.submitted) {
+                        victory_gpu::event_timeline::interval(victory_gpu::event_timeline::Stage::StorageSubmitWait, enqueued, submitted);
                         stats::WAIT.record(submitted.duration_since(enqueued).as_millis() as u64);
                     }
                     lane.reads.push_back((seq, read));
@@ -1378,6 +1386,8 @@ fn close_lane(id: u64) {
         (lane.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count() + lane.reads.len()) as u64,
         Ordering::Relaxed,
     );
+    #[cfg(feature = "diagnostics")]
+    for command in &lane.unsubmitted { if let Command::Read(read) = command { victory_gpu::event_timeline::end_token(read.note.hold, std::time::Instant::now()); } }
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
@@ -1463,6 +1473,8 @@ struct Note {
     ready: Option<std::time::Instant>,
     #[cfg(feature = "diagnostics")]
     inserted: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    hold: Option<victory_gpu::event_timeline::Token>,
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
@@ -1752,12 +1764,15 @@ fn queue(this: QueueRef, command: Command) {
         }
         #[cfg(feature = "diagnostics")]
         let wait_start = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let capacity_timeline = victory_gpu::event_timeline::begin(victory_gpu::event_timeline::Stage::StorageCapacityWait);
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         {
+            drop(capacity_timeline);
             blocked = true;
             capacity_wait += wait_start.elapsed();
         }
@@ -1776,6 +1791,7 @@ fn queue(this: QueueRef, command: Command) {
     match &command {
         Command::Read(_) => {
             stats::enqueue();
+            victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StorageEnqueue);
             if lane.batch_start.is_none() {
                 let now = std::time::Instant::now();
                 if let Some(published) = lane.last_published.take() {
@@ -1791,6 +1807,7 @@ fn queue(this: QueueRef, command: Command) {
     #[cfg(feature = "diagnostics")]
     if let Command::Read(read) = &mut command {
         read.note.inserted = Some(std::time::Instant::now());
+        read.note.hold = victory_gpu::event_timeline::begin_token(victory_gpu::event_timeline::Stage::StorageUnsubmittedHold);
     }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {

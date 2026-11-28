@@ -510,8 +510,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         #[cfg(feature = "diagnostics")]
         let started = first.then(Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let wait_timeline = first.then(|| crate::event_timeline::begin(crate::event_timeline::Stage::PipelineFirstWait));
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+        #[cfg(feature = "diagnostics")]
+        drop(wait_timeline);
         #[cfg(feature = "diagnostics")]
         if let Some(started) = started {
             timing::first_wait(started.elapsed());
