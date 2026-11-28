@@ -170,14 +170,24 @@ pub extern "system" fn serialize_versioned(
         tracing::warn!("no host d3d12.dll to serialize root signatures");
         return E_NOTIMPL;
     };
+    // SAFETY: the export has the versioned serializer's ABI.
+    unsafe { serialize_versioned_with(desc, blob, error, std::mem::transmute::<usize, SerializeVersioned>(address)) }
+}
+
+/// Call the selected host serializer after applying the same flag mask.
+unsafe fn serialize_versioned_with(
+    desc: VersionedDesc,
+    blob: *mut *mut c_void,
+    error: *mut *mut c_void,
+    serializer: SerializeVersioned,
+) -> HRESULT {
     let desc = VersionedDesc {
         desc: without_console_flags(desc.desc),
         ..desc
     };
     clear(error);
-    // SAFETY: the export has this signature; it takes what the title passed.
-    let hr =
-        unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
+    // SAFETY: the caller supplies a matching serializer and valid outputs.
+    let hr = unsafe { serializer(&desc, blob, error) };
     note_refusal(hr, desc.desc.flags, error);
     hr
 }
@@ -552,13 +562,33 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
     }
 
-    /// A flag the host runtime does not know: the title gets the host's
-    /// failure, no blob and the host's reason, as from Windows 10's in-box
-    /// runtime for the directly indexed heap flags (#168).
+    /// A serializer may accept flags that another runtime rejects. Exercise
+    /// forwarding without depending on a particular host's flag policy.
     #[cfg(windows)]
     #[test]
     fn host_refusals_reach_the_title() {
-        use crate::object::E_INVALIDARG;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static FLAGS: AtomicU32 = AtomicU32::new(0);
+        static VERSION: AtomicU32 = AtomicU32::new(0);
+        static CLEARED: AtomicU32 = AtomicU32::new(0);
+        const FAILURE: HRESULT = 0x887a_1234u32 as i32;
+        unsafe extern "system" fn success(desc: *const VersionedDesc, blob: *mut *mut c_void, error: *mut *mut c_void) -> HRESULT {
+            unsafe {
+                FLAGS.store((*desc).desc.flags, Relaxed);
+                VERSION.store((*desc).version, Relaxed);
+                CLEARED.store(u32::from(!error.is_null() && (*error).is_null()), Relaxed);
+                *blob = std::ptr::dangling_mut();
+            }
+            S_OK
+        }
+        unsafe extern "system" fn refusal(desc: *const VersionedDesc, blob: *mut *mut c_void, error: *mut *mut c_void) -> HRESULT {
+            unsafe {
+                FLAGS.store((*desc).desc.flags, Relaxed);
+                CLEARED.store(u32::from(error.is_null() || (*error).is_null()), Relaxed);
+                *blob = std::ptr::null_mut();
+            }
+            FAILURE
+        }
         let desc = VersionedDesc {
             version: 2,
             desc: Desc {
@@ -566,27 +596,24 @@ mod tests {
                 parameters: std::ptr::null(),
                 sampler_count: 0,
                 samplers: std::ptr::null(),
-                flags: 0x0080_0001,
+                flags: 0x0280_0001,
             },
         };
         let mut blob = std::ptr::null_mut();
         let mut error = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(
-            serialize_versioned(&desc, &mut blob, &mut error),
-            E_INVALIDARG
-        );
+        assert_eq!(unsafe { serialize_versioned_with(desc, &mut blob, &mut error, success) }, S_OK);
+        assert_eq!(FLAGS.load(Relaxed), 0x0080_0001);
+        assert_eq!(VERSION.load(Relaxed), 2);
+        assert_eq!(CLEARED.load(Relaxed), 1);
+        assert_eq!(blob, std::ptr::dangling_mut());
+        assert!(error.is_null());
+        error = std::ptr::dangling_mut();
+        assert_eq!(unsafe { serialize_versioned_with(desc, &mut blob, &mut error, refusal) }, FAILURE);
+        assert_eq!(FLAGS.load(Relaxed), 0x0080_0001);
+        assert_eq!(CLEARED.load(Relaxed), 1);
         assert!(blob.is_null());
-        assert!(!error.is_null());
-        let error = error.cast_const().cast::<Object>();
-        let data = slot::<extern "system" fn(This) -> *const u8>(error, 0x18)(error);
-        let size = slot::<extern "system" fn(This) -> usize>(error, 0x20)(error);
-        // SAFETY: the host's blob, `size` bytes.
-        let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, size) });
-        assert!(
-            text.contains("Unsupported bit-flag set (root signature flags 800001)"),
-            "{text}"
-        );
-        slot::<extern "system" fn(This) -> u32>(error, 0x10)(error);
+        assert!(error.is_null());
+        assert_eq!(unsafe { serialize_versioned_with(desc, &mut blob, std::ptr::null_mut(), refusal) }, FAILURE);
     }
 
     /// Version 1.0 through the versioned entry point, with a console flag.

@@ -1044,6 +1044,16 @@ pub(crate) fn blob_text(blob: &ID3DBlob) -> String {
 /// model 6.5 and refuses the directly indexed heap flags with "Unsupported
 /// bit-flag set", so every host pipeline is refused there.
 pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<String> {
+    runtime_refuses_with(flags, |desc, blob, error| {
+        // SAFETY: an empty description; both blobs are owned here.
+        unsafe { D3D12SerializeVersionedRootSignature(desc, blob, Some(error)) }
+    })
+}
+
+fn runtime_refuses_with(
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    serializer: impl FnOnce(&D3D12_VERSIONED_ROOT_SIGNATURE_DESC, &mut Option<ID3DBlob>, &mut Option<ID3DBlob>) -> windows::core::Result<()>,
+) -> Option<String> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1055,8 +1065,7 @@ pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<Strin
     };
     let mut blob: Option<ID3DBlob> = None;
     let mut error: Option<ID3DBlob> = None;
-    // SAFETY: an empty description; both blobs are owned here.
-    let made = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
+    let made = serializer(&desc, &mut blob, &mut error);
     match made {
         Ok(()) => None,
         Err(e) => Some(error.as_ref().map_or_else(|| e.to_string(), blob_text)),
@@ -1210,18 +1219,13 @@ mod tests {
         b
     }
 
-    /// The runtime's refusal reads as #168's log does. A device that reports
+    /// The old unknown-bit refusal and exact text were runtime-specific:
+    /// exercise refusal separately and keep these real-host checks. A device that reports
     /// shader model 6.6 comes from a runtime that knows 6.6, so that runtime
     /// serializes the directly indexed heaps. The converse does not hold: the
     /// runtime knows the flags whatever the card supports.
     #[test]
     fn the_runtime_refuses_flags_it_does_not_know() {
-        let unknown = D3D12_ROOT_SIGNATURE_FLAGS(0x80_0000);
-        let why = runtime_refuses(unknown).expect("an unknown flag serialized");
-        assert_eq!(
-            why,
-            "Unsupported bit-flag set (root signature flags 800000)."
-        );
         assert_eq!(
             runtime_refuses(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),
             None
@@ -1250,6 +1254,53 @@ mod tests {
             assert!(root_signature(&host.device, &[], &[], false).is_ok());
             assert!(root_signature(&host.device, &[], &[], true).is_ok());
         }
+    }
+
+    #[test]
+    fn runtime_refusal_maps_injected_hresult_and_optional_blob() {
+        use windows::core::{HRESULT, Interface};
+        const FAILURE: HRESULT = HRESULT(0x887a_1234u32 as i32);
+        unsafe extern "system" fn fail(
+            desc: *const D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+            blob: *mut *mut std::ffi::c_void,
+            error: *mut *mut std::ffi::c_void,
+        ) -> HRESULT {
+            unsafe {
+                let flags = (*desc).Anonymous.Desc_1_1.Flags.0;
+                if !matches!(flags, 0 | 0x80_0000) || blob.is_null() || error.is_null() { return HRESULT(0x8000_4005u32 as i32); }
+                *blob = std::ptr::null_mut();
+                *error = std::ptr::null_mut();
+                if flags == 0 { return HRESULT(0); }
+            }
+            FAILURE
+        }
+        let why = runtime_refuses_with(D3D12_ROOT_SIGNATURE_FLAGS(0x80_0000), |desc, blob, error| {
+            // SAFETY: Option<ID3DBlob> is the nullable COM out-pointer representation.
+            unsafe { fail(desc, std::ptr::from_mut(blob).cast(), std::ptr::from_mut(error).cast()).ok() }
+        }).expect("injected failure");
+        assert_eq!(why, windows::core::Error::from(FAILURE).to_string());
+        assert_eq!(runtime_refuses_with(D3D12_ROOT_SIGNATURE_FLAGS(0), |desc, blob, error| {
+            unsafe { fail(desc, std::ptr::from_mut(blob).cast(), std::ptr::from_mut(error).cast()).ok() }
+        }), None);
+
+        // A real valid blob is sufficient to verify preference over HRESULT
+        // text, without relying on a host-specific diagnostic message.
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1::default(),
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }.expect("host serialization");
+        let blob = blob.expect("host blob");
+        assert!(!blob.as_raw().is_null());
+        let expected = blob_text(&blob);
+        let why = runtime_refuses_with(D3D12_ROOT_SIGNATURE_FLAGS(0), |_, _, error| {
+            *error = Some(blob);
+            Err(windows::core::Error::from(FAILURE))
+        });
+        assert_eq!(why, Some(expected));
     }
 
     #[test]
