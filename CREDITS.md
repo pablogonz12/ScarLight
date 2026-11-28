@@ -534,6 +534,7 @@ The following authors appear in the source history relative to the Scarlight bas
 - pgm1207 <104554896+pgm1207@users.noreply.github.com>
 - ryotdev <360374475+ryotdev@users.noreply.github.com>
 - sawetco <44127741+sawetco@users.noreply.github.com>
+- seabed-dev <362369861+seabed-dev@users.noreply.github.com> — small unordered-access texture host-copy policy (VIctory-NVIDIA #1183).
 - slatefield <supermanfan7@proton.me>
 - tedin7 <tommasoderosa94@gmail.com>
 - victory-local <local@victory.invalid>
