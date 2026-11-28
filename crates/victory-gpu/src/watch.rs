@@ -1244,6 +1244,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PUBLISHED_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -1269,6 +1274,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        #[cfg(test)]
+        TEST_PUBLISHED_HITS.set(TEST_PUBLISHED_HITS.get() + 1);
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -6327,19 +6334,56 @@ mod many_askers_tests {
         };
         let end = at + BLOCKS * PAGE;
         let caches_holes = super::placeholder_query_supported(at / PAGE) && super::known_holes();
-        // Prove the published path in a stable mapped interval, before the
-        // mappers start racing. It must work without classifying any holes.
+        // Force an actual fast-path hit while a second mapper has its own
+        // view active. The arbitrary windows in the later stress loop may
+        // never be fully published (especially on hosts with unknown holes).
         unsafe {
             let process = GetCurrentProcess();
-            let stable = MapViewOfFile3(
-                section as _, process, at as *const _, 0, PAGE, MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE, std::ptr::null_mut(), 0,
-            );
-            assert_eq!(stable.Value as usize, at);
-            super::title_memory_remapped(at, PAGE);
-            writes(at, at + PAGE, true).expect("stable mapped view");
-            assert!(super::published(at, at + PAGE));
-            writes(at, at + PAGE, true).expect("published mapped view");
+            let map = |block: usize| {
+                let to = at + block * PAGE;
+                let view = MapViewOfFile3(
+                    section as _, GetCurrentProcess(), to as *const _, (block * PAGE) as u64, PAGE,
+                    MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0,
+                );
+                assert_eq!(view.Value as usize, to);
+                super::title_memory_remapped(to, PAGE);
+                view
+            };
+            let stable = map(0);
+            let through = at + if caches_holes { 2 * PAGE } else { PAGE };
+            let _ = writes(at, through, true).expect("stable view baseline");
+            std::thread::scope(|scope| {
+                use std::{sync::mpsc::sync_channel, time::Duration};
+                let wait = Duration::from_secs(8);
+                let (ready_tx, ready_rx) = sync_channel(1);
+                let (release_tx, release_rx) = sync_channel::<()>(1);
+                scope.spawn(move || {
+                    let view = map(2);
+                    let to = at + 2 * PAGE;
+                    (to as *mut u8).write_volatile(17);
+                    let _ = ready_tx.send(());
+                    let release = release_rx.recv_timeout(wait);
+                    super::title_memory_unmapping(to, PAGE);
+                    assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
+                    assert!(release.is_ok(), "published-path handoff did not finish");
+                });
+                ready_rx.recv_timeout(wait).expect("concurrent mapper ready");
+                let fast = || {
+                    let old = super::TEST_PUBLISHED_HITS.get();
+                    let (_, written) = writes(at, through, true).expect("published view");
+                    assert_eq!(super::TEST_PUBLISHED_HITS.get(), old + 1, "writes must take the published branch");
+                    written
+                };
+                let entry = |writes: &[(usize, u64)]| writes.iter().find(|&&(p, _)| p == at / PAGE).unwrap().1;
+                let old = entry(&fast());
+                (at as *mut u8).write_volatile(23);
+                assert!(!super::published(at, at + PAGE), "write invalidates published bit");
+                let (_, written) = writes(at, through, true).expect("new write");
+                let updated = entry(&written);
+                assert!(updated > old, "concurrent stable write must be reported");
+                assert_eq!(entry(&fast()), updated, "fast path must retain the new write");
+                release_tx.send(()).expect("concurrent mapper alive");
+            });
             super::title_memory_unmapping(at, PAGE);
             assert_ne!(UnmapViewOfFile2(process, stable, MEM_PRESERVE_PLACEHOLDER), 0);
         }
