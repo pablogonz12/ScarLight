@@ -585,6 +585,70 @@ mod stats {
     static READ: Histogram = Histogram::new();
     pub static PUBLISH: Histogram = Histogram::new();
     pub static TOTAL: Histogram = Histogram::new();
+    static PICK: Histogram = Histogram::new();
+    static FILE: Histogram = Histogram::new();
+    static INFLATE: Histogram = Histogram::new();
+    static DEST: Histogram = Histogram::new();
+    static STAGING: Histogram = Histogram::new();
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Times {
+        file: u64,
+        inflate: u64,
+        dest: u64,
+    }
+    thread_local! { static TIMES: std::cell::Cell<Times> = std::cell::Cell::new(Times::default()); }
+    pub fn reset() { TIMES.with(|t| t.set(Times::default())); }
+    pub fn measure<T>(kind: u8, f: impl FnOnce() -> T) -> T {
+        let before = TIMES.with(|t| t.get());
+        let start = Instant::now();
+        let result = f();
+        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        TIMES.with(|t| {
+            let mut now = t.get();
+            match kind {
+                0 => now.file += elapsed,
+                1 => now.inflate += elapsed,
+                _ => now.dest += elapsed.saturating_sub(now.file - before.file + now.inflate - before.inflate),
+            }
+            t.set(now);
+        });
+        result
+    }
+
+    // Fixed atomic slots: workers never wait for the reporting thread. Each
+    // slot retains a candidate until the next report, replacing its minimum.
+    struct Slot { score: AtomicU64, data: [AtomicU64; 8] }
+    const BUSY: u64 = u64::MAX;
+    static SLOW: [Slot; 32] = [const { Slot { score: AtomicU64::new(0), data: [const { AtomicU64::new(0) }; 8] } }; 32];
+    fn candidate(score: u64, data: [u64; 8]) {
+        loop {
+            let Some((old, slot)) = SLOW.iter().map(|s| (s.score.load(Ordering::Acquire), s))
+                .filter(|(v, _)| *v != BUSY).min_by_key(|(v, _)| *v) else { return };
+            if old >= score { return; }
+            if slot.score.compare_exchange(old, BUSY, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
+            for (dst, value) in slot.data.iter().zip(data) { dst.store(value, Ordering::Relaxed); }
+            slot.score.store(score, Ordering::Release);
+            return;
+        }
+    }
+
+    pub fn stages(job: &Job, picked: Instant, done: Instant) {
+        let ms = |ns: u64| ns / 1_000_000;
+        let times = TIMES.with(|t| t.get());
+        let pick = job.note.submitted.map_or(0, |s| picked.duration_since(s).as_millis() as u64);
+        let staging_ns = job.note.staging_ns + job.note.staging_since.map_or(0, |s| picked.duration_since(s).as_nanos() as u64);
+        let staging = ms(staging_ns);
+        let file = ms(times.file);
+        let inflate = ms(times.inflate);
+        let dest = ms(times.dest);
+        PICK.record(pick); FILE.record(file); INFLATE.record(inflate); DEST.record(dest); STAGING.record(staging);
+        let codec = match (job.request.options & ZLIB != 0, job.request.options & BCPACK != 0) {
+            (true, true) => 3, (true, false) => 1, (false, true) => 2, _ => 0,
+        };
+        let score = job.note.submitted.map_or(1, |s| (done.duration_since(s).as_micros() as u64).saturating_add(1));
+        candidate(score, [job.request.source_size as u64, job.request.destination_size as u64, codec, pick, file, inflate, dest, staging]);
+    }
 
     pub fn enqueue() {
         static START: OnceLock<()> = OnceLock::new();
@@ -631,12 +695,38 @@ mod stats {
         let total = TOTAL.take();
         let page_waits = take(&PAGE_WAITS);
         let page_ms = take(&PAGE_MS);
+        let pick = PICK.take(); let file = FILE.take(); let inflate = INFLATE.take();
+        let dest = DEST.take(); let staging = STAGING.take();
+        let mut slow = Vec::new();
+        for slot in &SLOW {
+            let score = slot.score.load(Ordering::Acquire);
+            if score == 0 || score == BUSY || slot.score.compare_exchange(score, BUSY, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
+            let data = slot.data.each_ref().map(|v| v.load(Ordering::Relaxed));
+            slot.score.store(0, Ordering::Release);
+            slow.push((score, data));
+        }
+        slow.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
         if enq != 0 || done != 0 {
-            tracing::info!("stream: enq={enq} done={done} submits={submits} read_mb={read:.1} out_mb={out:.1} depth={depth}/{max} wait_submit_ms={}/{}/{} read_ms={}/{}/{} publish_wait_ms={}/{}/{} total_ms={}/{}/{} pagelist_waits={page_waits}/{page_ms}",
+            tracing::info!("stream: enq={enq} done={done} submits={submits} read_mb={read:.1} out_mb={out:.1} depth={depth}/{max} wait_submit_ms={}/{}/{} read_ms={}/{}/{} publish_wait_ms={}/{}/{} total_ms={}/{}/{} pagelist_waits={page_waits}/{page_ms} pick_ms={}/{}/{} file_ms={}/{}/{} inflate_ms={}/{}/{} dest_ms={}/{}/{} staging_wait_ms={}/{}/{}",
                 wait.0, wait.1, wait.2, read_ms.0, read_ms.1, read_ms.2,
-                publish.0, publish.1, publish.2, total.0, total.1, total.2);
+                publish.0, publish.1, publish.2, total.0, total.1, total.2,
+                pick.0, pick.1, pick.2, file.0, file.1, file.2, inflate.0, inflate.1, inflate.2,
+                dest.0, dest.1, dest.2, staging.0, staging.1, staging.2);
+            let entries = slow.iter().take(3).map(|(_, d)| format!("{:.1}/{:.1}/{}/{}/{}/{}/{}/{}",
+                d[0] as f64 / 1024.0, d[1] as f64 / 1024.0,
+                ["none", "zlib", "bcpack", "zlib+bcpack"][d[2] as usize],
+                d[3], d[4], d[5], d[6], d[7])).collect::<Vec<_>>().join(" ");
+            tracing::info!("stream-slow: {entries}");
         }
     }
+}
+
+#[inline]
+fn stage<T>(kind: u8, f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "diagnostics")]
+    { stats::measure(kind, f) }
+    #[cfg(not(feature = "diagnostics"))]
+    { let _ = kind; f() }
 }
 
 /// A queue's requests in the scheduler.
@@ -857,11 +947,15 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        stats::reset();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         #[cfg(feature = "diagnostics")]
         let read_done = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        stats::stages(&job, started, read_done);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -928,6 +1022,10 @@ impl Lanes {
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
+            #[cfg(feature = "diagnostics")]
+            if let Some((_, read)) = lane.reads.front_mut() {
+                read.note.staging_since.get_or_insert_with(std::time::Instant::now);
+            }
             self.starved = true;
             self.refused += 1;
             return None;
@@ -951,6 +1049,16 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        #[cfg(feature = "diagnostics")]
+        for lane in self.lanes.values_mut() {
+            if let Some((_, read)) = lane.reads.front_mut() {
+                if self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging {
+                    if let Some(since) = read.note.staging_since.take() {
+                        read.note.staging_ns += since.elapsed().as_nanos() as u64;
+                    }
+                }
+            }
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1173,6 +1281,10 @@ struct Note {
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
+    #[cfg(feature = "diagnostics")]
+    staging_since: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    staging_ns: u64,
 }
 
 impl Note {
@@ -1534,7 +1646,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         bcpack_dump(bc, &source, size);
     }
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => stage(1, || bcpack::decode(bc, &source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1582,6 +1694,10 @@ fn bcpack_dump(bc: u8, source: &[u8], size: usize) {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    stage(1, || inflate_inner(source, out))
+}
+
+fn inflate_inner(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1692,6 +1808,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    stage(0, || read_file_into(request, out))
+}
+
+fn read_file_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -1739,6 +1859,14 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
+    request: &Request,
+    len: usize,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    stage(2, || into_destination_inner(request, len, fill))
+}
+
+fn into_destination_inner(
     request: &Request,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
