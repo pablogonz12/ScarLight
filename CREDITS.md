@@ -425,6 +425,7 @@ D
 - **Venom**, [VIctory #3503](https://github.com/Marvisak/VIctory/pull/3503), GPL-3.0: reuse the matching shadow buffer entry during lookup.
 
 - **crashbashash**, VIctory-proton Linux branch (GPL-3.0): Proton integration, Linux launcher, memory and rendering optimizations.
+- **crashbashash**, VIctory-proton Linux branch: eight-lane AVX2 BCPack decoder with scalar fallback (commit `3b3c912c6bb8`).
 - **Belobug (beloooo)** and contributors, VIctory-Belobug-AMD (GPL-3.0): AMD-oriented renderer and compatibility core. All original commit authors are preserved in history.
 
 ## Imported fork history contributors

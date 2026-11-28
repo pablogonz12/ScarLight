@@ -590,11 +590,14 @@ mod stats {
     static INFLATE: Histogram = Histogram::new();
     static DEST: Histogram = Histogram::new();
     static STAGING: Histogram = Histogram::new();
+    static SUM_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     #[derive(Clone, Copy, Default)]
     pub struct Times {
         file: u64,
         inflate: u64,
+        zlib: u64,
+        bcpack: u64,
         dest: u64,
     }
     thread_local! { static TIMES: std::cell::Cell<Times> = std::cell::Cell::new(Times::default()); }
@@ -608,7 +611,8 @@ mod stats {
             let mut now = t.get();
             match kind {
                 0 => now.file += elapsed,
-                1 => now.inflate += elapsed,
+                1 => { now.inflate += elapsed; now.zlib += elapsed; }
+                3 => { now.inflate += elapsed; now.bcpack += elapsed; }
                 _ => now.dest += elapsed.saturating_sub(now.file - before.file + now.inflate - before.inflate),
             }
             t.set(now);
@@ -637,6 +641,10 @@ mod stats {
         let ms = |ns: u64| ns / 1_000_000;
         let times = TIMES.with(|t| t.get());
         let pick = job.note.submitted.map_or(0, |s| picked.duration_since(s).as_millis() as u64);
+        let pick_us = job.note.submitted.map_or(0, |s| picked.duration_since(s).as_micros() as u64);
+        for (sum, us) in SUM_US.iter().zip([pick_us, times.file / 1000, times.zlib / 1000, times.bcpack / 1000, times.dest / 1000]) {
+            sum.fetch_add(us, Ordering::Relaxed);
+        }
         let staging_ns = job.note.staging_ns + job.note.staging_since.map_or(0, |s| picked.duration_since(s).as_nanos() as u64);
         let staging = ms(staging_ns);
         let file = ms(times.file);
@@ -697,6 +705,7 @@ mod stats {
         let page_ms = take(&PAGE_MS);
         let pick = PICK.take(); let file = FILE.take(); let inflate = INFLATE.take();
         let dest = DEST.take(); let staging = STAGING.take();
+        let sums = SUM_US.each_ref().map(|s| take(s) as f64 / 1000.0);
         let mut slow = Vec::new();
         for slot in &SLOW {
             let score = slot.score.load(Ordering::Acquire);
@@ -707,11 +716,12 @@ mod stats {
         }
         slow.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
         if enq != 0 || done != 0 {
-            tracing::info!("stream: enq={enq} done={done} submits={submits} read_mb={read:.1} out_mb={out:.1} depth={depth}/{max} wait_submit_ms={}/{}/{} read_ms={}/{}/{} publish_wait_ms={}/{}/{} total_ms={}/{}/{} pagelist_waits={page_waits}/{page_ms} pick_ms={}/{}/{} file_ms={}/{}/{} inflate_ms={}/{}/{} dest_ms={}/{}/{} staging_wait_ms={}/{}/{}",
+            tracing::info!("stream: enq={enq} done={done} submits={submits} read_mb={read:.1} out_mb={out:.1} depth={depth}/{max} wait_submit_ms={}/{}/{} read_ms={}/{}/{} publish_wait_ms={}/{}/{} total_ms={}/{}/{} pagelist_waits={page_waits}/{page_ms} pick_ms={}/{}/{} file_ms={}/{}/{} inflate_ms={}/{}/{} dest_ms={}/{}/{} staging_wait_ms={}/{}/{} sum_ms={:.3}/{:.3}/{:.3}/{:.3}/{:.3}",
                 wait.0, wait.1, wait.2, read_ms.0, read_ms.1, read_ms.2,
                 publish.0, publish.1, publish.2, total.0, total.1, total.2,
                 pick.0, pick.1, pick.2, file.0, file.1, file.2, inflate.0, inflate.1, inflate.2,
-                dest.0, dest.1, dest.2, staging.0, staging.1, staging.2);
+                dest.0, dest.1, dest.2, staging.0, staging.1, staging.2,
+                sums[0], sums[1], sums[2], sums[3], sums[4]);
             let entries = slow.iter().take(3).map(|(_, d)| format!("{:.1}/{:.1}/{}/{}/{}/{}/{}/{}",
                 d[0] as f64 / 1024.0, d[1] as f64 / 1024.0,
                 ["none", "zlib", "bcpack", "zlib+bcpack"][d[2] as usize],
@@ -1631,6 +1641,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if bc != 0 {
+        static PATH_LOGGED: OnceLock<()> = OnceLock::new();
+        PATH_LOGGED.get_or_init(|| {
+            tracing::info!("BCPack decoder: {}", if bcpack::uses_vector_lanes() { "AVX2" } else { "scalar" });
+        });
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1646,7 +1662,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         bcpack_dump(bc, &source, size);
     }
     into_destination(request, size, |out| match tables {
-        Some(tables) => stage(1, || bcpack::decode(bc, &source, out, tables))
+        Some(tables) => stage(3, || bcpack::decode(bc, &source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),

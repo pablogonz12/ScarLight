@@ -286,6 +286,10 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_impl(bc, src, dst, tables, false)
+}
+
+fn decode_impl(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, scalar: bool) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -305,7 +309,12 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     };
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
-    lanes(tables, widths, per, blocks, src, &mut records)?;
+    if scalar {
+        let mut next = src.iter().copied();
+        lanes_scalar(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    } else {
+        lanes(tables, widths, per, blocks, src, &mut records)?;
+    }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -435,6 +444,14 @@ fn vector_lanes(per: usize) -> bool {
         && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("popcnt")
         && std::is_x86_feature_detected!("lzcnt")
+}
+
+/// Whether this CPU can use the vector decoder for the supported BC formats.
+pub fn uses_vector_lanes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { vector_lanes(2) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { false }
 }
 
 /// [`lanes_scalar`] from `src`, through [`lanes_avx2`] where it can run: the
@@ -1940,6 +1957,31 @@ mod tests {
                 let mut got = vec![0u8; records.concat().len()];
                 lanes(&t, widths, per, blocks, &src, &mut got).unwrap();
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_and_selected_decoder_match() {
+        let t = Tables::parse(&tables()).unwrap();
+        let cases: [(u8, &[u8], usize, usize); 6] = [
+            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
+            (4, &BC4_LANES, 1, 8),
+            (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
+            (6, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2, 16),
+            (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
+        ];
+        for (bc, widths, per, size) in cases {
+            for blocks in [1, 17, 300, 1000] {
+                let records = random_records(widths, per, blocks, bc == 7);
+                let src = stream(&t, widths, per, &records);
+                let mut a = vec![0; blocks * size];
+                let mut b = a.clone();
+                let old = decode_impl(bc, &src, &mut a, &t, true);
+                let new = decode(bc, &src, &mut b, &t);
+                assert_eq!(old, new, "BC{bc}, {blocks} blocks");
+                assert_eq!(a, b, "BC{bc}, {blocks} blocks");
             }
         }
     }
