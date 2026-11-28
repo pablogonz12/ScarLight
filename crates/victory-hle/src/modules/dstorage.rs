@@ -176,7 +176,12 @@ extern "system" fn create_status_array(
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray {
+            entries,
+            written,
+            #[cfg(feature = "diagnostics")]
+            published: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
+        },
     );
     put(out, array)
 }
@@ -474,6 +479,10 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    /// When each entry was written ([`stats::now_us`]); 0 once the title
+    /// has seen it.
+    #[cfg(feature = "diagnostics")]
+    published: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -492,6 +501,8 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    #[cfg(feature = "diagnostics")]
+    stats::polled(this, index, done);
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -591,6 +602,103 @@ mod stats {
     static DEST: Histogram = Histogram::new();
     static STAGING: Histogram = Histogram::new();
     static SUM_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// Microseconds in power-of-two buckets (2^i us), with their sum: the
+    /// true resolution is a factor of two, the mean is exact.
+    pub struct Micros { buckets: [AtomicU64; 32], sum: AtomicU64, max: AtomicU64 }
+    impl Micros {
+        pub const fn new() -> Self {
+            Self { buckets: [const { AtomicU64::new(0) }; 32], sum: AtomicU64::new(0), max: AtomicU64::new(0) }
+        }
+        pub fn record(&self, d: Duration) { self.value(d.as_micros().min(u64::MAX as u128) as u64); }
+        pub fn value(&self, v: u64) {
+            let i = (64 - v.leading_zeros() as usize).min(31);
+            self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            self.sum.fetch_add(v, Ordering::Relaxed);
+            self.max.fetch_max(v, Ordering::Relaxed);
+        }
+        /// count, mean, p50, p95, max (percentiles as bucket upper bounds).
+        fn take(&self) -> (u64, u64, u64, u64, u64) {
+            let counts = self.buckets.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
+            let (sum, max) = (self.sum.swap(0, Ordering::Relaxed), self.max.swap(0, Ordering::Relaxed));
+            let n: u64 = counts.iter().sum();
+            if n == 0 { return (0, 0, 0, 0, 0); }
+            let at = |pct: u64| {
+                let rank = (n * pct).div_ceil(100);
+                let mut seen = 0;
+                for (i, c) in counts.iter().enumerate() {
+                    seen += c;
+                    if seen >= rank { return ((1u64 << i) - 1).min(max); }
+                }
+                max
+            };
+            (n, sum / n, at(50), at(95), max)
+        }
+    }
+    fn show(m: &Micros) -> String {
+        let (n, mean, p50, p95, max) = m.take();
+        format!("{n}:{mean}/{p50}/{p95}/{max}")
+    }
+
+    /// A batch: its first enqueue to its status written.
+    static BATCH: Micros = Micros::new();
+    /// A queue's status written to its next batch's first enqueue: what the
+    /// title does in between (it builds a batch only after the last is done
+    /// when it polls one status entry).
+    pub static THINK: Micros = Micros::new();
+    /// A status written to the title's first `is_complete` that saw it.
+    static SEEN: Micros = Micros::new();
+    static POLLS: AtomicU64 = AtomicU64::new(0);
+    /// Requests in a Submit, and requests outstanding in every queue then.
+    static PER_SUBMIT: Micros = Micros::new();
+    static DEPTH_AT_SUBMIT: Micros = Micros::new();
+    static ACTIVE_MAX: AtomicU64 = AtomicU64::new(0);
+    static SUBMITTING: AtomicU64 = AtomicU64::new(0);
+
+    pub fn now_us() -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+    }
+
+    pub fn batch_published(status: &Status, start: Option<Instant>, now: Instant) {
+        if let Some(start) = start {
+            BATCH.record(now.duration_since(start));
+        }
+        // SAFETY: we hold a reference; the index was checked when enqueued.
+        if let Some(at) = unsafe { &*status.array }.state.published.get(status.index as usize) {
+            at.store(now_us(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn polled(array: Array, index: u32, done: bool) {
+        POLLS.fetch_add(1, Ordering::Relaxed);
+        if !done {
+            return;
+        }
+        // SAFETY: an array we created and the title still holds.
+        if let Some(at) = unsafe { &*array }.state.published.get(index as usize) {
+            let at = at.swap(0, Ordering::Relaxed);
+            if at != 0 {
+                SEEN.value(now_us().saturating_sub(at));
+            }
+        }
+    }
+
+    pub fn submitted(lanes: &Lanes, id: u64) {
+        let reads = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count());
+        PER_SUBMIT.value(reads as u64);
+        let (mut depth, mut active) = (0, 0);
+        for l in lanes.lanes.values() {
+            let n = l.reads.len() + l.running.len();
+            depth += n;
+            active += u64::from(n > 0);
+        }
+        DEPTH_AT_SUBMIT.value(depth as u64);
+        ACTIVE_MAX.fetch_max(active + u64::from(reads > 0 && lanes.lanes.get(&id).is_some_and(|l| l.reads.is_empty() && l.running.is_empty())), Ordering::Relaxed);
+        if id < 64 {
+            SUBMITTING.fetch_or(1 << id, Ordering::Relaxed);
+        }
+    }
 
     #[derive(Clone, Copy, Default)]
     pub struct Times {
@@ -727,6 +835,11 @@ mod stats {
                 ["none", "zlib", "bcpack", "zlib+bcpack"][d[2] as usize],
                 d[3], d[4], d[5], d[6], d[7])).collect::<Vec<_>>().join(" ");
             tracing::info!("stream-slow: {entries}");
+            tracing::info!(
+                "stream-batch: batch_us={} think_us={} seen_us={} polls={} per_submit={} depth_at_submit={} queues_busy_max={} queues_submitting={}",
+                show(&BATCH), show(&THINK), show(&SEEN), take(&POLLS), show(&PER_SUBMIT), show(&DEPTH_AT_SUBMIT),
+                ACTIVE_MAX.swap(0, Ordering::Relaxed), SUBMITTING.swap(0, Ordering::Relaxed).count_ones()
+            );
         }
     }
 }
@@ -756,6 +869,14 @@ struct Lane {
     #[cfg(feature = "diagnostics")]
     completed: BTreeMap<u64, (Note, std::time::Instant)>,
     closed: bool,
+    /// When the batch being enqueued began, the start of each batch whose
+    /// status is not written yet, and when the last status was written.
+    #[cfg(feature = "diagnostics")]
+    batch_start: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    batch_starts: VecDeque<Option<std::time::Instant>>,
+    #[cfg(feature = "diagnostics")]
+    last_published: Option<std::time::Instant>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -1082,6 +1203,8 @@ impl Lanes {
     fn submit(&mut self, id: u64, early: bool) {
         #[cfg(feature = "diagnostics")]
         stats::SUBMITS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        stats::submitted(self, id);
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -1145,6 +1268,12 @@ impl Lane {
             #[cfg(feature = "diagnostics")]
             completed: BTreeMap::new(),
             closed: false,
+            #[cfg(feature = "diagnostics")]
+            batch_start: None,
+            #[cfg(feature = "diagnostics")]
+            batch_starts: VecDeque::new(),
+            #[cfg(feature = "diagnostics")]
+            last_published: None,
         }
     }
 
@@ -1175,6 +1304,12 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            {
+                let now = std::time::Instant::now();
+                stats::batch_published(&status, self.batch_starts.pop_front().flatten(), now);
+                self.last_published = Some(now);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let later = self.completed.split_off(&seq);
@@ -1222,6 +1357,8 @@ fn close_lane(id: u64) {
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    #[cfg(feature = "diagnostics")]
+    lane.batch_starts.clear();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1584,8 +1721,18 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     #[cfg(feature = "diagnostics")]
-    if matches!(&command, Command::Read(_)) {
-        stats::enqueue();
+    match &command {
+        Command::Read(_) => {
+            stats::enqueue();
+            if lane.batch_start.is_none() {
+                let now = std::time::Instant::now();
+                if let Some(published) = lane.last_published.take() {
+                    stats::THINK.record(now.duration_since(published));
+                }
+                lane.batch_start = Some(now);
+            }
+        }
+        Command::Status(_) => lane.batch_starts.push_back(lane.batch_start.take()),
     }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
