@@ -153,7 +153,17 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => {
+            pending.push(index);
+            drop(pending);
+            // Replay is deferred until the heap is first used, but small
+            // unordered textures must not wait for the heap or a draw.
+            if let Some(resource) = view(handle).and_then(|v| v.waiting_texture())
+                && crate::resource::made_with_its_view(resource as This)
+            {
+                let _ = crate::resource::host_copy(resource as This);
+            }
+        }
         Some(host) => {
             drop(pending);
             if let Some(host) = host {

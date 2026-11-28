@@ -3538,6 +3538,45 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn small_uav_view_makes_host_copy_before_any_draw() {
+        let null = std::ptr::null();
+        assert!(crate::host::host().is_some(), "D3D12 host required");
+        let desc = ResourceDesc {
+            flags: 4,
+            ..texture(64, 64, 28, 1)
+        };
+        let mut image = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        assert!(host_waits(image), "texture must start without a host copy");
+
+        // Extended heap description: four u32 fields followed by a null placement.
+        let heap_desc = [1u64 << 32, 1u64, 0, 0]; // one shader-visible view
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        let device = crate::device::device();
+        let mut heap = null;
+        type CreateHeap = extern "system" fn(This, *const u64, *const Iid, *mut This) -> HRESULT;
+        assert_eq!(
+            slot::<CreateHeap>(device, 0x70)(device, heap_desc.as_ptr(), &iid, &mut heap),
+            S_OK
+        );
+        let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+        type CreateUav = extern "system" fn(This, This, This, *const [u32; 10], u64);
+        slot::<CreateUav>(device, 0x98)(device, image, null, null.cast(), handle);
+        assert!(made_copy(image).is_some(), "view creation must make the host copy");
+        assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
+        assert_eq!(slot::<Release>(image, 0x10)(image), 0);
+    }
+
     fn heap(size: u64) -> This {
         let desc = HeapDesc {
             size,
