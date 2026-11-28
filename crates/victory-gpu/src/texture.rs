@@ -401,8 +401,30 @@ fn direct_alias() -> bool {
 /// yet is filled with what is there all the same ([`fill_unlocked`]): a list
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
+    #[cfg(test)]
+    if TEST_NO_WAIT.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Exercise the Steam setting without changing the process environment or
+/// the cached setting seen by other test threads.
+#[cfg(test)]
+fn force_no_wait_for_test() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_NO_WAIT.set(self.0);
+        }
+    }
+    Restore(TEST_NO_WAIT.replace(true))
 }
 
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
@@ -2000,7 +2022,7 @@ mod title_memory_tests {
         use windows_sys::Win32::System::Memory::*;
         const HEAD: usize = 0x2_0000;
         const TOTAL: usize = 0x4_0000;
-        assert!(no_wait(), "run with VICTORY_TEXTURE_NO_WAIT=1");
+        let _no_wait = force_no_wait_for_test();
         // Retain the synthetic section and view for this isolated process:
         // the guard journal retains their addresses.
         unsafe {
@@ -2113,7 +2135,7 @@ mod title_memory_tests {
         use windows_sys::Win32::System::Memory::*;
         const HEAD: usize = 0x2_0000;
         const TOTAL: usize = 0x4_0000;
-        assert!(no_wait(), "run with VICTORY_TEXTURE_NO_WAIT=1");
+        let _no_wait = force_no_wait_for_test();
         // Section and view deliberately survive the isolated test process:
         // the guard journal retains their addresses.
         unsafe {
