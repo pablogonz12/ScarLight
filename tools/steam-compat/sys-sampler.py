@@ -47,7 +47,8 @@ def descendants(root):
         if not added:
             break
         tree.update(added)
-    games = {p for p in tree if names.get(p) == 'victory.exe'}
+    name = os.environ.get('SCARLIGHT_SAMPLER_TEST_NAME', 'victory.exe').lower()
+    games = {p for p in tree if names.get(p) == name}
     members = set(games)
     for _ in range(64):
         added = {p for p, parent in parents.items() if parent in members} - members
@@ -122,22 +123,31 @@ def sample(root, vmkeys, prev, previous_time):
             text = read(path)
             for line in text.splitlines():
                 p = line.split()
-                if len(p) >= 2 and p[0].rstrip(':') in ('drm-memory-vram', 'drm-memory-gtt', 'drm-memory-cpu', 'drm-engine-gfx'):
+                wanted = {f'drm-{kind}-{space}' for kind in ('memory', 'total', 'resident') for space in ('vram', 'gtt', 'cpu')}
+                wanted.add('drm-engine-gfx')
+                if len(p) >= 2 and p[0].rstrip(':') in wanted:
                     n = number(p[1])
                     if n is not None:
-                        vals[p[0].rstrip(':')] = n * (1024 if len(p) > 2 and p[2] == 'KiB' else 1)
+                        unit = p[2] if len(p) > 2 else ''
+                        multiplier = {'': 1, 'B': 1, 'KiB': 1024, 'MiB': 1024**2, 'GiB': 1024**3, 'ns': 1}.get(unit)
+                        if multiplier is not None:
+                            vals[p[0].rstrip(':')] = n * multiplier
             if key not in clients or len(vals) > len(clients[key]):
                 clients[key] = vals
-    for field, col in [('drm-memory-vram', 'drm_vram_bytes'), ('drm-memory-gtt', 'drm_gtt_bytes'), ('drm-memory-cpu', 'drm_cpu_bytes'), ('drm-engine-gfx', 'drm_gfx_ns')]:
+    drm_fields = [(f'drm-memory-{space}', f'drm_{space}_bytes') for space in ('vram', 'gtt', 'cpu')]
+    drm_fields += [(f'drm-{kind}-{space}', f'drm_{kind}_{space}_bytes') for kind in ('total', 'resident') for space in ('vram', 'gtt', 'cpu')]
+    drm_fields += [('drm-engine-gfx', 'drm_gfx_ns')]
+    for field, col in drm_fields:
         vals = [v[field] for v in clients.values() if field in v]
         result[col] = sum(vals) if vals else ''
     return result, now
 
 def main():
     root, output, header = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+    target = int(os.environ.get('SCARLIGHT_SAMPLER_TEST_PID', root))
     vmkeys = sorted(k for k in fields(read(PROC + '/vmstat')) if k in ('pswpin', 'pswpout', 'pgmajfault') or k.startswith(('pgscan_', 'pgsteal_')))
     dynamic = sorted([p.split('/')[-2] + '_' + s for p in glob.glob('/sys/block/zram*/mm_stat') for s in ('orig_bytes', 'compr_bytes', 'mem_used_bytes')] + [p.split('/')[4] + '_' + s + '_used_bytes' for p in glob.glob('/sys/class/drm/card[0-9]*/device/mem_info_vram_used') for s in ('vram', 'gtt')])
-    cols = ['utc', 'game_pids', 'process_rss_kib', 'process_shmem_kib', 'process_swap_kib', 'cgroup_anon_bytes', 'cgroup_file_bytes', 'cgroup_shmem_bytes', 'mem_available_kib', 'swap_used_kib'] + [k + '_per_s' for k in vmkeys] + [f'psi_{r}_{s}_{suffix}' for r in ('memory', 'io', 'cpu') for s in ('some', 'full') for suffix in ('avg10_pct', 'delta_us')] + dynamic + ['drm_vram_bytes', 'drm_gtt_bytes', 'drm_cpu_bytes', 'drm_gfx_ns']
+    cols = ['utc', 'game_pids', 'process_rss_kib', 'process_shmem_kib', 'process_swap_kib', 'cgroup_anon_bytes', 'cgroup_file_bytes', 'cgroup_shmem_bytes', 'mem_available_kib', 'swap_used_kib'] + [k + '_per_s' for k in vmkeys] + [f'psi_{r}_{s}_{suffix}' for r in ('memory', 'io', 'cpu') for s in ('some', 'full') for suffix in ('avg10_pct', 'delta_us')] + dynamic + [f'drm_{space}_bytes' for space in ('vram', 'gtt', 'cpu')] + [f'drm_{kind}_{space}_bytes' for kind in ('total', 'resident') for space in ('vram', 'gtt', 'cpu')] + ['drm_gfx_ns']
     prev, last = {}, None
     with open(output, 'a', encoding='utf-8', buffering=1) as f:
         preamble = header + '\n' + '\t'.join(cols) + '\n'
@@ -146,7 +156,7 @@ def main():
         f.write(preamble)
         while os.getppid() == root:
             started = time.monotonic()
-            data, last = sample(root, vmkeys, prev, last)
+            data, last = sample(target, vmkeys, prev, last)
             data['utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
             row = '\t'.join(str(data.get(c, '')) for c in cols) + '\n'
             if f.tell() + len(row.encode()) > LIMIT:

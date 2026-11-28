@@ -37,7 +37,7 @@ with open(sys.argv[2]) as f:
     rows = list(csv.DictReader(f, delimiter='\t'))
 assert len(rows) >= 2
 assert any(r['game_pids'] and int(r['process_rss_kib']) > 0 for r in rows), rows
-for name in ('utc', 'process_shmem_kib', 'process_swap_kib', 'cgroup_anon_bytes', 'mem_available_kib', 'swap_used_kib', 'pswpin_per_s', 'pgmajfault_per_s', 'psi_memory_full_delta_us', 'drm_gfx_ns'):
+for name in ('utc', 'process_shmem_kib', 'process_swap_kib', 'cgroup_anon_bytes', 'mem_available_kib', 'swap_used_kib', 'pswpin_per_s', 'pgmajfault_per_s', 'psi_memory_full_delta_us', 'drm_gfx_ns', *(f'drm_{kind}_{space}_bytes' for kind in ('total', 'resident') for space in ('vram', 'gtt', 'cpu'))):
     assert name in rows[0], name
 assert any(r['pswpin_per_s'] != '' for r in rows)
 print('sampler lifecycle and columns OK:', len(rows), 'samples')
@@ -56,3 +56,34 @@ grep -q 'exact gap times unknown' "$T/join.out"
 grep -q 'Present gap ending' "$T/join.out"
 grep -q 'mem_available_kib=12345' "$T/join.out"
 echo 'join OK'
+python3 -I - "$ROOT/tools/steam-compat/sys-sampler.py" "$T" <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('sampler', sys.argv[1])
+sampler = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sampler)
+sampler.PROC = os.path.join(sys.argv[2], 'proc')
+sampler.descendants = lambda root: ({123}, {123})
+fdinfo = os.path.join(sampler.PROC, '123', 'fdinfo')
+os.makedirs(fdinfo)
+fixture = '''drm-client-id: 42
+drm-pdev: 0000:03:00.0
+drm-memory-vram: 1024 KiB
+drm-total-vram: 1 MiB
+drm-resident-vram: 512 KiB
+drm-total-gtt: 2 MiB
+drm-resident-gtt: 1 MiB
+drm-total-cpu: 0
+drm-resident-cpu: 0
+drm-engine-gfx: 123 ns
+'''
+for fd in ('3', '4'):
+    with open(os.path.join(fdinfo, fd), 'w') as f:
+        f.write(fixture)
+row, _ = sampler.sample(123, [], {}, None)
+assert row['drm_vram_bytes'] == row['drm_total_vram_bytes'] == 1024**2
+assert row['drm_resident_vram_bytes'] == 512 * 1024
+assert row['drm_total_gtt_bytes'] == 2 * 1024**2
+assert row['drm_resident_gtt_bytes'] == 1024**2
+assert row['drm_gfx_ns'] == 123
+print('DRM fdinfo units and duplicate clients OK')
+PY
