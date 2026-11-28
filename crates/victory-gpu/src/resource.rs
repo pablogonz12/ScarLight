@@ -1603,7 +1603,7 @@ pub(crate) fn title_fills(this: This) -> bool {
 /// through unordered access may never be: the title's programs can take
 /// both the view they write and the view they read from the view heap by an
 /// index they read from a buffer, and then no list names it.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     const UNORDERED: u32 = 0x4;
