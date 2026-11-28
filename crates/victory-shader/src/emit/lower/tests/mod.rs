@@ -865,3 +865,26 @@ fn uniform_overwrite_requires_all_lanes_and_ignores_only_preservation() {
     program.blocks[0].insts[0].preserved.clear();
     assert!(!super::lane_uniform(&program, &structured, &[true]).contains(&output));
 }
+
+#[test]
+fn mac_accumulators_are_semantic_reads_not_preservation() {
+    for (opcode, name) in [
+        (0x06, "v_mac_legacy_f32"),
+        (0x1f, "v_mac_f32"),
+        (0x2b, "v_fmac_f32"),
+        (0x36, "v_fmac_f16"),
+        (0x3c, "v_pk_fmac_f16"),
+    ] {
+        // v_mov_b32 v0, 0; MAC v2, 0, v0; s_endpgm.
+        let words = [0x7e00_0280u32, (opcode << 25) | (2 << 17) | 128, 0xbf81_0000];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&code, false, 4).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let inst = &program.blocks[0].insts[1];
+        assert_eq!(inst.name(), name);
+        assert!(inst.read(crate::ir::Reg::V(2)).is_some(), "{name}");
+        assert!(!inst.preserved.contains(&crate::ir::Reg::V(2)), "{name}");
+        let output = inst.write(crate::ir::Reg::V(2)).unwrap();
+        assert!(!super::lane_uniform(&program, &structured, &[true]).contains(&output), "{name}");
+    }
+}

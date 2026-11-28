@@ -1406,6 +1406,12 @@ fn effects(
                 regs(c, &mut w)?;
             }
             match name {
+                "v_mac_legacy_f32" | "v_mac_f32" | "v_fmac_f32" | "v_mac_f16"
+                | "v_fmac_f16" | "v_pk_fmac_f16" => {
+                    if let Some(d) = &v.dst {
+                        regs(d, &mut r)?;
+                    }
+                }
                 "v_swap_b32" => {
                     regs(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
