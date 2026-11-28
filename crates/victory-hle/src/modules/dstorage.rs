@@ -640,8 +640,8 @@ mod stats {
     pub fn stages(job: &Job, picked: Instant, done: Instant) {
         let ms = |ns: u64| ns / 1_000_000;
         let times = TIMES.with(|t| t.get());
-        let pick = job.note.submitted.map_or(0, |s| picked.duration_since(s).as_millis() as u64);
-        let pick_us = job.note.submitted.map_or(0, |s| picked.duration_since(s).as_micros() as u64);
+        let pick = job.note.ready.map_or(0, |s| picked.duration_since(s).as_millis() as u64);
+        let pick_us = job.note.ready.map_or(0, |s| picked.duration_since(s).as_micros() as u64);
         for (sum, us) in SUM_US.iter().zip([pick_us, times.file / 1000, times.zlib / 1000, times.bcpack / 1000, times.dest / 1000]) {
             sum.fetch_add(us, Ordering::Relaxed);
         }
@@ -1101,6 +1101,8 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        #[cfg(feature = "diagnostics")]
+        let previous_reads = lane.reads.len();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1117,6 +1119,15 @@ impl Lanes {
             }
         }
         lane.flush();
+        // Workers cannot acquire the lanes lock until the entire batch has
+        // been submitted. Do not count its preparation as worker queue time.
+        #[cfg(feature = "diagnostics")]
+        {
+            let ready = std::time::Instant::now();
+            for (_, read) in lane.reads.iter_mut().skip(previous_reads) {
+                read.note.ready = Some(ready);
+            }
+        }
     }
 }
 
@@ -1287,6 +1298,8 @@ struct Note {
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    ready: Option<std::time::Instant>,
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
@@ -2522,6 +2535,37 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    #[test]
+    fn burst_is_handed_to_workers_in_parallel() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 2048));
+        for _ in 0..1700 {
+            read(&mut l, 0, 0, 4096);
+        }
+        l.submit(0, false);
+        let l = Arc::new(Mutex::new(l));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..24 {
+                let l = Arc::clone(&l);
+                scope.spawn(move || loop {
+                    let job = l.lock().unwrap().start();
+                    let Some(job) = job else { break };
+                    std::thread::sleep(Duration::from_millis(1));
+                    l.lock().unwrap().finish(&job, Ok(()));
+                });
+            }
+        });
+        let elapsed = start.elapsed();
+        println!("1700 requests, 24 workers, 1 ms each: {elapsed:?}");
+        assert!(l.lock().unwrap().lanes[&0].running.is_empty());
+        assert!(l.lock().unwrap().lanes[&0].reads.is_empty());
+        assert!(elapsed < Duration::from_secs(1), "burst took {elapsed:?}");
     }
 
     #[test]
