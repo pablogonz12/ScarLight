@@ -140,6 +140,7 @@ fi
 
 mkdir -p "$T/files"
 install -m 755 "$HERE/scarlight" "$T/scarlight"
+install -m 755 "$HERE/sys-sampler.py" "$T/sys-sampler.py"
 # The GE-Proton this checkout is built for: the entry script reads it from here.
 install -m 644 "$HERE/BASE" "$T/BASE"
 install -m 644 "$EXE" "$T/files/victory-default.exe"
