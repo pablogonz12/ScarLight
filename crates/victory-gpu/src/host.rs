@@ -677,29 +677,53 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Any(Box::new(object))));
+    retire_started(object, |object| Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
+    retire_started(object, Retired::Resource);
+}
+
+fn retire_started<T>(object: T, wrap: impl FnOnce(T) -> Retired) {
+    // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    let lag = bury_lag();
+    let result = if lag == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        Err(object)
+    } else {
+        enqueue_retirement(retired(), &FINISHED, started, lag, object, wrap)
+    };
+    match result {
+        Ok(()) => {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(ready) => {
+            RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+            drop(ready);
+        }
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Resource(object)));
+}
+
+fn enqueue_retirement<T>(
+    mut pending: std::sync::MutexGuard<'_, std::collections::VecDeque<(u64, Retired)>>,
+    finished: &std::sync::atomic::AtomicU64,
+    started: u64,
+    lag: u64,
+    object: T,
+    wrap: impl FnOnce(T) -> Retired,
+) -> Result<(), T> {
+    // Completion publishes its serial before draining this shard. A caller
+    // delayed before taking the lock may otherwise enqueue after the final
+    // drain. Respect an existing head and require the full lag to have elapsed.
+    if pending.is_empty()
+        && finished.load(Ordering::Acquire).checked_sub(lag).is_some_and(|cutoff| started <= cutoff)
+    {
+        return Err(object); // Return it to be dropped outside the lock.
+    }
+    pending.push_back((started, wrap(object)));
+    Ok(())
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -731,6 +755,71 @@ fn bury(finished: u64) {
             retired.drain(..n).collect()
         };
         drop(done);
+    }
+}
+
+#[cfg(test)]
+mod retirement_lag_tests {
+    use super::*;
+    use std::{collections::VecDeque, sync::{Arc, atomic::AtomicU64}};
+
+    #[test]
+    fn late_enqueue_after_the_final_drain_observes_full_lag() {
+        struct Probe {
+            shard: Arc<Mutex<VecDeque<(u64, Retired)>>>,
+            drops: Arc<AtomicU64>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.shard.try_lock().is_ok(), "destructor ran under the shard lock");
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for lag in [0, 16, 64] {
+            let started = 7;
+            let finished = AtomicU64::new(started - 1);
+            let shard = Arc::new(Mutex::new(VecDeque::new()));
+            let drops = Arc::new(AtomicU64::new(0));
+            // The retiring caller sampled `started`; completion published and
+            // passed the empty shard before the caller obtained its guard.
+            assert!(finished.load(Ordering::Acquire) < started);
+            finished.store(started + lag, Ordering::Release);
+            assert!(shard.lock().unwrap().is_empty());
+            let object = Probe { shard: shard.clone(), drops: drops.clone() };
+            let ready = enqueue_retirement(shard.lock().unwrap(), &finished, started, lag, object, |queued| {
+                Retired::Any(Box::new(queued))
+            }).expect_err("nothing else will drain the shard");
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            drop(ready);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert!(shard.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn pre_drain_enqueue_and_fifo_overtaking_stay_queued() {
+        let shard = Mutex::new(VecDeque::new());
+        let finished = AtomicU64::new(64);
+        let wrap = |value| Retired::Any(Box::new(value));
+        assert!(enqueue_retirement(shard.lock().unwrap(), &finished, 7, 64, 1, wrap).is_ok());
+        // Serial zero is already aged, but may not bypass the ineligible head.
+        assert!(enqueue_retirement(shard.lock().unwrap(), &finished, 0, 64, 2, wrap).is_ok());
+        let pending = shard.lock().unwrap();
+        assert_eq!(pending.iter().map(|(serial, _)| *serial).collect::<Vec<_>>(), [7, 0]);
+        finished.store(71, Ordering::Release);
+        let cutoff = finished.load(Ordering::Acquire) - 64;
+        let n = pending.iter().take_while(|(serial, _)| *serial <= cutoff).count();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn serial_zero_does_not_use_the_saturating_zero_cutoff() {
+        let shard = Mutex::new(VecDeque::new());
+        let finished = AtomicU64::new(63);
+        assert!(enqueue_retirement(shard.lock().unwrap(), &finished, 0, 64, 1, |value| {
+            Retired::Any(Box::new(value))
+        }).is_ok());
+        assert_eq!(shard.lock().unwrap().len(), 1);
     }
 }
 
