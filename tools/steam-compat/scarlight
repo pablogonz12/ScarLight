@@ -213,7 +213,8 @@ esac
 GAME="${1:-}"
 shift || true
 
-log "---- $verb build=$BUILD version=${VERSION:-dev} base=$BASE proton=$(basename "$PDIR") game=$GAME"
+RUN_HEADER="$(date +%T) ---- $verb build=$BUILD version=${VERSION:-dev} base=$BASE proton=$(basename "$PDIR") game=$GAME"
+printf '%s\n' "$RUN_HEADER" >> "$LOG"
 if [ ! -x "$WINE" ]; then
   log "no Wine at $WINE; $BASE is the GE-Proton this release expects (set PROTON in scarlight.conf)"
   echo "scarlight: no Wine at $WINE; install $BASE from $GE_URL" >&2
@@ -347,6 +348,16 @@ fi
 # and one called `--execute` could start the title during a dry run.
 TITLE_ARGS=()
 [ $# -gt 0 ] && TITLE_ARGS=(-- "$@")
+sampler_pid=
+if [ "${SCARLIGHT_SAMPLER:-1}" != 0 ] && command -v python3 >/dev/null 2>&1; then
+  # Never wait for telemetry before launching; the sampler also checks our parent PID.
+  ( exec nice -n 19 ionice -c 3 python3 -I "$HERE/sys-sampler.py" "$$" "$DATA/scarlight-sys.tsv" "$RUN_HEADER" ) </dev/null >/dev/null 2>&1 &
+  sampler_pid=$!
+fi
+stop_sampler() {
+  if [ -n "$sampler_pid" ]; then kill "$sampler_pid" 2>/dev/null || true; fi
+}
+trap stop_sampler EXIT
 if [ -n "${SCARLIGHT_DRY_RUN:-}" ]; then
   log "start (dry run): $RUN/victory.exe run $WGAME (imports only, no --execute)"
   "$WINE" "$RUN/victory.exe" run "$WGAME" "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
@@ -355,6 +366,8 @@ else
   "$WINE" "$RUN/victory.exe" run "$WGAME" --execute "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
 fi
 rc=$?
+stop_sampler
+sampler_pid=
 log "exit $rc"
 [ "$verb" = waitforexitandrun ] && "$WSRV" -w 2>/dev/null
 exit $rc

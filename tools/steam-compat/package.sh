@@ -157,6 +157,7 @@ STAGE="$WORK/Scarlight-$VERSION"
 mkdir -p "$STAGE/files/licenses"
 
 install -m 755 "$HERE/scarlight" "$STAGE/scarlight"
+install -m 755 "$HERE/sys-sampler.py" "$STAGE/sys-sampler.py"
 install -m 644 "$BASE_FILE" "$STAGE/BASE"
 cat >"$STAGE/compatibilitytool.vdf" <<VDF
 "compatibilitytools"

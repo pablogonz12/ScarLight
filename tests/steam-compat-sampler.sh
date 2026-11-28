@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Offline wrapper lifecycle test with a fake Wine process, no game execution.
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+T="$(mktemp -d "${TMPDIR:-/tmp}/scarlight-sampler.XXXXXXXX")"
+trap 'rm -rf -- "$T"' EXIT
+CT="$T/home/.local/share/Steam/compatibilitytools.d"
+mkdir -p "$CT/Scarlight/files" "$CT/GE-Proton11-14/files/bin"
+cp "$ROOT/tools/steam-compat/"{scarlight,sys-sampler.py,BASE} "$CT/Scarlight/"
+printf fake > "$CT/Scarlight/files/victory-default.exe"
+printf fake > "$T/title.exe"
+cat > "$CT/GE-Proton11-14/files/bin/wine" <<'PY'
+#!/usr/bin/env python3
+import ctypes
+import time
+ctypes.CDLL(None).prctl(15, b'victory.exe', 0, 0, 0)
+time.sleep(4)
+PY
+chmod +x "$CT/GE-Proton11-14/files/bin/wine"
+export HOME="$T/home" STEAM_COMPAT_DATA_PATH="$T/data"
+bash "$CT/Scarlight/scarlight" --print > "$T/print" 2>&1
+grep -q '^proton=' "$T/print"
+bash "$CT/Scarlight/scarlight" run "$T/title.exe" > "$T/out" 2>&1 &
+wrapper=$!
+sleep 2
+sampler=$(pgrep -P "$wrapper" -f sys-sampler.py)
+[ -n "$sampler" ]
+wait "$wrapper"
+sleep 1
+if kill -0 "$sampler" 2>/dev/null; then echo 'sampler still alive' >&2; exit 1; fi
+python3 -I - "$T/data/scarlight.log" "$T/data/scarlight-sys.tsv" <<'PY'
+import csv, sys
+log = open(sys.argv[1]).read().splitlines()
+with open(sys.argv[2]) as f:
+    header = f.readline().rstrip('\n')
+    assert header in log, header
+    rows = list(csv.DictReader(f, delimiter='\t'))
+assert len(rows) >= 2
+assert any(r['game_pids'] and int(r['process_rss_kib']) > 0 for r in rows), rows
+for name in ('utc', 'process_shmem_kib', 'process_swap_kib', 'cgroup_anon_bytes', 'mem_available_kib', 'swap_used_kib', 'pswpin_per_s', 'pgmajfault_per_s', 'psi_memory_full_delta_us', 'drm_gfx_ns'):
+    assert name in rows[0], name
+assert any(r['pswpin_per_s'] != '' for r in rows)
+print('sampler lifecycle and columns OK:', len(rows), 'samples')
+PY
+SCARLIGHT_SAMPLER=0 bash "$CT/Scarlight/scarlight" run "$T/title.exe" > "$T/out" 2>&1
+[ "$(grep -c ' ---- run ' "$T/data/scarlight-sys.tsv")" = 1 ]
+echo 'opt-out OK'
+cat > "$T/join.log" <<'EOF'
+12:00:00 ---- run build=test
+2026-11-28T12:00:05.000Z INFO frame times: 100 frames, p50 10 ms, p95 20 ms, p99 400 ms, max 500 ms; over 50/100/250/1000 ms: 1/1/1/0
+2026-11-28T12:00:08.000Z INFO present gap 350 ms
+EOF
+printf '12:00:00 ---- run build=test\nutc\tmem_available_kib\n2026-11-28T12:00:04.000Z\t12345\n2026-11-28T12:00:08.000Z\t12340\n' > "$T/join.tsv"
+python3 -I "$ROOT/tools/steam-compat/join-sampler.py" "$T/join.log" "$T/join.tsv" > "$T/join.out"
+grep -q 'exact gap times unknown' "$T/join.out"
+grep -q 'Present gap ending' "$T/join.out"
+grep -q 'mem_available_kib=12345' "$T/join.out"
+echo 'join OK'
