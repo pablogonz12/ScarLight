@@ -42,15 +42,16 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 
-// A checked product avoids wrapping and refuses grids that cannot run as a
-// single D3D12 mesh dispatch. Zero on any axis remains zero work.
+// Flatten only an in-budget grid. For a nonempty record above the limit
+// with valid X, keep the old one-axis dispatch and its cost. A garbage X
+// remains rejected, and a zero on any axis remains zero work.
 const MESH_GRID: &str = r#"
 uint3 mesh_grid(uint3 g) {
     if (g.x > 65535u) return uint3(0, 0, 0);
     if (g.x == 0 || g.y == 0 || g.z == 0) return uint3(0, 1, 1);
-    if (g.y > 65535u / g.x) return uint3(0, 0, 0);
+    if (g.y > 65535u / g.x) return uint3(g.x, 1, 1);
     uint xy = g.x * g.y;
-    if (g.z > 65535u / xy) return uint3(0, 0, 0);
+    if (g.z > 65535u / xy) return uint3(g.x, 1, 1);
     return uint3(xy * g.z, 1, 1);
 }
 "#;
@@ -2782,7 +2783,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 if mode != 2 && count == 0 {
                     assert!(got.iter().all(|&v| v == 0x6d6d6d6d));
                 } else {
-                    assert_eq!(&got[..3], &expected);
+                    assert_eq!(&got[..3], &expected, "mesh clamp mode={mode} input={words:?}");
                     assert_eq!(got[3], if mode == 2 { 0x6d6d6d6d } else { words[3] });
                     assert!(got[4..].iter().all(|&v| v == 0x6d6d6d6d));
                 }
@@ -2803,10 +2804,18 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 case(mode, zero, 1, 0, [0, 1, 1], 0);
             }
             case(mode, [u32::MAX, u32::MAX, u32::MAX, 9], 1, 0, [0, 0, 0], 0);
-            case(mode, [257, 256, 1, 9], 1, 0, [0, 0, 0], 0);
+            case(mode, [65536, 1, 1, 9], 1, 0, [0, 0, 0], 0);
+            // Exact limit linearizes. Above it, preserve .17's valid-X
+            // fallback regardless of which multiplication would overflow.
+            case(mode, [255, 257, 1, 9], 1, 0, [65535, 1, 1], multiplier * 65535 * 128);
+            case(mode, [256, 256, 1, 9], 1, 0, [256, 1, 1], multiplier * 256 * 128);
+            case(mode, [255, 257, 2, 9], 1, 0, [255, 1, 1], multiplier * 255 * 128);
+            case(mode, [3, u32::MAX, u32::MAX, 9], 1, 0, [3, 1, 1], multiplier * 3 * 128);
             case(mode, [65535, 1, 1, 9], 1, 0, [65535, 1, 1], multiplier * 65535 * 128);
+            case(mode, [256, 256, 1, 9], 1, CAP - 1000, [0, 0, 0], CAP);
             case(mode, grid, 1, CAP - 1000, [0, 0, 0], CAP);
         }
+        eprintln!("mesh paths verified: normal/window/batch, limit 65535, overflow fallback, invalid X, zero, count and budget");
     }
 
     /// The list's budget starts empty at each submission, wherever it
