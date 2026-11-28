@@ -38,8 +38,7 @@
 //! own limiter follow the rate asked for, and +0x2241fd0 returns the rate
 //! too (1000 for no limit), so the shortest step follows; the setting
 //! itself is left as it is. Each site's bytes, from the load to the store of the frame time, are
-//! compared before anything is written; a site whose bytes differ is left
-//! alone and said so (another build of the title).
+//! compared as a group before anything is written; a mismatch rejects the install.
 
 /// The switch: the interval in milliseconds our frame clock ticks at
 /// (`victory-gpu`'s `frame`), 0 for no wait at all. `None` if unset or
@@ -175,53 +174,69 @@ pub enum Patched {
     Failed(&'static str),
 }
 
-/// Makes each site of `sites` in the image of `size` bytes at `base` load
-/// `rate`. What became of each, said in the log too.
+/// Run the requested title-rate install, if any. A failed install must reach
+/// the caller before title execution; `off` changes only the frame clock.
+pub fn install_requested<E>(interval_ms: Option<f64>, title_fps: Option<&str>, install: impl FnOnce(u32) -> Result<(), E>) -> Result<Option<u32>, E> {
+    let Some(rate) = interval_ms.and_then(|ms| title_rate(ms, title_fps)) else { return Ok(None) };
+    install(rate)?;
+    Ok(Some(rate))
+}
+
+/// The failing site and reason. A write-stage error can leave earlier writes in
+/// place: the caller must abort without executing the title, not retry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallError {
+    pub at: usize,
+    pub outcome: Patched,
+}
+
+/// Install a group only after all expected windows and bounds have passed.
 ///
 /// # Safety
-/// The image stays mapped and no thread runs its code yet.
+/// The complete image is mapped and readable, remains mapped, and no thread
+/// runs or modifies it during this call. On error it must not be executed.
 #[cfg(windows)]
-pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<Patched> {
+pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Result<(), InstallError> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    sites
-        .iter()
-        .map(|site| {
-            let code = replacement(site.kind, rate);
-            let len = code.len();
-            let done = (|| {
-                if site.bytes.len() < len || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
-                    return Patched::Failed("outside the image");
-                }
-                let at = base + site.at;
-                // SAFETY: inside the mapped image (checked above).
-                let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
-                if there != site.bytes {
-                    return Patched::Differs;
-                }
-                let mut old = 0;
-                // SAFETY: the load's bytes, made writable for this and put
-                // back; nothing runs them yet.
-                unsafe {
-                    if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                        return Patched::Failed("Windows would not make it writable");
-                    }
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                    VirtualProtect(at as *const _, len, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
-                }
-                Patched::Done
-            })();
-            let offset = format_args!("{:#x}", site.at);
-            match done {
-                Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)"),
-                Patched::Differs => tracing::warn!(site = %offset, "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
-                Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
+
+    for site in sites {
+        let fail = |outcome| InstallError { at: site.at, outcome };
+        if site.bytes.len() < replacement(site.kind, rate).len()
+            || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size)
+            || base.checked_add(site.at).and_then(|at| at.checked_add(site.bytes.len())).is_none()
+        {
+            return Err(fail(Patched::Failed("outside the image")));
+        }
+        // SAFETY: the checked range lies in the mapped image.
+        let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+        if there != site.bytes {
+            return Err(fail(Patched::Differs));
+        }
+    }
+    for site in sites {
+        let code = replacement(site.kind, rate);
+        let at = base + site.at;
+        let mut old = 0;
+        // SAFETY: all ranges were preflighted; the image is not executing.
+        unsafe {
+            if VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err(InstallError { at: site.at, outcome: Patched::Failed("Windows would not make it writable") });
             }
-            done
-        })
-        .collect()
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+            let mut ignored = 0;
+            let restored = VirtualProtect(at as *const _, code.len(), old, &mut ignored);
+            let flushed = FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+            if restored == 0 {
+                return Err(InstallError { at: site.at, outcome: Patched::Failed("Windows would not restore protection") });
+            }
+            if flushed == 0 {
+                return Err(InstallError { at: site.at, outcome: Patched::Failed("Windows would not flush the instruction cache") });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -292,45 +307,47 @@ mod tests {
         assert_eq!(replacement(Kind::SimRate, 0)[1..5], 1000u32.to_le_bytes());
     }
 
+    #[test]
+    fn requested_install_is_a_gate() {
+        let mut calls = 0;
+        let mut reject = |_| { calls += 1; Err::<(), _>("incompatible") };
+        assert_eq!(install_requested(None, None, &mut reject), Ok(None));
+        assert_eq!(install_requested(Some(16.667), Some("off"), &mut reject), Ok(None));
+        assert_eq!(install_requested(Some(16.667), None, &mut reject), Err("incompatible"));
+        assert_eq!(calls, 1);
+    }
+
     #[cfg(windows)]
     #[test]
-    fn sites_take_the_rate_and_others_are_left_alone() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
-        // SAFETY: fresh memory of our own, written and run inside it.
+    fn group_preflight_and_install() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: owned allocation, no title code, never executed.
         unsafe {
-            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let size = 0x1000;
+            let place = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
             assert!(!place.is_null());
-            let bytes = SITES[0].bytes;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), place.add(0x100), bytes.len());
-            let mut other = SITES[1].bytes.to_vec();
-            other[2] = 0x14; // [rsi+214h]
-            std::ptr::copy_nonoverlapping(other.as_ptr(), place.add(0x200), other.len());
-            // The simulation's rate as a function: rax = settings (+0x210 = 30),
-            // the window, ret.
-            let settings = [30u32; 0x100];
-            let sim = SITES[2].bytes;
-            let mut f = vec![0x48, 0xb8];
-            f.extend((settings.as_ptr() as u64).to_le_bytes());
-            let window_at = f.len();
-            f.extend(sim);
-            f.push(0xc3);
-            std::ptr::copy_nonoverlapping(f.as_ptr(), place.add(0x300), f.len());
-            let mine = [
-                Site { at: 0x100, kind: Kind::Load, bytes },
-                Site { at: 0x200, kind: Kind::Load, bytes: SITES[1].bytes },
-                Site { at: 0x300 + window_at, kind: Kind::SimRate, bytes: sim },
-                Site { at: 0xfff0, kind: Kind::Load, bytes },
+            let sites = [
+                Site { at: 0x100, kind: SITES[0].kind, bytes: SITES[0].bytes },
+                Site { at: 0x200, kind: SITES[1].kind, bytes: SITES[1].bytes },
+                Site { at: 0x300, kind: SITES[2].kind, bytes: SITES[2].bytes },
             ];
-            let done = apply(place as usize, 0x10000, 60, &mine);
-            assert_eq!(done[..3], [Patched::Done, Patched::Differs, Patched::Done]);
-            assert!(matches!(done[3], Patched::Failed(_)));
-            let after = std::slice::from_raw_parts(place.add(0x100), bytes.len());
-            assert_eq!(after[..6], replacement(Kind::Load, 60)[..]);
-            assert_eq!(after[6..], bytes[6..]);
-            assert_eq!(std::slice::from_raw_parts(place.add(0x200), other.len()), &other[..]);
-            let rate: extern "system" fn() -> f32 = std::mem::transmute(place.add(0x300));
-            assert_eq!(rate(), 60.0);
-            VirtualFree(place.cast(), 0, MEM_RELEASE);
+            for site in &sites { std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), place.add(site.at), site.bytes.len()); }
+            *place.add(0x202) ^= 1;
+            let before = std::slice::from_raw_parts(place, size).to_vec();
+            assert_eq!(install_requested(Some(16.667), None, |rate| apply(place as usize, size, rate, &sites)), Err(InstallError { at: 0x200, outcome: Patched::Differs }));
+            assert_eq!(std::slice::from_raw_parts(place, size), before);
+            *place.add(0x202) ^= 1;
+            let before = std::slice::from_raw_parts(place, size).to_vec();
+            assert!(matches!(apply(place as usize, 0x310, 60, &sites), Err(InstallError { outcome: Patched::Failed(_), .. })));
+            assert_eq!(std::slice::from_raw_parts(place, size), before);
+            assert_eq!(apply(place as usize, size, 60, &sites), Ok(()));
+            for site in &sites {
+                let code = replacement(site.kind, 60);
+                let after = std::slice::from_raw_parts(place.add(site.at), site.bytes.len());
+                assert_eq!(&after[..code.len()], code);
+                assert_eq!(&after[code.len()..], &site.bytes[code.len()..]);
+            }
+            assert_ne!(VirtualFree(place.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }

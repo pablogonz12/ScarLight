@@ -209,20 +209,18 @@ pub fn run(
     // overrides it; `off` leaves the title alone).
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        use victory_loader::frame_rate::{SITES, apply, install_requested, title_interval_us};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
-            Some(rate) => {
-                let size = image.info().size_of_image as usize;
-                // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
-            }
+        let size = image.info().size_of_image as usize;
+        let installed = install_requested(Some(ms), asked.as_deref(), |rate| {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { apply(image.base(), size, rate, &SITES) }
+        }).map_err(|error| anyhow::anyhow!("frame rate install failed at {:#x}: {:?}; refusing to execute title", error.at, error.outcome))?;
+        match installed {
+            Some(rate) => println!(
+                "frame rate: our clock {ms} ms; the title's rate {rate} ({} reads of its setting patched; it asks for {} us at 60 Hz)",
+                SITES.len(), title_interval_us(rate, false)
+            ),
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
