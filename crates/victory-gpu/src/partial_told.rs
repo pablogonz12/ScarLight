@@ -2,7 +2,7 @@
 
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
-    if TEST_BUDGET.with(|slot| slot.borrow().is_some()) { return true; }
+    if let Some(on) = TEST_BUDGET.with(|slot| slot.borrow().as_ref().map(|(_, _, on)| *on)) { return on; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_TOLD").is_some_and(|v| v == "1"))
 }
@@ -36,12 +36,12 @@ static EARLY_BUDGET: Budget = Budget::new(EARLY_BYTES);
 
 #[cfg(test)]
 thread_local! {
-    static TEST_BUDGET: std::cell::RefCell<Option<(std::sync::Arc<Budget>, std::sync::Arc<std::sync::atomic::AtomicU64>)>> = const { std::cell::RefCell::new(None) };
+    static TEST_BUDGET: std::cell::RefCell<Option<(std::sync::Arc<Budget>, std::sync::Arc<std::sync::atomic::AtomicU64>, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn frame() -> u64 {
     #[cfg(test)]
-    if let Some(frame) = TEST_BUDGET.with(|slot| slot.borrow().as_ref().map(|(_, frame)| frame.load(std::sync::atomic::Ordering::Relaxed))) {
+    if let Some(frame) = TEST_BUDGET.with(|slot| slot.borrow().as_ref().map(|(_, frame, _)| frame.load(std::sync::atomic::Ordering::Relaxed))) {
         return frame;
     }
     crate::frame::current()
@@ -53,7 +53,7 @@ pub(crate) fn frame() -> u64 {
 pub(crate) fn admit_early(last_early: Option<u64>, frame: u64, size: usize) -> bool {
     if last_early.is_some_and(|last| frame < last.saturating_add(EARLY_FRAMES)) { return false; }
     #[cfg(test)]
-    if let Some(result) = TEST_BUDGET.with(|slot| slot.borrow().as_ref().map(|(budget, _)| budget.admit(frame, size))) {
+    if let Some(result) = TEST_BUDGET.with(|slot| slot.borrow().as_ref().map(|(budget, _, _)| budget.admit(frame, size))) {
         return result;
     }
     EARLY_BUDGET.admit(frame, size)
@@ -66,14 +66,19 @@ pub(crate) fn test_budget() -> std::sync::Arc<Budget> {
 
 #[cfg(test)]
 pub(crate) fn test_scope(budget: std::sync::Arc<Budget>, frame: std::sync::Arc<std::sync::atomic::AtomicU64>) -> impl Drop {
-    type Binding = (std::sync::Arc<Budget>, std::sync::Arc<std::sync::atomic::AtomicU64>);
+    test_scope_switch(budget, frame, true)
+}
+
+#[cfg(test)]
+pub(crate) fn test_scope_switch(budget: std::sync::Arc<Budget>, frame: std::sync::Arc<std::sync::atomic::AtomicU64>, on: bool) -> impl Drop {
+    type Binding = (std::sync::Arc<Budget>, std::sync::Arc<std::sync::atomic::AtomicU64>, bool);
     struct Restore(Option<Binding>);
     impl Drop for Restore {
         fn drop(&mut self) {
             TEST_BUDGET.with(|slot| { slot.replace(self.0.take()); });
         }
     }
-    Restore(TEST_BUDGET.with(|slot| slot.replace(Some((budget, frame)))))
+    Restore(TEST_BUDGET.with(|slot| slot.replace(Some((budget, frame, on)))))
 }
 
 /// A told change may bypass the 30-frame throttle, at most once per frame.

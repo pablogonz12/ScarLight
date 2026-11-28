@@ -1806,6 +1806,9 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Fixture-local observation of selected deferred texture uploads.
+    #[cfg(test)]
+    pub(crate) test_texture_uploads: std::sync::atomic::AtomicUsize,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4887,6 +4890,8 @@ impl Host {
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
+                #[cfg(test)]
+                test_texture_uploads: std::sync::atomic::AtomicUsize::new(0),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -8412,6 +8417,8 @@ impl HostList {
         let mut uploads = Vec::new();
         for upload in textures {
             if let Some(first_upload) = upload.finish_refresh() {
+                #[cfg(test)]
+                self.test_texture_uploads.fetch_add(1, Ordering::Relaxed);
                 uploads.push((upload, first_upload));
             }
         }

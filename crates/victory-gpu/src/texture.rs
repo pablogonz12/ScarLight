@@ -405,6 +405,7 @@ fn direct_alias() -> bool {
 fn no_wait() -> bool {
     #[cfg(test)]
     if TEST_NO_WAIT.get() {
+        TEST_NO_WAIT_HITS.set(TEST_NO_WAIT_HITS.get() + 1);
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -414,6 +415,7 @@ fn no_wait() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_NO_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_NO_WAIT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Exercise the Steam setting without changing the process environment or
@@ -2023,6 +2025,105 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// The real synchronous submit path must insert the selected prelude
+    /// before the same list's readback, not merely encode an upload directly.
+    #[test]
+    fn partial_told_deferred_host_list_sync_readback() {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows_sys::Win32::System::Memory::*;
+        const HEAD: usize = 0x2_0000;
+        const TOTAL: usize = 0x4_0000;
+        let on = crate::partial_told::enabled();
+        let epoch = Arc::new(AtomicU64::new(100));
+        let _scope = crate::partial_told::test_scope_switch(crate::partial_told::test_budget(), epoch.clone(), on);
+        let _no_wait = force_no_wait_for_test();
+        unsafe {
+            // The journal retains these mapping addresses.
+            let reservation = VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!reservation.is_null());
+            assert_ne!(VirtualFree(reservation, 0, MEM_RELEASE), 0);
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, HEAD as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, HEAD, reservation).Value.cast::<u8>();
+            assert_eq!(base.cast::<std::ffi::c_void>(), reservation);
+            assert_eq!(VirtualAlloc(base.add(HEAD).cast(), TOTAL - HEAD, MEM_RESERVE, PAGE_NOACCESS), base.add(HEAD).cast());
+            base.write_bytes(0x31, HEAD);
+            crate::inplace::title_memory_section(section as usize, HEAD as u64, true);
+            crate::title_memory_remapped(base as usize, HEAD);
+            crate::inplace::title_memory_view(base as usize, HEAD, section as usize, 0);
+            let desc = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+            let resource = crate::resource::texture_at(base as u64, &desc).expect("texture");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let stage = staging(resource, &copy, 0).expect("staging");
+            assert_eq!(stage.read, TOTAL);
+            assert_eq!(stage.bytes as usize, TOTAL);
+            assert!(!committed(base, TOTAL));
+            assert!(crate::watch::writes(base as usize, base as usize + TOTAL, false).is_none());
+            assert_eq!(stage.footprints.len(), 1);
+            assert_eq!(stage.footprints[0].Offset, 0);
+            let upload = PreludeUpload { staging: stage.clone(), copy: copy.clone(), resource: resource as usize, on_demand: None };
+            let host = host().expect("D3D12 device");
+            let submit = |selected: usize| -> Vec<u8> {
+                let list = host.new_list().expect("host list");
+                list.defer_texture(upload.clone());
+                assert!(list.transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32).is_none());
+                let mut back = None;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: stage.bytes, Height: 1,
+                    DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                };
+                host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).unwrap();
+                let back: ID3D12Resource = back.unwrap();
+                let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&copy.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: stage.footprints[0] } };
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                list.close();
+                let no_wait_before = TEST_NO_WAIT_HITS.get();
+                host.execute(&[&list]);
+                assert!(TEST_NO_WAIT_HITS.get() > no_wait_before, "scheduler refresh must use forced NO_WAIT on this fixture thread");
+                assert_eq!(list.test_texture_uploads.load(Relaxed), selected, "deferred selection");
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), TOTAL).to_vec();
+                back.Unmap(0, None);
+                bytes
+            };
+            let first = submit(1);
+            let initial = std::slice::from_raw_parts(stage.data, stage.bytes as usize).to_vec();
+            assert_eq!(initial.iter().filter(|&&b| b == 0x31).count(), HEAD);
+            assert_eq!(initial.iter().filter(|&&b| b == 0).count(), TOTAL - HEAD);
+            assert_eq!(first, initial, "initial prelude precedes consumer");
+            let (before, _) = crate::watch::writes(base as usize, base as usize + TOTAL, true).expect("guard");
+            epoch.store(101, Relaxed);
+            crate::watch::writing(base as usize, HEAD);
+            base.write_bytes(0x62, HEAD);
+            let (_, entries) = crate::watch::writes(base as usize, base as usize + TOTAL, true).expect("journal");
+            assert!(entries.iter().any(|&(_, at)| at > before));
+            let expected: Vec<_> = initial.iter().map(|&b| if b == 0x31 { 0x62 } else { b }).collect();
+            assert_eq!(&submit(usize::from(on)), if on { &expected } else { &initial });
+            if !on {
+                epoch.store(130, Relaxed);
+                assert_eq!(submit(1), expected, "off path updates at normal due read");
+            }
+            // A real new but unchanged notification at an eligible read.
+            epoch.store(if on { 109 } else { 160 }, Relaxed);
+            let (before, _) = crate::watch::writes(base as usize, base as usize + TOTAL, true).expect("guard");
+            crate::watch::writing(base as usize, HEAD);
+            base.write_bytes(0x62, HEAD);
+            let (_, entries) = crate::watch::writes(base as usize, base as usize + TOTAL, true).expect("journal");
+            assert!(entries.iter().any(|&(_, at)| at > before));
+            assert_eq!(submit(0), expected, "unchanged refresh must not select an upload");
+            println!("deferred_sync on={on} initial_selected=true early_selected={on} due_updated={} unchanged_selected=false exact=true no_wait=true", !on);
+        }
+    }
 
     /// The binding and frame are local to fixture threads; the admission
     /// implementation is the same one used by the process-wide budget.
