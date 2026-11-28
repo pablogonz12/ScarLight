@@ -6,7 +6,7 @@
 //! overlap them with per-submission fences once more than clears run.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -254,6 +254,25 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+#[derive(Default)]
+struct ProbeEpoch {
+    covered: u64,
+    completed: u64,
+    pending: bool,
+}
+
+impl ProbeEpoch {
+    fn needs_probe(&self, ticket: u64) -> bool {
+        self.completed < ticket && !self.pending
+    }
+}
+
+#[derive(Default)]
+struct MappedState {
+    aside: Option<Aside>,
+    epoch: ProbeEpoch,
+}
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
@@ -261,15 +280,36 @@ unsafe impl Send for Aside {}
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    static STATE: Mutex<MappedState> = Mutex::new(MappedState { aside: None, epoch: ProbeEpoch { covered: 0, completed: 0, pending: false } });
+    static CHANGED: Condvar = Condvar::new();
+    static TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SHARED: OnceLock<bool> = OnceLock::new();
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = *SHARED.get_or_init(|| std::env::var_os("VICTORY_MAPPED_SHARED").is_none_or(|v| v != "0"));
+    // Allocation and MakeResident precede this ticket. A submit snapshots
+    // tickets before ExecuteCommandLists, so it can cover only earlier entries.
+    let ticket = TICKETS.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut mutex_us = 0u64;
+    let mut submit_us = 0u64;
+    let mut fence_us = 0u64;
+    let lock_started = std::time::Instant::now();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    mutex_us += lock_started.elapsed().as_micros() as u64;
+    while state.epoch.pending {
+        let wait_started = std::time::Instant::now();
+        state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+        fence_us += wait_started.elapsed().as_micros() as u64;
+    }
+    if shared && !state.epoch.needs_probe(ticket) {
+        drop(state);
+    } else {
+    let submit_started = std::time::Instant::now();
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
-        if aside.is_none() {
+        if state.aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
                 let mut made: Option<ID3D12Resource> = None;
                 device.CreateCommittedResource(
@@ -301,7 +341,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
             list.Close()?;
-            *aside = Some(Aside {
+            state.aside = Some(Aside {
                 queue,
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
@@ -310,19 +350,55 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 _keep: (allocator, [from, to]),
             });
         }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
+        // The mutex keeps another submit from passing this snapshot.
+        let covered = if shared { TICKETS.load(Ordering::SeqCst) } else { ticket };
+        let Some(a) = state.aside.as_mut() else { return Ok(()) };
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+        MAPPED_PROBES.fetch_add(1, Ordering::Relaxed);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        let fence = a.fence.clone();
+        let value = a.value;
+        let event = a.event;
+        state.epoch.covered = covered;
+        submit_us += submit_started.elapsed().as_micros() as u64;
+        // Only the submitting thread owns the auto-reset event.
+        if shared {
+            state.epoch.pending = true;
+            drop(state);
+            let fence_started = std::time::Instant::now();
+            let result = if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, event).map(|()| { WaitForSingleObject(event, INFINITE); })
+            } else { Ok(()) };
+            fence_us += fence_started.elapsed().as_micros() as u64;
+            let lock_started = std::time::Instant::now();
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            mutex_us += lock_started.elapsed().as_micros() as u64;
+            if result.is_ok() {
+                state.epoch.completed = state.epoch.covered;
+            }
+            state.epoch.pending = false;
+            CHANGED.notify_all();
+            result?;
+        } else {
+            // Preserve the original path: hold the mutex for the whole wait.
+            let fence_started = std::time::Instant::now();
+            if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, event)?;
+                WaitForSingleObject(event, INFINITE);
+            }
+            fence_us += fence_started.elapsed().as_micros() as u64;
+            drop(state);
         }
+    }
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
+    MAPPED_SPLIT[0].fetch_add(mutex_us, Ordering::Relaxed);
+    MAPPED_SPLIT[1].fetch_add(submit_us, Ordering::Relaxed);
+    MAPPED_SPLIT[2].fetch_add(fence_us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
@@ -330,12 +406,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
+        tracing::info!("mapped timing sums: mutex {:.1} ms, submit {:.1} ms, fence and shared wait {:.1} ms",
+            MAPPED_SPLIT[0].load(Ordering::Relaxed) as f64 / 1000.0,
+            MAPPED_SPLIT[1].load(Ordering::Relaxed) as f64 / 1000.0,
+            MAPPED_SPLIT[2].load(Ordering::Relaxed) as f64 / 1000.0);
     }
     Ok(())
 }
 
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static MAPPED_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static MAPPED_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
@@ -1157,6 +1239,76 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapped_epoch_never_completes_a_later_entry() {
+        let mut epoch = super::ProbeEpoch::default();
+        let first = 1;
+        let second = 2;
+        assert!(epoch.needs_probe(first));
+        epoch.covered = first;
+        epoch.pending = true;
+        assert!(epoch.completed < first);
+        assert!(epoch.completed < second);
+        assert!(!epoch.needs_probe(second));
+        epoch.completed = epoch.covered;
+        epoch.pending = false;
+        assert!(epoch.completed >= first);
+        assert!(epoch.completed < second);
+        assert!(epoch.needs_probe(second));
+        // Both entrants were present before the next submit.
+        epoch.covered = 3;
+        epoch.pending = true;
+        assert!(epoch.completed < second);
+        epoch.completed = epoch.covered;
+        epoch.pending = false;
+        assert!(epoch.completed >= second && epoch.completed >= 3);
+        assert!(epoch.needs_probe(4));
+    }
+
+    #[test]
+    fn mapped_resident_thread_stress() {
+        use super::*;
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        const EACH: usize = 40;
+        let mut device = None;
+        // SAFETY: device creation with the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap() };
+        let device: ID3D12Device = device.expect("D3D12 device");
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let device = device.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..EACH {
+                        let desc = D3D12_HEAP_DESC {
+                            SizeInBytes: 65536,
+                            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+                            ..Default::default()
+                        };
+                        let mut heap: Option<ID3D12Heap> = None;
+                        // SAFETY: a valid heap description and live device.
+                        unsafe { device.CreateHeap(&desc, &mut heap).unwrap() };
+                        let heap = heap.expect("heap");
+                        resident(&device, &heap).unwrap();
+                        mapped(&device).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(MAPPED[0].load(Ordering::Relaxed), (THREADS * EACH) as u64);
+        let probes = MAPPED_PROBES.load(Ordering::Relaxed);
+        assert!(probes > 0 && probes <= (THREADS * EACH) as u64);
+        if std::env::var_os("VICTORY_MAPPED_SHARED").is_some_and(|v| v == "0") {
+            assert_eq!(probes, (THREADS * EACH) as u64);
+        }
+        println!("mapped stress: {} calls, {probes} probes, {:?}, shared={:?}", THREADS * EACH, start.elapsed(), std::env::var_os("VICTORY_MAPPED_SHARED"));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
