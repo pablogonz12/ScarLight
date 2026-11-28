@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[cfg(any(test, feature = "diagnostics"))]
+mod timing;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -57,6 +60,14 @@ pub(crate) struct Pending {
     /// A first use that went without it was written down (diagnostics).
     #[cfg(feature = "diagnostics")]
     noted: AtomicBool,
+    #[cfg(feature = "diagnostics")]
+    queued_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
+    finished_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
+    first_bound_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
+    queue_origin: OnceLock<&'static str>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -78,6 +89,14 @@ impl Pending {
             compute: matches!(shaders.as_slice(), [cs] if cs.stage == "compute"),
             #[cfg(feature = "diagnostics")]
             noted: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            queued_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            finished_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            first_bound_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            queue_origin: OnceLock::new(),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -109,6 +128,8 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            #[cfg(feature = "diagnostics")]
+            let build_started = Instant::now();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -121,6 +142,20 @@ impl Pending {
                 made
             };
             let _ = self.made.set(made);
+            #[cfg(feature = "diagnostics")]
+            {
+                let finished = Instant::now();
+                if self.finished_at.set(finished).is_ok() {
+                    timing::finished(
+                        &self.key,
+                        if self.compute { "compute" } else { "graphics" },
+                        self.queue_origin.get().copied().unwrap_or("direct"),
+                        self.queued_at.get().map(|queued| build_started.saturating_duration_since(*queued)),
+                        finished.saturating_duration_since(build_started),
+                        self.queued_at.get().map(|queued| finished.saturating_duration_since(*queued)),
+                    );
+                }
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,14 +495,27 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let first = !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if first {
+        let now = Instant::now();
+        let _ = p.first_bound_at.set(now);
+        timing::first_bound(p.made.get().is_none());
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    if first {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        #[cfg(feature = "diagnostics")]
+        let started = first.then(Instant::now);
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+        #[cfg(feature = "diagnostics")]
+        if let Some(started) = started {
+            timing::first_wait(started.elapsed());
+        }
         // (Which first uses go without: once a pipeline.)
         #[cfg(feature = "diagnostics")]
         if p.made.get().is_none() && !p.noted.swap(true, Ordering::Relaxed) {
@@ -724,6 +772,8 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            #[cfg(feature = "diagnostics")]
+            note_queued(p, priority);
             p.make();
         }
         return;
@@ -731,11 +781,21 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            #[cfg(feature = "diagnostics")]
+            note_queued(p, priority);
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
         AVAILABLE.notify_all();
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_queued(p: &Pending, priority: u8) {
+    let _ = p.queue_origin.set(if priority == EARLY { "creation" } else { "first-use" });
+    if p.queued_at.set(Instant::now()).is_ok() {
+        timing::queued();
     }
 }
 
