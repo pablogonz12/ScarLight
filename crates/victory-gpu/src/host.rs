@@ -7983,6 +7983,63 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, summed over every thread that refreshes:
+/// nanoseconds in prechecks that found nothing new; prechecks that found
+/// something or could not tell, and their nanoseconds; full refreshes after
+/// a precheck, and their nanoseconds. The flushes' line counts what the
+/// submitting thread stood for; this says where the threads' time went, and
+/// so whether the copies that are as they were are cheap to find.
+#[cfg(feature = "diagnostics")]
+static REFRESH_WORK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A refresh's precheck (`nothing_new`), its time counted by its answer.
+#[inline]
+fn precheck(check: impl FnOnce() -> bool) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        let began = std::time::Instant::now();
+        let nothing = check();
+        let ns = began.elapsed().as_nanos() as u64;
+        if nothing {
+            REFRESH_WORK[0].fetch_add(ns, Ordering::Relaxed);
+        } else {
+            REFRESH_WORK[1].fetch_add(1, Ordering::Relaxed);
+            REFRESH_WORK[2].fetch_add(ns, Ordering::Relaxed);
+        }
+        nothing
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    check()
+}
+
+/// A full refresh on one of the threads, its time counted.
+#[inline]
+fn full_refresh(update: impl FnOnce()) {
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    update();
+    #[cfg(feature = "diagnostics")]
+    {
+        REFRESH_WORK[3].fetch_add(1, Ordering::Relaxed);
+        REFRESH_WORK[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The refreshes' work line from per-frame numbers: prechecks that found
+/// nothing (count, ms), the others (count, ms), full refreshes (count, ms).
+#[cfg(any(test, feature = "diagnostics"))]
+fn refresh_work_line(nothing: f64, nothing_ms: f64, other: f64, other_ms: f64, full: f64, full_ms: f64) -> String {
+    let each = |ms: f64, n: f64| if n > 0.0 { ms * 1000.0 / n } else { 0.0 };
+    format!(
+        "refreshes' work per frame, all threads together: {nothing:.0} prechecks found nothing new in {nothing_ms:.2} ms ({:.2} us each), \
+         {other:.0} found something or could not tell in {other_ms:.2} ms ({:.2} us each), {full:.0} full refreshes after a precheck in \
+         {full_ms:.2} ms ({:.2} us each); the line below has what the submitting thread stood for",
+        each(nothing_ms, nothing),
+        each(other_ms, other),
+        each(full_ms, full)
+    )
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -8014,6 +8071,8 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let r: Vec<f64> = REFRESH_WORK.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!("{}", refresh_work_line(f[2], r[0] / 1e6, r[1], r[2] / 1e6, r[3], r[4] / 1e6));
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
@@ -8733,7 +8792,7 @@ impl Batch {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            spans.retain(|(shadow, from, to)| !precheck(|| shadow.nothing_new(*from, *to - *from)));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -8751,12 +8810,12 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+            if many && precheck(|| shadow.nothing_new(*from, *to - *from)) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            Self::update(shadow, *from, *to);
+            full_refresh(|| Self::update(shadow, *from, *to));
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -8893,7 +8952,7 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            self.refreshes.retain(|(shadow, from, to)| !precheck(|| shadow.nothing_new(*from, *to - *from)));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -8925,12 +8984,12 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    if (refreshes.len() > FEW || beside) && precheck(|| shadow.nothing_new(*from, *to - *from)) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    Self::update(shadow, *from, *to);
+                    full_refresh(|| Self::update(shadow, *from, *to));
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -11782,5 +11841,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod refresh_work_tests {
+    #[test]
+    fn the_line_gives_counts_times_and_the_time_of_each() {
+        let line = super::refresh_work_line(7116.0, 3.558, 2537.0, 5.074, 2537.0, 12.685);
+        println!("{line}");
+        assert!(line.contains("7116 prechecks found nothing new in 3.56 ms (0.50 us each)"));
+        assert!(line.contains("2537 found something or could not tell in 5.07 ms (2.00 us each)"));
+        assert!(line.contains("2537 full refreshes after a precheck in 12.69 ms (5.00 us each)"));
+        // Nothing counted: no division by zero.
+        assert!(super::refresh_work_line(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).contains("(0.00 us each)"));
     }
 }
