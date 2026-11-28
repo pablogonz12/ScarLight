@@ -487,6 +487,10 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_movrel")
+                        && !name.starts_with("v_swaprel")
+                        && !name.starts_with("v_div_fmas")
+                        && name != "v_cndmask_b32"
                         && !name.contains("lane") =>
                 {
                     v.src.clone()
@@ -499,8 +503,9 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
             let alike = ops.iter().all(|op| match *op {
                 Operand::Vector { reg, .. } => {
                     // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+                    let read: Vec<Value> = inst.reads.iter()
+                        .filter(|r| matches!(r.0, Reg::V(x) if x >= reg) && !inst.preserved.contains(&r.0))
+                        .map(|r| r.1).collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
@@ -509,7 +514,13 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                 }
                 _ => true,
             });
-            if alike {
+            // Only a full-block overwrite makes the inactive-lane preservation irrelevant.
+            let implicit_alike = inst.reads.iter().all(|(reg, value)| {
+                !matches!(reg, Reg::V(_))
+                    || (all.get(b) == Some(&true) && inst.preserved.contains(reg))
+                    || same.contains(value)
+            });
+            if alike && implicit_alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
         }
