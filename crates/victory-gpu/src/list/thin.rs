@@ -172,6 +172,11 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+fn profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_PROFILE").is_some_and(|v| v == "1"))
+}
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -231,7 +236,7 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(&self, worker: usize) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -248,9 +253,20 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let profiling = profile_on();
+            let mut profile = Profile::default();
+            let (calls, closed) = if profiling {
+                translate::<true>(back, &chunk, || self.abandoned.load(Acquire), &mut profile)
+            } else {
+                translate::<false>(back, &chunk, || self.abandoned.load(Acquire), &mut profile)
+            };
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let elapsed = began.elapsed();
+            STATS[1].fetch_add(elapsed.as_micros() as u64, Relaxed);
+            if profiling {
+                profile.between = (elapsed.as_nanos() as u64).saturating_sub(profile.call_ns());
+                held(&PROFILES[worker]).merge(&profile);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -320,7 +336,7 @@ fn start() {
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(i))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -362,6 +378,12 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    if profile_on() {
+        let profiles: Vec<_> = PROFILES.iter().map(|p| std::mem::take(&mut *held(p))).collect();
+        let (all, busiest) = profile_lines(&profiles, frames);
+        tracing::info!("{all}");
+        tracing::info!("{busiest}");
+    }
 }
 
 #[inline]
@@ -428,6 +450,7 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        const PLAIN_NAMES: &[&str] = &[$(stringify!($op)),*];
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
@@ -499,6 +522,164 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+
+const EXTRA_NAMES: &[&str] = &[
+    "RESET", "CLOSE", "UPLOAD", "BARRIER", "BARRIER_GROUPS", "VIEWPORTS", "SCISSORS",
+    "BLEND_FACTOR", "HEAPS", "COMPUTE_CONSTANTS", "GRAPHICS_CONSTANTS", "INDEX_BUFFER",
+    "VERTEX_BUFFERS", "TARGETS", "CLEAR_RTV", "CLEAR_DSV", "COPY_TEXTURE", "UNKNOWN",
+];
+const KINDS: usize = Plain::END as usize + 18;
+
+#[derive(Clone, Copy, Default)]
+struct CallStat {
+    count: u64,
+    ns: u64,
+}
+
+struct Profile {
+    kinds: [CallStat; KINDS],
+    skipped: u64,
+    between: u64,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self { kinds: [CallStat { count: 0, ns: 0 }; KINDS], skipped: 0, between: 0 }
+    }
+}
+
+impl Profile {
+    fn merge(&mut self, other: &Self) {
+        for (a, b) in self.kinds.iter_mut().zip(&other.kinds) {
+            a.count += b.count;
+            a.ns += b.ns;
+        }
+        self.skipped += other.skipped;
+        self.between += other.between;
+    }
+
+    fn call_ns(&self) -> u64 {
+        self.kinds.iter().map(|s| s.ns).sum()
+    }
+}
+
+static PROFILES: [Mutex<Profile>; 32] = [const {
+    Mutex::new(Profile { kinds: [CallStat { count: 0, ns: 0 }; KINDS], skipped: 0, between: 0 })
+}; 32];
+
+fn kind_name(index: usize) -> &'static str {
+    if index < PLAIN_NAMES.len() { PLAIN_NAMES[index] } else { EXTRA_NAMES[index - PLAIN_NAMES.len()] }
+}
+
+struct CallTimer<'a> {
+    stat: &'a mut CallStat,
+    start: std::time::Instant,
+}
+
+impl Drop for CallTimer<'_> {
+    fn drop(&mut self) {
+        self.stat.count += 1;
+        self.stat.ns += self.start.elapsed().as_nanos() as u64;
+    }
+}
+
+#[inline]
+fn call_timer<const ENABLED: bool>(profile: &mut Profile, op: u64, now: impl FnOnce() -> std::time::Instant) -> Option<CallTimer<'_>> {
+    if ENABLED {
+        Some(CallTimer {
+            stat: &mut profile.kinds[(op as usize).min(KINDS - 1)],
+            start: now(),
+        })
+    } else {
+        None
+    }
+}
+
+fn top_kinds(profile: &Profile, frames: f64, limit: usize) -> (String, CallStat) {
+    use std::fmt::Write;
+    let mut order: Vec<usize> = (0..KINDS).filter(|&i| profile.kinds[i].count != 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(profile.kinds[i].ns));
+    let mut text = String::new();
+    let mut other = CallStat::default();
+    for (rank, i) in order.into_iter().enumerate() {
+        let stat = profile.kinds[i];
+        if rank < limit {
+            let _ = write!(text, " {} {:.1} {:.2} {:.3}", kind_name(i),
+                stat.count as f64 / frames, stat.ns as f64 / stat.count as f64 / 1000.0,
+                stat.ns as f64 / frames / 1_000_000.0);
+        } else {
+            other.count += stat.count;
+            other.ns += stat.ns;
+        }
+    }
+    (text, other)
+}
+
+fn profile_lines(profiles: &[Profile], frames: f64) -> (String, String) {
+    let mut all = Profile::default();
+    for profile in profiles {
+        all.merge(profile);
+    }
+    let (top, other) = top_kinds(&all, frames, 12);
+    let other_us = if other.count == 0 { 0.0 } else { other.ns as f64 / other.count as f64 / 1000.0 };
+    let line = format!(
+        "list profile (name calls/frame us/call ms/frame):{top} other {:.1} {:.2} {:.3}; skipped {:.1}; between calls {:.3} ms/frame",
+        other.count as f64 / frames, other_us, other.ns as f64 / frames / 1_000_000.0,
+        all.skipped as f64 / frames, all.between as f64 / frames / 1_000_000.0
+    );
+    let busiest = profiles.iter().enumerate().max_by_key(|(_, p)| p.call_ns() + p.between);
+    let thread = if let Some((i, p)) = busiest {
+        let (top, _) = top_kinds(p, frames, 5);
+        format!("list profile busiest thread {i}: {:.3} ms/frame; top 5:{top}",
+            (p.call_ns() + p.between) as f64 / frames / 1_000_000.0)
+    } else {
+        "list profile busiest thread: none".to_string()
+    };
+    (line, thread)
+}
+
+#[cfg(test)]
+mod list_profile_tests {
+    use super::*;
+
+    #[test]
+    fn accumulator_and_lines() {
+        let mut a = Profile::default();
+        a.kinds[Plain::DRAW as usize] = CallStat { count: 4, ns: 8_000_000 };
+        a.between = 2_000_000;
+        a.skipped = 4;
+        let mut b = Profile::default();
+        b.kinds[Plain::DRAW_INDEXED as usize] = CallStat { count: 2, ns: 1_000_000 };
+        b.between = 1_000_000;
+        let mut sum = Profile::default();
+        sum.merge(&a);
+        sum.merge(&b);
+        assert_eq!(sum.call_ns() + sum.between, 12_000_000);
+        assert_eq!(sum.skipped, 4);
+        let (line, thread) = profile_lines(&[a, b], 2.0);
+        println!("{line}\n{thread}");
+        assert_eq!(line, "list profile (name calls/frame us/call ms/frame): DRAW 2.0 2000.00 4.000 DRAW_INDEXED 1.0 500.00 0.500 other 0.0 0.00 0.000; skipped 2.0; between calls 1.500 ms/frame");
+        assert_eq!(thread, "list profile busiest thread 0: 5.000 ms/frame; top 5: DRAW 2.0 2000.00 4.000");
+    }
+
+    #[test]
+    fn disabled_never_reads_clock() {
+        let mut profile = Profile::default();
+        assert!(call_timer::<false>(&mut profile, 0, || panic!("clock read")).is_none());
+        assert_eq!(profile.call_ns(), 0);
+    }
+
+    #[test]
+    fn top_n_puts_remaining_kinds_in_other() {
+        let mut profile = Profile::default();
+        for (i, stat) in profile.kinds.iter_mut().take(14).enumerate() {
+            *stat = CallStat { count: 1, ns: ((i + 1) * 1000) as u64 };
+        }
+        let (line, other) = top_kinds(&profile, 1.0, 12);
+        assert!(line.starts_with(" DISPATCH_X 1.0 14.00 0.014"));
+        assert_eq!((other.count, other.ns), (2, 3000));
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -710,7 +891,7 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate<const PROFILE: bool>(list: This, stream: &[u64], left: impl Fn() -> bool, profile: &mut Profile) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -721,15 +902,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        if skip && op != CLOSE && op != RESET && op != UPLOAD {
+            if PROFILE {
+                profile.skipped += 1;
+            }
+            continue;
+        }
+        let _timer = call_timer::<PROFILE>(profile, op, std::time::Instant::now);
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
-            continue;
-        }
-        if skip && op != CLOSE && op != RESET {
             continue;
         }
         if run_plain(op, list, w) {

@@ -106,3 +106,10 @@ fn a_longer_name_does_not_read_a_shorter_one() {
     ];
     assert_eq!(unread(&documented, &sources), ["VICTORY_LATE_WAIT"]);
 }
+
+#[test]
+fn list_profile_switch_is_read() {
+    let path = crate::workspace_root().join("crates/victory-gpu/src/list/thin.rs");
+    let source = std::fs::read_to_string(path).unwrap();
+    assert!(unread(&names("VICTORY_LIST_PROFILE"), &[source]).is_empty());
+}
