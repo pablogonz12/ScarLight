@@ -2839,8 +2839,51 @@ enum Late {
     Signal(usize, u64),
 }
 
+#[derive(Clone, Copy, Default)]
+struct RelayWaitProgress {
+    landed: u64,
+    longest_us: u64,
+}
+
+struct RelayWaitEnd {
+    ms: u64,
+    progress: Option<RelayWaitProgress>,
+}
+
+struct RelayWaitLine {
+    reason: &'static str,
+    ms: u128,
+    flights: usize,
+    first: Option<u64>,
+    age_ms: Option<u128>,
+    lists: Option<usize>,
+    completed: Option<u64>,
+    target: u64,
+    landing: bool,
+}
+
+impl std::fmt::Display for RelayWaitLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} ms, {} flights in air, first {:?}, age {:?} ms, lists {:?}, fence completed {:?}, latest queued {}, relay {}",
+            self.reason, self.ms, self.flights, self.first, self.age_ms, self.lists, self.completed,
+            self.target, if self.landing { "landing" } else { "waiting for card" })
+    }
+}
+
+impl std::fmt::Display for RelayWaitEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.progress {
+            Some(p) => write!(f, "relay wait ended: {} ms, {} flights landed, longest flight to card completion seen {:.2} ms",
+                self.ms, p.landed, p.longest_us as f64 / 1000.0),
+            None => write!(f, "relay wait ended: {} ms, flight statistics unavailable", self.ms),
+        }
+    }
+}
+
 struct Line {
     line: Vec<Late>,
+    wait_progress: [Option<RelayWaitProgress>; 64],
+    landing_flights: usize,
     /// Completed flights are counted while the relay already holds this lock.
     flight_times: Option<FlightTimes>,
     /// The title memory the flights' shaders and texture readbacks may write
@@ -2873,6 +2916,8 @@ unsafe impl Send for Line {}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
+    wait_progress: [None; 64],
+    landing_flights: 0,
     flight_times: None,
     written: Vec::new(),
     lists: 0,
@@ -3557,7 +3602,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
-    let _waiting = crate::timeline::span(match why {
+    let reason = match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
         WHY_VALUE => "waiting for landings: a memory value",
         WHY_STALE => "waiting for landings: title memory changed under shader writes",
@@ -3565,9 +3610,43 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_MOST => "waiting for landings: lists in the air",
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
-    });
+    };
+    let _waiting = crate::timeline::span(reason);
+    // The slot is under the line lock already held by every wait. No heap
+    // allocation or additional lock is needed for short waits.
+    let slot = line.wait_progress.iter().position(Option::is_none);
+    if let Some(i) = slot {
+        line.wait_progress[i] = Some(RelayWaitProgress::default());
+    }
+    let mut next = std::time::Duration::from_millis(250);
+    let mut reported = false;
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        let timeout = next.saturating_sub(waiting.elapsed());
+        let (guard, _) = LINE_LANDED.wait_timeout(line, timeout).unwrap_or_else(|e| e.into_inner());
+        line = guard;
+        let elapsed = waiting.elapsed();
+        if elapsed >= next {
+            let first = line.line.iter().find_map(|item| match item {
+                Late::Run(flight) => Some(flight),
+                _ => None,
+            });
+            let queued = line.line.iter().filter(|item| matches!(item, Late::Run(_))).count();
+            let completed = host().map(|host| {
+                // SAFETY: a plain query of the free-threaded fence, as in relay_worker.
+                unsafe { host.fence.GetCompletedValue() }
+            });
+            tracing::info!("{}", RelayWaitLine {
+                reason, ms: elapsed.as_millis(), flights: queued + line.landing_flights,
+                first: first.map(|f| f.number), age_ms: first.map(|f| f.handed.elapsed().as_millis()),
+                lists: first.map(|f| f.list_count), completed, target: line.target, landing: line.settling,
+            });
+            reported = true;
+            next = elapsed + std::time::Duration::from_secs(1);
+        }
+    }
+    let progress = slot.and_then(|i| line.wait_progress[i].take());
+    if reported {
+        tracing::info!("{}", RelayWaitEnd { ms: waiting.elapsed().as_millis() as u64, progress });
     }
     drop(line);
     stood(waiting);
@@ -3641,6 +3720,7 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.landing_flights = items.iter().filter(|item| matches!(item, Late::Run(_))).count();
                 // The fence query above is the first time this thread sees
                 // these completions; queueing and observation delay are included.
                 let seen = std::time::Instant::now();
@@ -5118,6 +5198,10 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let durations: Vec<_> = items.iter().filter_map(|item| match item {
+            Late::Run(flight) => Some(landing.saturating_duration_since(flight.handed).as_micros() as u64),
+            _ => None,
+        }).collect();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -5219,6 +5303,13 @@ impl Host {
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
+            for progress in line.wait_progress.iter_mut().flatten() {
+                progress.landed += durations.len() as u64;
+                for duration in &durations {
+                    progress.longest_us = progress.longest_us.max(*duration);
+                }
+            }
+            line.landing_flights = 0;
             let Line {
                 line: items,
                 written,
@@ -9806,6 +9897,24 @@ impl Meter {
 mod frame_times_tests {
     use super::{FlightTimes, FrameTimes, WaitMax, WHY_READ};
     use std::time::Duration;
+
+    #[test]
+    fn relay_wait_log_lines() {
+        let line = super::RelayWaitLine {
+            reason: "waiting for landings: title memory read", ms: 250, flights: 3,
+            first: Some(42), age_ms: Some(300), lists: Some(2), completed: Some(40),
+            target: 43, landing: false,
+        };
+        let end = super::RelayWaitEnd {
+            ms: 1250, progress: Some(super::RelayWaitProgress { landed: 3, longest_us: 900_000 }),
+        };
+        let line = line.to_string();
+        let end = end.to_string();
+        assert_eq!(line, "waiting for landings: title memory read: 250 ms, 3 flights in air, first Some(42), age Some(300) ms, lists Some(2), fence completed Some(40), latest queued 43, relay waiting for card");
+        assert_eq!(end, "relay wait ended: 1250 ms, 3 flights landed, longest flight to card completion seen 900.00 ms");
+        println!("{line}");
+        println!("{end}");
+    }
 
     #[test]
     fn percentiles_thresholds_and_reset() {
