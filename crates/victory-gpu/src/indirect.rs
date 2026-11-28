@@ -683,26 +683,31 @@ void main() {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
+                eprintln!("stage: before factory");
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                eprintln!("stage: after factory; before adapter");
                 let adapter: IDXGIAdapter = if software {
                     factory.EnumWarpAdapter().ok()?
                 } else {
                     factory.EnumAdapters(0).ok()?
                 };
                 let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
+                eprintln!("stage: adapter vendor={:#x} flags={:#x}; before device", desc.VendorId, desc.Flags);
                 if software != (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
                     return None;
                 }
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
+                eprintln!("stage: after device; before queue");
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                         ..Default::default()
                     })
                     .ok()?;
+                eprintln!("stage: after queue; before allocator/list/fence");
                 let allocator: ID3D12CommandAllocator = device
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                     .ok()?;
@@ -711,8 +716,11 @@ void main() {
                     .ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
+                eprintln!("stage: before clamp HLSL D3DCompile cs_5_1 and PSO");
                 let clamp = make_for(&device).expect("clamp shader must compile on WARP");
+                eprintln!("stage: after clamp HLSL and PSO; before worker compile");
                 let worker = compile_cs(&device, WORKER_CS).expect("worker shader must compile");
+                eprintln!("stage: after worker compile");
                 Some(Self {
                     device,
                     queue,
@@ -2658,6 +2666,58 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             )
         };
         Some((BUDGET_CAP - spent, out))
+    }
+
+    #[test]
+    fn verifier_mesh_grid_readback() {
+        let mut gpu = WarpHarness::on(false).expect("hardware D3D12 harness required");
+        eprintln!("stage: before mapped source/budget/readback buffers");
+        let records: [[u32; 4]; 5] = [
+            [3, 2, 4, 0xabc00001], [3, 1, 1, 0xabc00002],
+            [0, 2, 4, 0xabc00003], [3, 0, 4, 0xabc00004],
+            [3, 2, 0, 0xabc00005],
+        ];
+        let (src, src_ptr, _) = gpu.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+        let (readback, readback_ptr, _) = gpu.shared_buffer(80);
+        let dst = gpu.default_uav(80);
+        eprintln!("stage: buffers mapped; before record clamp dispatch");
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0xa5, 256);
+            std::ptr::copy_nonoverlapping(records.as_ptr().cast::<u8>(), src_ptr.add(64), 80);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+        }
+        assert!(record_clamp_as(&gpu.clamp, &gpu.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu,
+            (&src, 64), None, (10, 16, 5), false));
+        eprintln!("stage: clamp dispatch recorded; before copy");
+        unsafe {
+            gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            gpu.list.CopyBufferRegion(&readback, 0, &dst, 0, 80);
+        }
+        eprintln!("stage: before submit and bounded fence wait");
+        unsafe {
+            gpu.list.Close().unwrap();
+            let cmd: ID3D12CommandList = gpu.list.cast().unwrap();
+            gpu.queue.ExecuteCommandLists(&[Some(cmd)]);
+            gpu.queue.Signal(&gpu.fence, 1).unwrap();
+            gpu.fence.SetEventOnCompletion(1, gpu.event).unwrap();
+            let waited = WaitForSingleObject(gpu.event, 15_000);
+            assert_eq!(waited, windows::Win32::Foundation::WAIT_OBJECT_0, "bounded fence wait");
+            assert!(gpu.fence.GetCompletedValue() >= 1);
+        }
+        eprintln!("stage: fence completed; reading mapped readback");
+        let actual = unsafe { std::slice::from_raw_parts(readback_ptr.cast::<u32>(), 20) };
+        let spent = unsafe { (budget_ptr as *const u32).read_volatile() };
+        eprintln!("mesh clamp words={actual:?} budget={spent}");
+        assert_eq!(actual, &[24, 1, 1, 0xabc00001, 3, 1, 1, 0xabc00002,
+            0, 1, 1, 0xabc00003, 0, 1, 1, 0xabc00004, 0, 1, 1, 0xabc00005]);
+        assert_eq!(spent, 27 * 128);
+        unsafe {
+            assert!(std::slice::from_raw_parts(src_ptr, 64).iter().all(|&b| b == 0xa5));
+            assert!(std::slice::from_raw_parts(src_ptr.add(144), 112).iter().all(|&b| b == 0xa5));
+        }
     }
 
     /// The list's budget starts empty at each submission, wherever it
