@@ -2037,6 +2037,12 @@ fn known_holes() -> bool {
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    let (status, region_type) = placeholder_region(block);
+    status >= 0 && region_type & PLACEHOLDER_RESERVATION != 0
+}
+
+fn placeholder_region(block: usize) -> (i32, u32) {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2062,7 +2068,6 @@ fn placeholder(block: usize) -> bool {
     }
     // (Class 3 answers with the kind of memory in that word, not the flags.)
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
-    const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
     let mut region = Region::default();
     // SAFETY: the answer's room and its size.
     let status = unsafe {
@@ -2075,7 +2080,7 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    (status, region.region_type)
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -6142,6 +6147,48 @@ mod many_askers_tests {
         assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
+    }
+
+    // A capability probe, not a substitute for the placeholder assertions
+    // below. Stop on bad setup, and report the query actually used by watch.
+    #[test]
+    fn placeholder_gate_region_capability_probe() {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::GetCurrentProcess};
+        // SAFETY: bounded reservations and mappings belong to this test.
+        unsafe {
+            let process = GetCurrentProcess();
+            let at = VirtualAlloc2(
+                process, std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS, std::ptr::null_mut(), 0,
+            ) as usize;
+            assert_ne!(at, 0, "reserve placeholder");
+            assert_ne!(VirtualFree(at as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0, "split placeholder");
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+            assert!(!section.is_null(), "allocate view backing");
+            let view = MapViewOfFile3(
+                section, process, at as *const _, 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                std::ptr::null_mut(), 0,
+            );
+            assert_eq!(view.Value as usize, at, "map first block");
+            let hole = at + PAGE;
+            let plain = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(plain, 0, "reserve ordinary control");
+            super::title_memory_remapped(at, PAGE);
+            let journal = writes(at, hole + PAGE, true);
+            for (name, addr) in [("hole", hole), ("mapped", at), ("plain", plain)] {
+                let (status, flags) = super::placeholder_region(addr / PAGE);
+                println!(
+                    "{name}: status={status:#010x} flags={flags:#010x} placeholder={} published={}",
+                    super::placeholder(addr / PAGE), super::published(addr, addr + PAGE)
+                );
+            }
+            println!("guard_journal_present={}", journal.is_some());
+            super::title_memory_unmapping(at, 2 * PAGE);
+            assert_ne!(UnmapViewOfFile2(process, view, 0), 0);
+            assert_ne!(VirtualFree(hole as *mut _, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(plain as *mut _, 0, MEM_RELEASE), 0);
+            assert_ne!(CloseHandle(section), 0);
+        }
     }
 
     /// A range of a placeholder with views in it is known whole, its holes
