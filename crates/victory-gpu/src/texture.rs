@@ -99,6 +99,8 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// Last admitted notification-driven early partial read.
+    partial_early: Option<u64>,
     /// A guard notification not yet covered by a read.
     partial_notice: bool,
     /// Last guard journal query, independent of the no-wait read retry flag.
@@ -1385,10 +1387,19 @@ impl Staging {
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
             // Ordinarily read at most every 30 frames. An opted-in guard
-            // notification permits a read earlier, at most once per frame.
-            let frame = crate::frame::current();
+            // notification may permit an early read under the opt-in trial
+            // cadence and shared nominal-byte budget.
+            let frame = crate::partial_told::frame();
             if crate::partial_told::waits(last.partial, frame, last.partial_notice, partial_told) {
                 return 0;
+            }
+            if partial_told && last.partial_notice
+                && last.partial.is_some_and(|at| frame < at.saturating_add(30))
+            {
+                if !crate::partial_told::admit_early(last.partial_early, frame, size) {
+                    return 0;
+                }
+                last.partial_early = Some(frame);
             }
             last.partial = Some(frame);
             last.partial_notice = false;
@@ -2013,6 +2024,115 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 mod title_memory_tests {
     use super::with_title;
 
+    /// The binding and frame are local to fixture threads; the admission
+    /// implementation is the same one used by the process-wide budget.
+    #[test]
+    fn partial_told_bounded_parallel_real_staging() {
+        use super::*;
+        use std::sync::{Barrier, atomic::{AtomicU64, Ordering::Relaxed}};
+        use windows_sys::Win32::System::Memory::*;
+        const HEAD: usize = 0x2_0000;
+        const TOTAL: usize = 0x4_0000;
+        let budget = crate::partial_told::test_budget();
+        let epoch = Arc::new(AtomicU64::new(100));
+        let _scope = crate::partial_told::test_scope(budget.clone(), epoch.clone());
+        let _no_wait = force_no_wait_for_test();
+        unsafe {
+            let mut stages = Vec::new();
+            let mut initial = None;
+            let desc = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+            for _ in 0..8 {
+                // Retain mappings: the guard journal retains their addresses.
+                let reservation = VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!reservation.is_null());
+                assert_ne!(VirtualFree(reservation, 0, MEM_RELEASE), 0);
+                let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, HEAD as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let base = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, HEAD, reservation).Value.cast::<u8>();
+                assert_eq!(base.cast::<std::ffi::c_void>(), reservation);
+                assert_eq!(VirtualAlloc(base.add(HEAD).cast(), TOTAL - HEAD, MEM_RESERVE, PAGE_NOACCESS), base.add(HEAD).cast());
+                base.write_bytes(0x31, HEAD);
+                crate::inplace::title_memory_section(section as usize, HEAD as u64, true);
+                crate::title_memory_remapped(base as usize, HEAD);
+                crate::inplace::title_memory_view(base as usize, HEAD, section as usize, 0);
+                let resource = crate::resource::texture_at(base as u64, &desc).expect("texture");
+                let copy = crate::resource::host_copy(resource).expect("host texture");
+                let stage = staging(resource, &copy, 0).expect("staging");
+                assert_eq!(stage.read, TOTAL);
+                assert!(!committed(base, TOTAL));
+                assert!(crate::watch::writes(base as usize, base as usize + TOTAL, false).is_none());
+                assert_eq!(stage.refresh_timed(), TOTAL);
+                assert!(stage.dirty.swap(false, Relaxed));
+                let bytes = std::slice::from_raw_parts(stage.data, stage.bytes as usize);
+                assert_eq!(bytes.iter().filter(|&&v| v == 0x31).count(), HEAD);
+                assert_eq!(bytes.iter().filter(|&&v| v == 0).count(), TOTAL - HEAD);
+                if let Some(expected) = &initial { assert_eq!(bytes, expected); }
+                else { initial = Some(bytes.to_vec()); }
+                stages.push((base, stage));
+            }
+            epoch.store(101, Relaxed);
+            for (base, _) in &stages {
+                let (before, _) = crate::watch::writes(*base as usize, *base as usize + TOTAL, true).expect("guard");
+                crate::watch::writing(*base as usize, HEAD);
+                base.write_bytes(0x53, HEAD);
+                let (_, entries) = crate::watch::writes(*base as usize, *base as usize + TOTAL, true).expect("journal");
+                assert!(entries.iter().any(|&(_, at)| at > before));
+            }
+            let previous: Vec<_> = stages.iter().map(|(_, stage)| {
+                let last = stage.last.lock().unwrap();
+                (last.partial, last.partial_early)
+            }).collect();
+            let run = |indices: &[usize]| -> Vec<(usize, usize)> {
+                let barrier = Arc::new(Barrier::new(indices.len() + 1));
+                std::thread::scope(|scope| {
+                    let mut workers = Vec::new();
+                    for &i in indices {
+                        let stage = stages[i].1.clone();
+                        let budget = budget.clone();
+                        let epoch = epoch.clone();
+                        let barrier = barrier.clone();
+                        workers.push(scope.spawn(move || {
+                            let _scope = crate::partial_told::test_scope(budget, epoch);
+                            let _no_wait = force_no_wait_for_test();
+                            barrier.wait();
+                            (i, stage.refresh_timed())
+                        }));
+                    }
+                    barrier.wait();
+                    workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+                })
+            };
+            let results = run(&(0..8).collect::<Vec<_>>());
+            assert_eq!(results.iter().filter(|(_, bytes)| *bytes == TOTAL).count(), 4);
+            let denied: Vec<_> = results.iter().filter_map(|&(i, n)| (n == 0).then_some(i)).collect();
+            assert_eq!(denied.len(), 4);
+            for &i in &denied {
+                let last = stages[i].1.last.lock().unwrap();
+                assert!(last.partial_notice);
+                assert_eq!((last.partial, last.partial_early), previous[i]);
+            }
+            epoch.store(102, Relaxed);
+            assert!(run(&denied).iter().all(|(_, bytes)| *bytes == TOTAL));
+            let expected: Vec<_> = initial.unwrap().iter().map(|&b| if b == 0x31 { 0x53 } else { b }).collect();
+            for (_, stage) in &stages {
+                assert_eq!(std::slice::from_raw_parts(stage.data, stage.bytes as usize), expected);
+                assert!(!stage.last.lock().unwrap().partial_notice);
+            }
+            // Budget is full at epoch 102. A controlled normal-due read must
+            // bypass it without advancing the early timestamp.
+            let stage = &stages[0].1;
+            let stamp = {
+                let mut last = stage.last.lock().unwrap();
+                last.partial = Some(72);
+                last.partial_notice = true;
+                last.partial_early
+            };
+            assert_eq!(stage.refresh_timed(), TOTAL);
+            assert_eq!(stage.last.lock().unwrap().partial_early, stamp);
+            println!("bounded_staging admitted=4 deferred=4 retry_without_write=true due_bypass=true exact=true");
+        }
+    }
+
     #[test]
     fn partial_told_real_encoder_gpu_readback() {
         use super::*;
@@ -2121,7 +2241,11 @@ mod title_memory_tests {
             crate::frame::test_advance();
             crate::watch::writing(base as usize, HEAD);
             base.write_bytes(0x62, HEAD);
-            assert_eq!(stage.refresh_timed(), if on { stage.read } else { 0 });
+            assert_eq!(stage.refresh_timed(), 0, "repeat early notice waits for cadence");
+            if on {
+                for _ in 0..7 { crate::frame::test_advance(); }
+                assert_eq!(stage.refresh_timed(), stage.read);
+            }
             assert!(!stage.dirty.load(Relaxed));
             assert_eq!(upload.finish_refresh(), None, "unchanged notification must not select upload");
             println!("partial_told={on} no_wait=true journal=true production_encoder=true gpu_exact=true");
@@ -2207,6 +2331,9 @@ mod title_memory_tests {
             fail_during_remap();
             assert_eq!(stage.last.lock().unwrap().partial_notice, on, "genuine notice survives failed read only when opted in");
             assert!(!stage.dirty.load(Relaxed));
+            if on {
+                for _ in 0..7 { crate::frame::test_advance(); }
+            }
             assert_eq!(stage.refresh_timed(), if on { stage.read } else { 0 });
             if !on {
                 for _ in 0..28 { crate::frame::test_advance(); }
@@ -2278,7 +2405,7 @@ mod title_memory_tests {
                 base.write_bytes(0x73, HEAD);
                 assert_eq!(stage.refresh_timed(), 0, "second notice in same frame must wait");
                 assert!(!stage.dirty.load(Relaxed));
-                crate::frame::test_advance();
+                for _ in 0..8 { crate::frame::test_advance(); }
                 assert_eq!(stage.refresh_timed(), stage.read, "deferred notice must be read");
             } else {
                 assert!(!stage.dirty.load(Relaxed));
@@ -2294,7 +2421,11 @@ mod title_memory_tests {
             crate::watch::writing(base as usize, HEAD);
             base.write_bytes(byte, HEAD);
             let read = stage.refresh_timed();
-            assert_eq!(read, if on { stage.read } else { 0 });
+            assert_eq!(read, 0, "repeat early notice waits for cadence");
+            if on {
+                for _ in 0..7 { crate::frame::test_advance(); }
+                assert_eq!(stage.refresh_timed(), stage.read);
+            }
             assert!(!stage.dirty.load(Relaxed), "unchanged bytes must not mark an upload");
             println!("partial_told={on} journal_advanced=true same_frame_bounded=true exact_staging=true");
         }
