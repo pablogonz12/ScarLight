@@ -593,6 +593,13 @@ mod stats {
     pub static PAGE_WAITS: AtomicU64 = AtomicU64::new(0);
     pub static PAGE_MS: AtomicU64 = AtomicU64::new(0);
     pub static WAIT: Histogram = Histogram::new();
+    pub static ENQUEUE_LOCK: Micros = Micros::new();
+    pub static CAPACITY_WAIT: Micros = Micros::new();
+    pub static UNSUBMITTED: Micros = Micros::new();
+    pub static SUBMIT_LOCK: Micros = Micros::new();
+    pub static TRAVERSAL: Micros = Micros::new();
+    pub static CAPACITY_BLOCKED: AtomicU64 = AtomicU64::new(0);
+    pub static FULL_ESCAPE: AtomicU64 = AtomicU64::new(0);
     static READ: Histogram = Histogram::new();
     pub static PUBLISH: Histogram = Histogram::new();
     pub static TOTAL: Histogram = Histogram::new();
@@ -618,7 +625,7 @@ mod stats {
             self.max.fetch_max(v, Ordering::Relaxed);
         }
         /// count, mean, p50, p95, max (percentiles as bucket upper bounds).
-        fn take(&self) -> (u64, u64, u64, u64, u64) {
+        pub(super) fn take(&self) -> (u64, u64, u64, u64, u64) {
             let counts = self.buckets.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
             let (sum, max) = (self.sum.swap(0, Ordering::Relaxed), self.max.swap(0, Ordering::Relaxed));
             let n: u64 = counts.iter().sum();
@@ -840,6 +847,11 @@ mod stats {
                 show(&BATCH), show(&THINK), show(&SEEN), take(&POLLS), show(&PER_SUBMIT), show(&DEPTH_AT_SUBMIT),
                 ACTIVE_MAX.swap(0, Ordering::Relaxed), SUBMITTING.swap(0, Ordering::Relaxed).count_ones()
             );
+            tracing::info!(
+                "stream-submit-wait: enqueue_lock_us={} capacity_wait_us={} unsubmitted_us={} submit_lock_us={} traversal_us={} capacity_blocked={} full_escape={}",
+                show(&ENQUEUE_LOCK), show(&CAPACITY_WAIT), show(&UNSUBMITTED),
+                show(&SUBMIT_LOCK), show(&TRAVERSAL), take(&CAPACITY_BLOCKED), take(&FULL_ESCAPE)
+            );
         }
     }
 }
@@ -877,6 +889,8 @@ struct Lane {
     batch_starts: VecDeque<Option<std::time::Instant>>,
     #[cfg(feature = "diagnostics")]
     last_published: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    submit_called: Option<std::time::Instant>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -1226,11 +1240,17 @@ impl Lanes {
         trace_batch(id, &lane.unsubmitted, early);
         #[cfg(feature = "diagnostics")]
         let previous_reads = lane.reads.len();
+        #[cfg(feature = "diagnostics")]
+        let (called, traversal) = (lane.submit_called.take(), std::time::Instant::now());
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
+                    #[cfg(feature = "diagnostics")]
+                    if let (Some(inserted), Some(called)) = (read.note.inserted, called) {
+                        stats::UNSUBMITTED.record(called.saturating_duration_since(inserted));
+                    }
                     read.note.submitted(&read.request, early);
                     #[cfg(feature = "diagnostics")]
                     if let (Some(enqueued), Some(submitted)) = (read.note.enqueued, read.note.submitted) {
@@ -1241,6 +1261,8 @@ impl Lanes {
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
+        #[cfg(feature = "diagnostics")]
+        stats::TRAVERSAL.record(traversal.elapsed());
         lane.flush();
         // Workers cannot acquire the lanes lock until the entire batch has
         // been submitted. Do not count its preparation as worker queue time.
@@ -1274,6 +1296,8 @@ impl Lane {
             batch_starts: VecDeque::new(),
             #[cfg(feature = "diagnostics")]
             last_published: None,
+            #[cfg(feature = "diagnostics")]
+            submit_called: None,
         }
     }
 
@@ -1437,6 +1461,8 @@ struct Note {
     submitted: Option<std::time::Instant>,
     #[cfg(feature = "diagnostics")]
     ready: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    inserted: Option<std::time::Instant>,
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
@@ -1693,7 +1719,17 @@ fn queue(this: QueueRef, command: Command) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    let lock_start = std::time::Instant::now();
     let mut lanes = scheduler.lock();
+    #[cfg(feature = "diagnostics")]
+    {
+        stats::ENQUEUE_LOCK.record(lock_start.elapsed());
+    }
+    #[cfg(feature = "diagnostics")]
+    let mut capacity_wait = std::time::Duration::ZERO;
+    #[cfg(feature = "diagnostics")]
+    let mut blocked = false;
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             return; // closed: dropped (a status releases its array)
@@ -1703,6 +1739,8 @@ fn queue(this: QueueRef, command: Command) {
             break;
         }
         if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            stats::FULL_ESCAPE.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 queue = id,
                 commands = lane.unsubmitted.len(),
@@ -1712,10 +1750,24 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        #[cfg(feature = "diagnostics")]
+        let wait_start = std::time::Instant::now();
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        {
+            blocked = true;
+            capacity_wait += wait_start.elapsed();
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        stats::CAPACITY_WAIT.record(capacity_wait);
+        if blocked {
+            stats::CAPACITY_BLOCKED.fetch_add(1, Ordering::Relaxed);
+        }
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1734,6 +1786,12 @@ fn queue(this: QueueRef, command: Command) {
         }
         Command::Status(_) => lane.batch_starts.push_back(lane.batch_start.take()),
     }
+    #[cfg(feature = "diagnostics")]
+    let mut command = command;
+    #[cfg(feature = "diagnostics")]
+    if let Command::Read(read) = &mut command {
+        read.note.inserted = Some(std::time::Instant::now());
+    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
@@ -1745,6 +1803,8 @@ fn queue(this: QueueRef, command: Command) {
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
+    #[cfg(feature = "diagnostics")]
+    let called = std::time::Instant::now();
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -1752,6 +1812,13 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
+    #[cfg(feature = "diagnostics")]
+    {
+        stats::SUBMIT_LOCK.record(called.elapsed());
+        if let Some(lane) = lanes.lanes.get_mut(&id) {
+            lane.submit_called = Some(called);
+        }
+    }
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
@@ -2265,12 +2332,16 @@ mod tests {
     }
 
     fn new_queue(source_type: u64) -> *mut c_void {
+        queue_with(0x80, 0, source_type)
+    }
+
+    fn queue_with(capacity: u16, priority: i8, source_type: u64) -> *mut c_void {
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
             source_type,
-            capacity: 0x80,
-            priority: 0,
+            capacity,
+            priority,
             name: c"test".as_ptr(),
             unknown: 1,
         };
@@ -2682,6 +2753,115 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires exclusive access to the process-wide staging scheduler"]
+    fn public_queues_capacity_with_slow_staging() {
+        use std::sync::atomic::Ordering;
+        assert!(!half_submits(), "run without half submission");
+        let sched = scheduler().unwrap();
+        let queues = [queue_with(6, -1, 0), queue_with(6, 1, 0)];
+        let arrays = [status_array(2), status_array(2)];
+        let source = pattern(65536);
+        let small = compress_zlib(&source[..4096]);
+        let large = compress_zlib(&source);
+        let mut contents = small.clone();
+        contents.extend_from_slice(&large);
+        let (_dir, file) = file_with(&contents);
+        let mut output: Vec<Vec<Vec<u8>>> = (0..2).map(|_| {
+            [4096, 65536, 4096, 65536].into_iter().map(|n| vec![0; n]).collect()
+        }).collect();
+        {
+            let mut lanes = sched.lock();
+            assert_eq!(lanes.staged, 0);
+            // Model staging occupied by another slow job, then release it.
+            lanes.staged = 1;
+            lanes.staging = 1;
+        }
+        for id in 0..2 {
+            for buffer in &mut output[id][..2] {
+                let is_small = buffer.len() == 4096;
+                let r = request(ZLIB, buffer.as_mut_ptr().cast(), buffer.len(), file,
+                    if is_small { 0 } else { small.len() as u64 },
+                    if is_small { small.len() } else { large.len() });
+                enqueue(queues[id], &r);
+            }
+            enqueue_status(queues[id], arrays[id], 0);
+            void(queues[id], 0x30);
+        }
+        let release = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(250));
+            let scheduler = scheduler().unwrap();
+            let mut lanes = scheduler.lock();
+            lanes.staged = 0;
+            lanes.staging = STAGING;
+            scheduler.work.notify_all();
+        });
+        for id in 0..2 {
+            for buffer in &mut output[id][2..] {
+                let is_small = buffer.len() == 4096;
+                let r = request(ZLIB, buffer.as_mut_ptr().cast(), buffer.len(), file,
+                    if is_small { 0 } else { small.len() as u64 },
+                    if is_small { small.len() } else { large.len() });
+                enqueue(queues[id], &r);
+            }
+            enqueue_status(queues[id], arrays[id], 1);
+            void(queues[id], 0x30);
+        }
+        release.join().unwrap();
+        for id in 0..2 {
+            assert_eq!(wait(arrays[id], 0), S_OK);
+            assert_eq!(wait(arrays[id], 1), S_OK);
+            for buffer in &output[id] {
+                assert_eq!(buffer, &source[..buffer.len()]);
+            }
+            void(queues[id], 0x40);
+        }
+        println!("count:mean/p50/p95/max us: enqueue_lock={:?} capacity={:?} held={:?} submit_lock={:?} traversal={:?}; blocked={} escape={}",
+            stats::ENQUEUE_LOCK.take(), stats::CAPACITY_WAIT.take(), stats::UNSUBMITTED.take(),
+            stats::SUBMIT_LOCK.take(), stats::TRAVERSAL.take(),
+            stats::CAPACITY_BLOCKED.load(Ordering::Relaxed), stats::FULL_ESCAPE.load(Ordering::Relaxed));
+        assert!(stats::CAPACITY_BLOCKED.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn unsubmitted_burst_waits_for_caller() {
+        use std::time::{Duration, Instant};
+
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(-1, 2048));
+        l.lanes.insert(1, Lane::new(1, 2048));
+        for id in 0..2 {
+            for size in [4096, 1_048_576] {
+                read(&mut l, id, 0, size);
+            }
+            l.submit(id, false);
+        }
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+        }
+        let start = Instant::now();
+        for id in 0..2 {
+            for size in [4096, 1_048_576] {
+                read(&mut l, id, 0, size);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(l.start().is_none(), "unsubmitted work must not start");
+        for id in 0..2 {
+            l.submit(id, false);
+        }
+        let elapsed = start.elapsed();
+        let mut count = 0;
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+            count += 1;
+        }
+        println!("caller-held second burst: {} ms; {count} reads", elapsed.as_millis());
+        assert_eq!(count, 4);
+        assert!(elapsed >= Duration::from_millis(300));
     }
 
     #[test]
