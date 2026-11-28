@@ -9302,6 +9302,64 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+// Logarithmic microsecond buckets keep all frames, including long stalls,
+// without allocating or sorting on the presenting thread.
+struct FrameTimes {
+    bins: [u32; 2048],
+    count: u64,
+    max: u64,
+    over: [u64; 4],
+}
+
+impl Default for FrameTimes {
+    fn default() -> Self {
+        Self { bins: [0; 2048], count: 0, max: 0, over: [0; 4] }
+    }
+}
+
+impl FrameTimes {
+    fn add(&mut self, duration: std::time::Duration) {
+        let us = duration.as_micros().min(u128::from(u64::MAX)) as u64;
+        let exponent = 63 - us.max(1).leading_zeros() as usize;
+        let base = 1u64 << exponent;
+        let part = ((u128::from(us.saturating_sub(base)) * 32) / u128::from(base)) as usize;
+        self.bins[exponent * 32 + part.min(31)] += 1;
+        self.count += 1;
+        self.max = self.max.max(us);
+        for (count, limit) in self.over.iter_mut().zip([50, 100, 250, 1000]) {
+            *count += u64::from(duration > std::time::Duration::from_millis(limit));
+        }
+    }
+
+    // Nearest-rank percentile, reported as the upper edge of its bucket.
+    fn percentile(&self, percent: u64) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let rank = (self.count * percent).div_ceil(100);
+        let mut seen = 0;
+        for (i, count) in self.bins.iter().enumerate() {
+            seen += u64::from(*count);
+            if seen >= rank {
+                let base = 1u64 << (i / 32);
+                return (base as f64 * (1.0 + (i % 32 + 1) as f64 / 32.0)) / 1000.0;
+            }
+        }
+        0.0
+    }
+}
+
+impl std::fmt::Display for FrameTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frame times: {} intervals, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms; over 50/100/250/1000 ms: {}/{}/{}/{} (percentiles rounded up)",
+            self.count, self.percentile(50), self.percentile(95), self.percentile(99), self.max as f64 / 1000.0,
+            self.over[0], self.over[1], self.over[2], self.over[3]
+        )
+    }
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -9310,6 +9368,8 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+    frame_times: FrameTimes,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -9325,6 +9385,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last_frame: None,
+            frame_times: FrameTimes::default(),
             caption: None,
         }
     }
@@ -9350,6 +9412,10 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_frame.replace(now) {
+            self.frame_times.add(now.duration_since(last));
+        }
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -9378,6 +9444,7 @@ impl Meter {
         if five {
             self.logged = std::time::Instant::now();
         }
+        let frame_times = five.then(|| std::mem::take(&mut self.frame_times));
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
         meter_lines(move || {
@@ -9601,6 +9668,9 @@ impl Meter {
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
+                if let Some(frame_times) = frame_times {
+                    tracing::info!("{frame_times}");
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -9655,6 +9725,32 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod frame_times_tests {
+    use super::FrameTimes;
+    use std::time::Duration;
+
+    #[test]
+    fn percentiles_thresholds_and_reset() {
+        let mut times = FrameTimes::default();
+        assert_eq!(times.percentile(99), 0.0);
+        for ms in [10, 20, 50, 100, 250, 1000, 2000] {
+            times.add(Duration::from_millis(ms));
+        }
+        assert_eq!(times.count, 7);
+        assert_eq!(times.over, [4, 3, 2, 1]);
+        assert_eq!(times.max, 2_000_000);
+        assert!(times.percentile(50) >= 100.0 && times.percentile(50) < 104.0);
+        assert!(times.percentile(99) >= 2000.0 && times.percentile(99) < 2070.0);
+        println!("{}", times);
+        let taken = std::mem::take(&mut times);
+        assert_eq!(taken.count, 7);
+        assert_eq!(times.count, 0);
+        times.add(Duration::from_micros(50_001));
+        assert_eq!(times.over, [1, 0, 0, 0]);
     }
 }
 
@@ -11487,4 +11583,3 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(None), 10_000);
     }
 }
-
