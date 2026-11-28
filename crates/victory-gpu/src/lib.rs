@@ -47,6 +47,8 @@ pub mod external;
 pub mod fence;
 #[cfg(feature = "diagnostics")]
 pub mod stream_stats;
+#[cfg(feature = "diagnostics")]
+pub mod event_timeline;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;

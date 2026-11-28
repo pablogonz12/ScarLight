@@ -266,7 +266,13 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let lock_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedLock);
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    drop(lock_timeline);
+    #[cfg(feature = "diagnostics")]
+    let probe_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedProbe);
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -314,6 +320,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
+        #[cfg(feature = "diagnostics")]
+        drop(probe_timeline);
+        #[cfg(feature = "diagnostics")]
+        let _fence_timeline = crate::event_timeline::begin(crate::event_timeline::Stage::MappedFence);
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
@@ -9633,6 +9643,8 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::event_timeline::present(now, self.last_frame);
         if let Some(last) = self.last_frame.replace(now) {
             self.frame_times.add(now.duration_since(last));
         }

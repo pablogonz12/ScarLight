@@ -661,6 +661,7 @@ mod stats {
     }
 
     pub fn batch_published(status: &Status, start: Option<Instant>, now: Instant) {
+        victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StoragePublish);
         if let Some(start) = start {
             BATCH.record(now.duration_since(start));
         }
@@ -780,6 +781,8 @@ mod stats {
     }
 
     pub fn read_done(job: &Job, done: Instant, result: &Result<(), HRESULT>, lanes: &mut Lanes) {
+        victory_gpu::event_timeline::point_at(victory_gpu::event_timeline::Stage::StorageDone, done);
+        if let Some(submitted) = job.note.submitted { victory_gpu::event_timeline::interval(victory_gpu::event_timeline::Stage::StorageWork, submitted, done); }
         DEPTH.fetch_sub(1, Ordering::Relaxed);
         DONE.fetch_add(1, Ordering::Relaxed);
         if result.is_ok() {
@@ -1233,7 +1236,10 @@ impl Lanes {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
                     #[cfg(feature = "diagnostics")]
+                    victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StorageSubmit);
+                    #[cfg(feature = "diagnostics")]
                     if let (Some(enqueued), Some(submitted)) = (read.note.enqueued, read.note.submitted) {
+                        victory_gpu::event_timeline::interval(victory_gpu::event_timeline::Stage::StorageSubmitWait, enqueued, submitted);
                         stats::WAIT.record(submitted.duration_since(enqueued).as_millis() as u64);
                     }
                     lane.reads.push_back((seq, read));
@@ -1724,6 +1730,7 @@ fn queue(this: QueueRef, command: Command) {
     match &command {
         Command::Read(_) => {
             stats::enqueue();
+            victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StorageEnqueue);
             if lane.batch_start.is_none() {
                 let now = std::time::Instant::now();
                 if let Some(published) = lane.last_published.take() {
