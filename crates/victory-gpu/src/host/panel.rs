@@ -743,11 +743,30 @@ impl Buffers {
     }
 
     fn write_canvas(&mut self, canvas: Canvas) {
+        let turn = (self.turn + 1) % UPLOADS;
+        self.write_canvas_at(canvas, turn);
+    }
+
+    fn write_canvas_at(&mut self, canvas: Canvas, turn: usize) {
         let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
+        self.turn = turn;
+        // SAFETY: F8 selects a completed slot; F3 keeps its existing rotation.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
+    }
+}
+
+/// Present-copy flight which last read each graphics upload (zero is complete).
+#[derive(Default)]
+struct GraphicsFlights([u64; UPLOADS]);
+
+impl GraphicsFlights {
+    fn available(&self, finished: u64) -> Option<usize> {
+        self.0.iter().position(|&flight| flight <= finished)
+    }
+
+    fn sent(&mut self, slot: usize, flight: u64) {
+        self.0[slot] = flight;
     }
 }
 
@@ -770,6 +789,7 @@ pub(super) struct Panel {
     graphics_buffers: Option<Buffers>,
     graphics_last: Option<Instant>,
     graphics_failed: bool,
+    graphics_flights: GraphicsFlights,
 }
 
 impl Panel {
@@ -792,6 +812,7 @@ impl Panel {
             graphics_buffers: None,
             graphics_last: None,
             graphics_failed: false,
+            graphics_flights: GraphicsFlights::default(),
         }
     }
 
@@ -906,14 +927,14 @@ impl Panel {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
-    ) {
+    ) -> Option<usize> {
         self.last_size = (width, height);
-        self.draw_graphics(host, list, back, (width, height), format);
+        let graphics_upload = self.draw_graphics(host, list, back, (width, height), format);
         if !shown().load(Ordering::Relaxed) || self.failed {
-            return;
+            return graphics_upload;
         }
         let Some(snap) = self.snap.as_ref() else {
-            return;
+            return graphics_upload;
         };
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
@@ -927,36 +948,56 @@ impl Panel {
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else { return graphics_upload };
         if std::mem::take(&mut self.changed) {
             buffers.write(snap);
         }
         copy_panel(buffers, list, back, (width, height), 0, format);
         self.cost += began.elapsed();
+        graphics_upload
+    }
+
+    /// Stamp only the slot actually recorded on the just-submitted present list.
+    pub(super) fn graphics_submitted(&mut self, upload: Option<usize>, flight: u64) {
+        if let Some(upload) = upload {
+            self.graphics_flights.sent(upload, flight);
+        }
     }
 
     fn draw_graphics(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource,
-                     (width, height): (u32, u32), format: DXGI_FORMAT) {
+                     (width, height): (u32, u32), format: DXGI_FORMAT) -> Option<usize> {
         if !crate::external::graphics_panel_shown() || self.graphics_failed {
-            self.graphics_last = None;
-            return;
+            return None;
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.graphics_buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            // A previous present may still reference both card and upload resources.
+            // Retain them as the existing HUD does; the new set has no flights.
             std::mem::forget(self.graphics_buffers.take());
             self.graphics_buffers = Buffers::new(host, format, scale);
             self.graphics_failed = self.graphics_buffers.is_none();
             self.graphics_last = None;
+            self.graphics_flights = GraphicsFlights::default();
         }
-        let Some(buffers) = &mut self.graphics_buffers else { return };
+        let Some(buffers) = &mut self.graphics_buffers else { return None };
+        let mut upload = None;
         if self.graphics_last.is_none_or(|last| last.elapsed() >= EVERY) {
-            buffers.write_canvas(paint_graphics(width, height, crate::external::upscale_observation().as_ref()));
-            self.graphics_last = Some(Instant::now());
+            let finished = super::FINISHED.load(Ordering::Acquire);
+            if let Some(slot) = self.graphics_flights.available(finished) {
+                buffers.write_canvas_at(paint_graphics(width, height, crate::external::upscale_observation().as_ref()), slot);
+                self.graphics_last = Some(Instant::now());
+                upload = Some(slot);
+            }
+        }
+        // A deferred first refresh must not copy an uninitialized card buffer.
+        if !buffers.uploaded && !buffers.fresh {
+            return None;
         }
         let x = width.saturating_sub(size(scale).0);
         copy_panel(buffers, list, back, (width, height), x, format);
+        upload
     }
 }
 
@@ -1031,6 +1072,25 @@ fn busy_pct((pi, pt): (i64, i64), (ni, nt): (i64, i64)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_upload_slots_wait_for_actual_present_completion() {
+        let mut flights = GraphicsFlights::default();
+        for number in 11..15 {
+            let slot = flights.available(10).unwrap();
+            flights.sent(slot, number);
+        }
+        // Reopening repeatedly does not reset flight ownership.
+        for _ in 0..20 {
+            assert_eq!(flights.available(10), None);
+        }
+        assert_eq!(flights.available(11), Some(0));
+        flights.sent(0, 15);
+        assert_eq!(flights.available(11), None);
+        assert_eq!(flights.available(12), Some(1));
+        flights.sent(1, 0); // synchronous submission already completed
+        assert_eq!(flights.available(10), Some(1));
+    }
 
     #[test]
     fn graphics_view_does_not_change_f3_visibility() {

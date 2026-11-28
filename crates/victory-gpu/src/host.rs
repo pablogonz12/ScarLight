@@ -10770,7 +10770,7 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, copy, &back, (width, height), format);
+            let graphics_upload = p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10803,6 +10803,9 @@ impl Host {
                     0
                 }
             };
+            // The presenter lock covers both recording the upload and stamping
+            // its actual submission, before another present can reuse a slot.
+            p.panel.graphics_submitted(graphics_upload, flown);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
