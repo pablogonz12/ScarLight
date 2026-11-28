@@ -6969,7 +6969,7 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -6977,7 +6977,7 @@ impl<'a> Lower<'a> {
     }
 
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, true)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -6990,24 +6990,37 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
+    fn slot_word(&mut self, src: &Source, choices: bool) -> Result<Option<V>, Why> {
+        if !choices && !matches!(src, Source::Loaded { .. }) {
             return Ok(None);
         }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
+        let is_heap = |s: &Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = s else {
+                return false;
+            };
+            self.scalar.get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        };
+        let leaves = src.leaves();
+        if !leaves.iter().any(|s| is_heap(s)) {
+            return Ok(None);
+        }
+        if !leaves.iter().all(|s| is_heap(s)) {
+            return Err("a descriptor choosing between heap and non-heap views");
+        }
+        let key = match src {
+            Source::Loaded { load, first } => Some((self.cur, *load, *first)),
+            _ => None,
+        };
+        if let Some(v) = key.and_then(|key| self.strides.get(&key).copied()) {
             return Ok(Some(v));
         }
+        let slot = match src {
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            _ => self.lane_heap_index(src, false)?,
+        };
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -7030,7 +7043,9 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
-        self.strides.insert(key, v);
+        if let Some(key) = key {
+            self.strides.insert(key, v);
+        }
         Ok(Some(v))
     }
 

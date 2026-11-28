@@ -446,6 +446,7 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 // Descriptor words read as numbers: kept in their own file (lower.rs is at the size limit).
 mod code_table;
 mod formats;
+mod heap_d16;
 mod singles;
 mod switches;
 mod widened_exec;
