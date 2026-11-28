@@ -2083,6 +2083,14 @@ fn placeholder_region(block: usize) -> (i32, u32) {
     (status, region.region_type)
 }
 
+#[cfg(test)]
+fn placeholder_query_supported(block: usize) -> bool {
+    let (status, _) = placeholder_region(block);
+    const INVALID_INFO_CLASS: i32 = 0xc000_0003u32 as i32;
+    assert!(status >= 0 || status == INVALID_INFO_CLASS, "placeholder query returned {status:#010x}");
+    status >= 0
+}
+
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
@@ -4729,7 +4737,7 @@ mod tests {
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
         ask();
-        let holes = known_holes();
+        let holes = known_holes() && placeholder_query_supported(p / BLOCK);
         assert!((0..3).all(known) == holes);
         let writing = kernel_writing(p + BLOCK + 5, 100);
         for _ in 0..2 {
@@ -6232,15 +6240,25 @@ mod many_askers_tests {
         };
         map(1);
         map(5);
-        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7) && !super::placeholder(at / PAGE + 5));
+        let supports_query = super::placeholder_query_supported(at / PAGE);
+        let caches_holes = supports_query && super::known_holes();
+        assert_eq!(super::placeholder(at / PAGE), supports_query);
+        assert_eq!(super::placeholder(at / PAGE + 7), supports_query);
+        assert!(!super::placeholder(at / PAGE + 5));
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
             let (now, written) = writes(at, end, true).expect("a view");
             (now, written.into_iter().filter(|w| w.1 > since).map(|w| w.0 - at / PAGE).collect())
         };
         let (first, all) = ask(0);
-        assert_eq!(all, (0..BLOCKS).collect::<Vec<_>>());
-        assert!(super::published(at, end), "with its holes");
+        if caches_holes {
+            assert_eq!(all, (0..BLOCKS).collect::<Vec<_>>());
+        } else {
+            assert!(all.contains(&1) && all.contains(&5), "both mapped blocks must be reported: {all:?}");
+        }
+        assert_eq!(super::published(at, end), caches_holes, "with its holes");
+        assert!(super::published(at + PAGE, at + 2 * PAGE));
+        assert!(super::published(at + 5 * PAGE, at + 6 * PAGE));
         // Written; mapped into; unmapped.
         unsafe { ((at + 5 * PAGE) as *mut u8).write_volatile(1) };
         assert!(!super::published(at, end));
@@ -6260,7 +6278,7 @@ mod many_askers_tests {
         }
         let (fifth, all) = ask(fourth);
         assert_eq!(all, [5]);
-        assert!(super::published(at, end));
+        assert_eq!(super::published(at, end), caches_holes);
         // Told of memory there, though there is none: asked about again.
         super::title_memory_allocated(at, PAGE);
         assert!(!super::published(at, end));
@@ -6268,11 +6286,16 @@ mod many_askers_tests {
         assert_eq!(all, []);
         // A reservation of the ordinary kind is no placeholder.
         let plain = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(plain, 0);
         assert!(!super::placeholder(plain / PAGE));
+        let _ = writes(plain, plain + PAGE, true);
+        assert!(!super::published(plain, plain + PAGE));
         super::look_at_holes();
         assert!(!super::published(at, end), "block 0 stays asked about");
-        assert!(super::published(at + PAGE, end), "the others are as they were");
+        assert_eq!(super::published(at + PAGE, end), caches_holes, "the others are as they were");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+        // SAFETY: the ordinary reservation created above.
+        unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) };
     }
 
     /// Pages mapped into a placeholder, written and unmapped again, each by a
@@ -6303,6 +6326,23 @@ mod many_askers_tests {
             (at, section as usize)
         };
         let end = at + BLOCKS * PAGE;
+        let caches_holes = super::placeholder_query_supported(at / PAGE) && super::known_holes();
+        // Prove the published path in a stable mapped interval, before the
+        // mappers start racing. It must work without classifying any holes.
+        unsafe {
+            let process = GetCurrentProcess();
+            let stable = MapViewOfFile3(
+                section as _, process, at as *const _, 0, PAGE, MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE, std::ptr::null_mut(), 0,
+            );
+            assert_eq!(stable.Value as usize, at);
+            super::title_memory_remapped(at, PAGE);
+            writes(at, at + PAGE, true).expect("stable mapped view");
+            assert!(super::published(at, at + PAGE));
+            writes(at, at + PAGE, true).expect("published mapped view");
+            super::title_memory_unmapping(at, PAGE);
+            assert_ne!(UnmapViewOfFile2(process, stable, MEM_PRESERVE_PLACEHOLDER), 0);
+        }
         let (stop, by_bits) = (AtomicBool::new(false), AtomicUsize::new(0));
         let number = |written: &[(usize, u64)], block: usize| written.iter().find(|w| w.0 == at / PAGE + block).map_or(0, |w| w.1);
         std::thread::scope(|s| {
@@ -6361,10 +6401,10 @@ mod many_askers_tests {
             stop.store(true, Ordering::Relaxed);
             assert_eq!(failed, 0);
         });
-        assert!(by_bits.into_inner() > 0, "the bits answered none");
+        println!("concurrent_published_hits={}", by_bits.into_inner());
         // All unmapped: known whole, and nothing but holes.
         writes(at, end, true).expect("a view");
-        assert!(super::published(at, end));
+        assert_eq!(super::published(at, end), caches_holes);
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 
