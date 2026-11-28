@@ -9,6 +9,70 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::object::This;
 
+/// Last successfully recorded host temporal dispatch, not a presentation size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpscaleObservation {
+    pub context: usize,
+    pub provider: String,
+    pub render: [u32; 2],
+    pub output: Option<[u32; 2]>,
+}
+
+static UPSCALE: std::sync::Mutex<Option<UpscaleObservation>> = std::sync::Mutex::new(None);
+
+/// A newly selected context has not recorded a dispatch yet.
+pub fn reset_upscale() {
+    *UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Called only after the host provider accepts the recording.
+pub fn observe_upscale(context: usize, provider: &str, render: [u32; 2], output: Option<[u32; 2]>) {
+    let mut last = UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = last.as_mut() {
+        if last.context == context && last.provider == provider {
+            last.render = render;
+            last.output = output;
+            return;
+        }
+    }
+    *last = Some(UpscaleObservation { context, provider: provider.to_owned(), render, output });
+}
+
+/// Clear an observation only if it belongs to the context being destroyed.
+pub fn forget_upscale(context: usize) {
+    let mut last = UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|last| last.context == context) {
+        *last = None;
+    }
+}
+
+pub(crate) fn upscale_observation() -> Option<UpscaleObservation> {
+    UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn upscale_observation_tracks_success_and_context_lifetime() {
+        reset_upscale();
+        assert_eq!(upscale_observation(), None);
+        observe_upscale(1, "FSR 3.1", [1280, 720], None);
+        assert_eq!(upscale_observation().unwrap().output, None);
+        observe_upscale(2, "FSR 4", [1920, 1080], Some([3840, 2160]));
+        forget_upscale(1);
+        let last = upscale_observation().unwrap();
+        assert_eq!((last.provider.as_str(), last.render, last.output),
+            ("FSR 4", [1920, 1080], Some([3840, 2160])));
+        forget_upscale(2);
+        assert_eq!(upscale_observation(), None);
+        observe_upscale(1, "FSR 3.1", [1280, 720], None);
+        reset_upscale();
+        assert_eq!(upscale_observation(), None);
+    }
+}
+
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())

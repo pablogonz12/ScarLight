@@ -26,7 +26,7 @@ const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 540;
-const BASE_H: u32 = 354;
+const BASE_H: u32 = 394;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -455,6 +455,7 @@ impl Counters {
 
 /// Snapshot of data rendered onto the HUD canvas.
 struct Snapshot {
+    upscale: Option<crate::external::UpscaleObservation>,
     fps: f64,
     frame_ms: f64,
     gpu_ms: f64,
@@ -548,7 +549,7 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
 
     // 2. Resolution | draws | GPU ms.
-    let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
+    let row2 = format!("PRESENT {}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
     c.text_sep(14, 48, 2, WHITE, &trunc(&row2, 43));
 
     // 3. Frame | submit | 1% low | max.
@@ -655,7 +656,21 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     );
     c.text_sep(val_x, 328, 2, WHITE, &trunc(&ram_line, max_chars));
 
+    let lines = upscale_lines(s.upscale.as_ref());
+    c.text_sep(14, 350, 2, MUTED, &trunc(&lines[0], 43));
+    c.text_sep(14, 370, 2, MUTED, &trunc(&lines[1], 43));
     c
+}
+
+fn upscale_lines(observation: Option<&crate::external::UpscaleObservation>) -> [String; 2] {
+    match observation {
+        None => ["HOST FSR: INACTIVE / UNKNOWN".into(), "DISPATCH SIZE: UNKNOWN".into()],
+        Some(o) => [
+            format!("HOST FSR: {}", o.provider.chars().map(|c| if c.is_ascii() { c.to_ascii_uppercase() } else { '?' }).collect::<String>()),
+            format!("LAST {}X{} TO {}", o.render[0], o.render[1], o.output
+                .map_or_else(|| "UNKNOWN".into(), |[w, h]| format!("{w}X{h}"))),
+        ],
+    }
 }
 
 /// The buffers of a box that size and format.
@@ -820,6 +835,7 @@ impl Panel {
         let (gpu_name, dedicated) = gpu_info(host);
 
         self.snap = Some(Snapshot {
+            upscale: crate::external::upscale_observation(),
             fps,
             frame_ms: ms,
             gpu_ms,
@@ -996,8 +1012,20 @@ mod tests {
     }
 
     #[test]
+    fn upscale_lines_distinguish_unknown_and_observed_dispatch() {
+        assert_eq!(upscale_lines(None), ["HOST FSR: INACTIVE / UNKNOWN", "DISPATCH SIZE: UNKNOWN"]);
+        let mut observed = crate::external::UpscaleObservation {
+            context: 1, provider: "FSR 3.1".into(), render: [1280, 720], output: None,
+        };
+        assert_eq!(upscale_lines(Some(&observed)), ["HOST FSR: FSR 3.1", "LAST 1280X720 TO UNKNOWN"]);
+        observed.output = Some([2560, 1440]);
+        assert_eq!(upscale_lines(Some(&observed))[1], "LAST 1280X720 TO 2560X1440");
+    }
+
+    #[test]
     fn a_box_is_painted() {
         let snap = Snapshot {
+            upscale: None,
             fps: 32.0,
             frame_ms: 31.2,
             gpu_ms: 28.7,

@@ -522,6 +522,7 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
+    victory_gpu::external::reset_upscale();
     CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
         unsafe { *context } as usize,
         Arc::new(Context {
@@ -562,6 +563,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     let code = unsafe { (host.destroy)(context, memory) };
     if code == OK {
         *live = false;
+        victory_gpu::external::forget_upscale(Arc::as_ptr(&ctx) as usize);
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent Create may already have reused the released SDK address.
         if contexts
@@ -759,6 +761,12 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        victory_gpu::external::observe_upscale(
+            ctx as *const Context as usize,
+            &host.provider_name,
+            dispatch.render_size,
+            (dispatch.upscale_size != [0, 0]).then_some(dispatch.upscale_size),
+        );
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
