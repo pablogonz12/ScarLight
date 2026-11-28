@@ -9342,7 +9342,8 @@ impl FrameTimes {
             seen += u64::from(*count);
             if seen >= rank {
                 let base = 1u64 << (i / 32);
-                return (base as f64 * (1.0 + (i % 32 + 1) as f64 / 32.0)) / 1000.0;
+                return ((base as f64 * (1.0 + (i % 32 + 1) as f64 / 32.0)) / 1000.0)
+                    .min(self.max as f64 / 1000.0);
             }
         }
         0.0
@@ -9353,7 +9354,7 @@ impl std::fmt::Display for FrameTimes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "frame times: {} intervals, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms; over 50/100/250/1000 ms: {}/{}/{}/{} (percentiles rounded up)",
+            "frame times: {} frames, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms; over 50/100/250/1000 ms: {}/{}/{}/{} (percentiles rounded up)",
             self.count, self.percentile(50), self.percentile(95), self.percentile(99), self.max as f64 / 1000.0,
             self.over[0], self.over[1], self.over[2], self.over[3]
         )
@@ -9745,6 +9746,9 @@ mod frame_times_tests {
         assert_eq!(times.max, 2_000_000);
         assert!(times.percentile(50) >= 100.0 && times.percentile(50) < 104.0);
         assert!(times.percentile(99) >= 2000.0 && times.percentile(99) < 2070.0);
+        assert!(times.percentile(50) <= times.percentile(95));
+        assert!(times.percentile(95) <= times.percentile(99));
+        assert!(times.percentile(99) <= times.max as f64 / 1000.0);
         println!("{}", times);
         let taken = std::mem::take(&mut times);
         assert_eq!(taken.count, 7);
