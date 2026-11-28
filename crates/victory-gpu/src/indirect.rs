@@ -2681,7 +2681,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
 
     #[test]
     fn verifier_mesh_grid_readback() {
-        let mut gpu = WarpHarness::on(false).expect("hardware D3D12 harness required");
+        let gpu = WarpHarness::on(false).expect("hardware D3D12 harness required");
         eprintln!("stage: before mapped source/budget/readback buffers");
         let records: [[u32; 4]; 5] = [
             [3, 2, 4, 0xabc00001], [3, 1, 1, 0xabc00002],
@@ -2739,7 +2739,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // must charge its cost twice. The count-buffer case leaves all
         // destination bytes untouched when the count is zero.
         fn case(mode: u32, words: [u32; 4], count: u32, before: u32, expected: [u32; 3], after: u32) {
-            let mut gpu = WarpHarness::on(false).expect("hardware D3D12 harness required");
+            let gpu = WarpHarness::on(false).expect("hardware D3D12 harness required");
             let (src, src_ptr, src_gpu) = gpu.shared_buffer(256);
             let (count_buf, count_ptr, _) = gpu.shared_buffer(256);
             let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
