@@ -686,15 +686,16 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 }
 
 fn retire_started<T>(object: T, wrap: impl FnOnce(T) -> Retired) {
+    #[cfg(test)]
+    if retirement_lag_tests::isolated() {
+        retirement_lag_tests::retire_isolated(object, wrap);
+        return;
+    }
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     let lag = bury_lag();
-    let result = if lag == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        Err(object)
-    } else {
-        enqueue_retirement(retired(), &FINISHED, started, lag, object, wrap)
-    };
+    let result = retire_sampled(object, wrap, started, lag, &FINISHED, retired);
     match result {
         Ok(()) => {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -703,6 +704,21 @@ fn retire_started<T>(object: T, wrap: impl FnOnce(T) -> Retired) {
             RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
             drop(ready);
         }
+    }
+}
+
+fn retire_sampled<'a, T>(
+    object: T,
+    wrap: impl FnOnce(T) -> Retired,
+    started: u64,
+    lag: u64,
+    finished: &std::sync::atomic::AtomicU64,
+    shard: impl FnOnce() -> std::sync::MutexGuard<'a, std::collections::VecDeque<(u64, Retired)>>,
+) -> Result<(), T> {
+    if lag == 0 && started <= finished.load(Ordering::Acquire) {
+        Err(object)
+    } else {
+        enqueue_retirement(shard(), finished, started, lag, object, wrap)
     }
 }
 
@@ -746,22 +762,218 @@ fn bury_lag() -> u64 {
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
-            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
-        };
-        drop(done);
+        bury_shard(part, finished);
     }
+}
+
+fn bury_shard(part: &Mutex<std::collections::VecDeque<(u64, Retired)>>, finished: u64) {
+    let done: Vec<(u64, Retired)> = {
+        let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n == 0 { return; }
+        retired.drain(..n).collect()
+    };
+    drop(done);
 }
 
 #[cfg(test)]
 mod retirement_lag_tests {
     use super::*;
-    use std::{collections::VecDeque, sync::{Arc, atomic::AtomicU64}};
+    use std::{cell::RefCell, collections::VecDeque, sync::{Arc, atomic::{AtomicU32, AtomicU64}, mpsc}, time::Duration};
+
+    type Shard = Mutex<VecDeque<(u64, Retired)>>;
+    struct Isolated {
+        shard: Arc<Shard>,
+        finished: Arc<AtomicU64>,
+        started: AtomicU64,
+        sampled: mpsc::SyncSender<u64>,
+        resume: mpsc::Receiver<()>,
+    }
+    thread_local! {
+        static ISOLATED: RefCell<Option<Isolated>> = const { RefCell::new(None) };
+    }
+    pub(super) fn isolated() -> bool {
+        ISOLATED.with(|state| state.borrow().is_some())
+    }
+    pub(super) fn retire_isolated<T>(object: T, wrap: impl FnOnce(T) -> Retired) {
+        ISOLATED.with(|state| {
+            let state = state.borrow();
+            let state = state.as_ref().unwrap();
+            let started = state.started.load(Ordering::Acquire);
+            state.sampled.send(started).unwrap();
+            state.resume.recv_timeout(Duration::from_secs(20)).expect("resume retirement");
+            if let Err(ready) = retire_sampled(object, wrap, started, 16, &state.finished, || state.shard.lock().unwrap()) {
+                drop(ready);
+            }
+        });
+    }
+
+    struct Lifetime {
+        id: usize,
+        shard: Arc<Shard>,
+        events: Arc<Mutex<Vec<(usize, bool)>>>,
+    }
+    impl Drop for Lifetime {
+        fn drop(&mut self) {
+            let unlocked = self.shard.try_lock().is_ok();
+            self.events.lock().unwrap().push((self.id, unlocked));
+        }
+    }
+
+    // A real COM IUnknown stored as resource private data: its last release
+    // observes destruction of the actual D3D12 resource, not a guessed refcount.
+    #[repr(C)]
+    struct Notice {
+        methods: &'static [*const (); 3],
+        references: AtomicU32,
+        _lifetime: Lifetime,
+    }
+    struct Methods([*const (); 3]);
+    // SAFETY: immutable function addresses.
+    unsafe impl Sync for Methods {}
+    static METHODS: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
+    unsafe extern "system" fn query(this: *mut std::ffi::c_void, iid: *const windows::core::GUID, out: *mut *mut std::ffi::c_void) -> windows::core::HRESULT {
+        use windows::core::Interface;
+        if out.is_null() { return windows::core::HRESULT(0x8000_4003u32 as i32); }
+        unsafe {
+            if iid.as_ref().is_some_and(|id| *id == windows::core::IUnknown::IID) {
+                add_ref(this);
+                *out = this;
+                return windows::core::HRESULT(0);
+            }
+            *out = std::ptr::null_mut();
+        }
+        windows::core::HRESULT(0x8000_4002u32 as i32)
+    }
+    unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
+        unsafe { (*this.cast::<Notice>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+    unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+        unsafe {
+            let left = (*this.cast::<Notice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+            if left == 0 { drop(Box::from_raw(this.cast::<Notice>())); }
+            left
+        }
+    }
+    fn resource(lifetime: Lifetime) -> ID3D12Resource {
+        use windows::{core::{GUID, IUnknown, Interface}, Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0};
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("real D3D12 device"); }
+        let device = device.unwrap();
+        let mut made = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
+                    DepthOrArraySize: 1, MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut made,
+            ).expect("real committed resource");
+        }
+        let resource: ID3D12Resource = made.unwrap();
+        let notice = Box::new(Notice { methods: &METHODS.0, references: AtomicU32::new(1), _lifetime: lifetime });
+        unsafe {
+            let notice = IUnknown::from_raw(Box::into_raw(notice).cast());
+            resource.SetPrivateDataInterface(&GUID::from_u128(0xb13ac454_8ae3_4a6b_92dc_9914c31b4f66), &notice).expect("private data lifetime");
+        }
+        resource
+    }
+
+    fn worker(
+        shard: &Arc<Shard>, finished: &Arc<AtomicU64>, events: &Arc<Mutex<Vec<(usize, bool)>>>,
+        serial: u64, id: usize, unboxed: bool,
+    ) -> (std::thread::JoinHandle<()>, mpsc::Receiver<u64>, mpsc::SyncSender<()>) {
+        let (sampled_tx, sampled_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let state = Isolated {
+            shard: shard.clone(), finished: finished.clone(), started: AtomicU64::new(serial),
+            sampled: sampled_tx, resume: resume_rx,
+        };
+        let lifetime = Lifetime { id, shard: shard.clone(), events: events.clone() };
+        let thread = std::thread::spawn(move || {
+            struct Clear;
+            impl Drop for Clear {
+                fn drop(&mut self) { ISOLATED.with(|state| { state.borrow_mut().take(); }); }
+            }
+            ISOLATED.with(|slot| *slot.borrow_mut() = Some(state));
+            let _clear = Clear;
+            if unboxed { retire_resource(resource(lifetime)); }
+            else { retire(lifetime); }
+        });
+        (thread, sampled_rx, resume_tx)
+    }
+    fn sampled(rx: &mpsc::Receiver<u64>, serial: u64) {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).expect("worker sampled"), serial);
+    }
+    fn complete(shard: &Shard, finished: &AtomicU64, serial: u64) {
+        finished.store(serial, Ordering::Release);
+        bury_shard(shard, serial.saturating_sub(16));
+    }
+    fn events(events: &Mutex<Vec<(usize, bool)>>) -> Vec<(usize, bool)> {
+        events.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn wrapper_shard_race_nonzero_lag_both_ownership_modes() {
+        for unboxed in [false, true] {
+            // Drain overtakes the wrapper, but not the full lag: enqueue,
+            // retain through the next ineligible drain, and then release.
+            let shard = Arc::new(Mutex::new(VecDeque::new()));
+            let finished = Arc::new(AtomicU64::new(6));
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let (thread, rx, resume) = worker(&shard, &finished, &drops, 7, 1, unboxed);
+            sampled(&rx, 7);
+            complete(&shard, &finished, 22);
+            resume.send(()).unwrap();
+            thread.join().unwrap();
+            assert_eq!(shard.lock().unwrap().len(), 1);
+            assert!(events(&drops).is_empty());
+            complete(&shard, &finished, 22);
+            assert!(events(&drops).is_empty());
+            complete(&shard, &finished, 23);
+            assert_eq!(events(&drops), [(1, true)]);
+            assert!(shard.lock().unwrap().is_empty());
+
+            // Final eligible drain overtakes enqueue: wrapper drops at once,
+            // after the lock has been returned, even with nonzero lag.
+            let shard = Arc::new(Mutex::new(VecDeque::new()));
+            let finished = Arc::new(AtomicU64::new(6));
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let (thread, rx, resume) = worker(&shard, &finished, &drops, 7, 2, unboxed);
+            sampled(&rx, 7);
+            complete(&shard, &finished, 23);
+            resume.send(()).unwrap();
+            thread.join().unwrap();
+            assert_eq!(events(&drops), [(2, true)]);
+            assert!(shard.lock().unwrap().is_empty());
+
+            // An older sampled serial overtakes a newer, still-ineligible
+            // head. It cannot bypass that head even after the empty-shard
+            // fast-drop condition would otherwise hold.
+            let shard = Arc::new(Mutex::new(VecDeque::new()));
+            let finished = Arc::new(AtomicU64::new(6));
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let (old, old_rx, old_resume) = worker(&shard, &finished, &drops, 7, 4, unboxed);
+            sampled(&old_rx, 7);
+            let (head, head_rx, head_resume) = worker(&shard, &finished, &drops, 9, 3, unboxed);
+            sampled(&head_rx, 9);
+            head_resume.send(()).unwrap();
+            head.join().unwrap();
+            complete(&shard, &finished, 24); // cutoff 8: head 9 blocks.
+            old_resume.send(()).unwrap();
+            old.join().unwrap();
+            assert_eq!(shard.lock().unwrap().iter().map(|(at, _)| *at).collect::<Vec<_>>(), [9, 7]);
+            complete(&shard, &finished, 24);
+            assert!(events(&drops).is_empty());
+            complete(&shard, &finished, 25);
+            assert_eq!(events(&drops), [(3, true), (4, true)]);
+            assert!(shard.lock().unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn late_enqueue_after_the_final_drain_observes_full_lag() {
