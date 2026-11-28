@@ -246,6 +246,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_KILLFOCUS {
+        super::gameinput::graphics_focus_lost();
+    }
+    if consume_graphics_key_message(victory_gpu::external::graphics_panel_enabled(), message, wparam) {
+        return 0;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -300,6 +306,10 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+fn consume_graphics_key_message(enabled: bool, message: u32, wparam: WPARAM) -> bool {
+    enabled && wparam == 0x77 && matches!(message, wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP)
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -435,6 +445,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_key_message_filter_is_narrow() {
+        for message in [wm::WM_KEYDOWN, wm::WM_KEYUP, wm::WM_SYSKEYDOWN, wm::WM_SYSKEYUP] {
+            assert!(consume_graphics_key_message(true, message, 0x77));
+            assert!(!consume_graphics_key_message(false, message, 0x77));
+            assert!(!consume_graphics_key_message(true, message, 0x72));
+        }
+        assert!(!consume_graphics_key_message(true, wm::WM_CHAR, 0x77));
+    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 

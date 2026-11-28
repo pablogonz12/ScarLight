@@ -119,6 +119,11 @@ const GTA_BUTTONS: [(u8, u32); 26] = [
 /// game window's client area while locked.
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GRAPHICS_BLURS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn graphics_focus_lost() {
+    GRAPHICS_BLURS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Returns true while GTA mouse-look lock (`~` / `F2`) is active and the
 /// cursor should be hidden inside the client area.
@@ -1370,6 +1375,35 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        graphics_key: GraphicsKey,
+        graphics_blurs: u64,
+    }
+
+    const GRAPHICS_VK: u8 = 0x77; // F8
+
+    #[derive(Default)]
+    struct GraphicsKey {
+        armed: bool,
+    }
+
+    impl GraphicsKey {
+        fn update(&mut self, enabled: bool, focused: bool, physical_down: bool) -> bool {
+            if !enabled || !focused {
+                self.armed = false;
+                return false;
+            }
+            if !physical_down {
+                self.armed = true;
+                return false;
+            }
+            std::mem::take(&mut self.armed)
+        }
+    }
+
+    fn filter_graphics_key(down: &mut Vec<u8>, enabled: bool) {
+        if enabled {
+            down.retain(|&vk| vk != GRAPHICS_VK);
+        }
     }
 
     impl Host {
@@ -1438,7 +1472,17 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
+            let graphics_enabled = victory_gpu::external::graphics_panel_enabled();
+            let blurs = GRAPHICS_BLURS.load(Ordering::Relaxed);
+            if self.graphics_blurs != blurs {
+                self.graphics_key.armed = false;
+                self.graphics_blurs = blurs;
+            }
+            // Scripted input never opens the panel or reaches the title as F8.
+            filter_graphics_key(&mut down, graphics_enabled);
+            let focused = focused();
+            let mut physical_f8 = false;
+            if focused {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1446,8 +1490,13 @@ mod host {
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
+                physical_f8 = held.contains(&GRAPHICS_VK);
                 down.extend(held);
             }
+            if self.graphics_key.update(graphics_enabled, focused, physical_f8) {
+                victory_gpu::external::toggle_graphics_panel();
+            }
+            filter_graphics_key(&mut down, graphics_enabled);
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
@@ -1601,6 +1650,7 @@ mod host {
             "Down" => 0x28,
             "Left" => 0x25,
             "Right" => 0x27,
+            "F8" => GRAPHICS_VK,
             k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
                 k.as_bytes()[0].to_ascii_uppercase()
             }
@@ -1731,6 +1781,30 @@ mod host {
     /// The foreground window is one of ours (the title's or our fallback).
     fn focused() -> bool {
         foreground_window().is_some()
+    }
+
+    #[test]
+    fn graphics_key_requires_focused_release_and_one_press_per_hold() {
+        let mut key = GraphicsKey::default();
+        assert!(!key.update(true, true, true));
+        assert!(!key.update(true, true, false));
+        assert!(key.update(true, true, true));
+        assert!(!key.update(true, true, true));
+        assert!(!key.update(true, false, false));
+        assert!(!key.update(true, true, true));
+        assert!(!key.update(true, true, false));
+        assert!(key.update(true, true, true));
+        assert!(!key.update(false, true, false));
+        assert!(!key.update(true, true, true));
+    }
+
+    #[test]
+    fn graphics_filter_preserves_f3_and_disabled_input() {
+        let mut keys = vec![0x72, GRAPHICS_VK, 0x41, GRAPHICS_VK];
+        filter_graphics_key(&mut keys, false);
+        assert_eq!(keys, [0x72, GRAPHICS_VK, 0x41, GRAPHICS_VK]);
+        filter_graphics_key(&mut keys, true);
+        assert_eq!(keys, [0x72, 0x41]);
     }
 
     /// Recenters the cursor at `(cx, cy)` and reads back its actual screen

@@ -9,6 +9,33 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::object::This;
 
+/// The separate graphics status view is opt-in and starts closed.
+pub fn graphics_panel_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_GRAPHICS_PANEL"))
+}
+
+static GRAPHICS_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn toggle_graphics_panel() {
+    toggle_graphics_flag(&GRAPHICS_SHOWN, graphics_panel_enabled());
+}
+
+fn toggle_graphics_flag(flag: &std::sync::atomic::AtomicBool, enabled: bool) {
+    if enabled {
+        flag.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn graphics_panel_shown() -> bool {
+    graphics_panel_enabled() && GRAPHICS_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_toggle_graphics() {
+    toggle_graphics_flag(&GRAPHICS_SHOWN, true);
+}
+
 /// Last successfully recorded host temporal dispatch, not a presentation size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpscaleObservation {
@@ -114,6 +141,21 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn graphics_visibility_is_separate_and_opt_in() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let graphics = AtomicBool::new(false);
+        let f3 = AtomicBool::new(true);
+        toggle_graphics_flag(&graphics, false);
+        assert!(!graphics.load(Ordering::Relaxed));
+        toggle_graphics_flag(&graphics, true);
+        assert!(graphics.load(Ordering::Relaxed));
+        assert!(f3.load(Ordering::Relaxed));
+        toggle_graphics_flag(&graphics, true);
+        assert!(!graphics.load(Ordering::Relaxed));
+        assert!(f3.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn upscale_observation_tracks_success_and_context_lifetime() {

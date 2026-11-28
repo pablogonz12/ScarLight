@@ -673,6 +673,23 @@ fn upscale_lines(observation: Option<&crate::external::UpscaleObservation>) -> [
     }
 }
 
+fn paint_graphics(width: u32, height: u32, observation: Option<&crate::external::UpscaleObservation>) -> Canvas {
+    let mut c = Canvas::new(BASE_W, BASE_H, BG);
+    c.border(0, 0, BASE_W, BASE_H, BORDER);
+    c.text(14, 16, 2, LABEL, "GRAPHICS STATUS / READ ONLY");
+    let present = if width == 0 || height == 0 {
+        "PRESENT: UNKNOWN".to_owned()
+    } else {
+        format!("PRESENT: {width}X{height}")
+    };
+    c.text(14, 48, 2, WHITE, &present);
+    let lines = upscale_lines(observation);
+    c.text_sep(14, 76, 2, WHITE, &trunc(&lines[0], 43));
+    c.text_sep(14, 100, 2, WHITE, &trunc(&lines[1], 43));
+    c.text(14, 136, 2, MUTED, "LAST SUCCESSFUL HOST RECORDING");
+    c
+}
+
 /// The buffers of a box that size and format.
 struct Buffers {
     format: DXGI_FORMAT,
@@ -722,7 +739,11 @@ impl Buffers {
     }
 
     fn write(&mut self, snap: &Snapshot) {
-        let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
+        self.write_canvas(paint_hud(snap));
+    }
+
+    fn write_canvas(&mut self, canvas: Canvas) {
+        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -746,6 +767,9 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    graphics_buffers: Option<Buffers>,
+    graphics_last: Option<Instant>,
+    graphics_failed: bool,
 }
 
 impl Panel {
@@ -765,6 +789,9 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            graphics_buffers: None,
+            graphics_last: None,
+            graphics_failed: false,
         }
     }
 
@@ -881,6 +908,7 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
+        self.draw_graphics(host, list, back, (width, height), format);
         if !shown().load(Ordering::Relaxed) || self.failed {
             return;
         }
@@ -903,7 +931,38 @@ impl Panel {
         if std::mem::take(&mut self.changed) {
             buffers.write(snap);
         }
-        let (w, h) = size(scale);
+        copy_panel(buffers, list, back, (width, height), 0, format);
+        self.cost += began.elapsed();
+    }
+
+    fn draw_graphics(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource,
+                     (width, height): (u32, u32), format: DXGI_FORMAT) {
+        if !crate::external::graphics_panel_shown() || self.graphics_failed {
+            self.graphics_last = None;
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let scale = scale(height);
+        if self.graphics_buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            std::mem::forget(self.graphics_buffers.take());
+            self.graphics_buffers = Buffers::new(host, format, scale);
+            self.graphics_failed = self.graphics_buffers.is_none();
+            self.graphics_last = None;
+        }
+        let Some(buffers) = &mut self.graphics_buffers else { return };
+        if self.graphics_last.is_none_or(|last| last.elapsed() >= EVERY) {
+            buffers.write_canvas(paint_graphics(width, height, crate::external::upscale_observation().as_ref()));
+            self.graphics_last = Some(Instant::now());
+        }
+        let x = width.saturating_sub(size(scale).0);
+        copy_panel(buffers, list, back, (width, height), x, format);
+    }
+}
+
+fn copy_panel(buffers: &mut Buffers, list: &HostList, back: &ID3D12Resource,
+              (width, height): (u32, u32), x: u32, format: DXGI_FORMAT) {
+        let (w, h) = size(buffers.scale);
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -948,14 +1007,12 @@ impl Panel {
                 left: 0,
                 top: 0,
                 front: 0,
-                right: w.min(width),
+                right: w.min(width - x),
                 bottom: h.min(height),
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            list.CopyTextureRegion(&to, x, 0, 0, &from, Some(&part));
         }
-        self.cost += began.elapsed();
-    }
 }
 
 /// How busy a core was between two reads of its (idle, kernel + user)
@@ -974,6 +1031,18 @@ fn busy_pct((pi, pt): (i64, i64), (ni, nt): (i64, i64)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_view_does_not_change_f3_visibility() {
+        let before = shown().load(Ordering::Relaxed);
+        crate::external::test_toggle_graphics();
+        assert_eq!(shown().load(Ordering::Relaxed), before);
+        crate::external::test_toggle_graphics();
+        assert_eq!(shown().load(Ordering::Relaxed), before);
+        let canvas = paint_graphics(2560, 1440, None);
+        let pitch = (BASE_W * 4).next_multiple_of(256) as usize;
+        assert_eq!(canvas.pack(1, DXGI_FORMAT_R8G8B8A8_UNORM, pitch).len(), pitch * BASE_H as usize);
+    }
 
     /// Every character the HUD uses has its own picture, and no two look alike.
     #[test]
