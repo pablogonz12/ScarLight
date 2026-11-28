@@ -10,7 +10,7 @@
 - **Marvisak/VIctory [13091f6e](https://github.com/Marvisak/VIctory/commit/13091f6e)**, GPL-3.0:
   array level queries use spatial coordinates only.
 
-Scarlight is a port of **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
+ScarLight is a port of **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
 GPL-3.0. Its history, authorship and commit dates are kept.
 
 The lists below are every author with a commit in this tree on `main`, plus the contributors named
@@ -55,6 +55,8 @@ the design and the author are credited in the commit's `Co-authored-by:` and her
   runtime placeholder reservation's mapped runs come off the views the GPU side already keeps, so the guards note its
   holes absent instead of a failing `VirtualProtect` and a `VirtualQuery` a block, and the copies' committed-byte
   counts skip the kernel too (`crates/victory-gpu/src/inplace.rs`, `guards.rs`, `VICTORY_PLACEHOLDER_FAST=0` off).
+
+- **brainbudt [VIctory #2796](https://github.com/Marvisak/VIctory/pull/2796)**, GPL-3.0: GFX10 instruction-start bitmap decoder.
 
 ## Design notes
 
@@ -408,6 +410,7 @@ D
 - **Belobug**, [e70e031c](https://github.com/Belobug/VIctory-Belobug-AMD/commit/e70e031cf): accept native shader code stored without its wrapper.
 - **Manuel Pérez**, [VIctory #114](https://github.com/Marvisak/VIctory/pull/114): run failed asynchronous call cleanup outside the completion lock.
 - **Senchsus**, [VIctory #682](https://github.com/Marvisak/VIctory/pull/682): legacy multiply treats denormal operands as zero.
+- **Marvis**, [typed integer buffer access](https://github.com/Marvisak/VIctory/commit/4243a96a7): preserve 16-bit data through integer buffer views.
 - **Marvis**, [shader UAV flags](https://github.com/Marvisak/VIctory/commit/a1a2077a3d9ab6bf51d457c1a3f86db166554446): declare UAV usage outside pixel and compute stages.
 - **CaravelaLabs**, [shader decoder change](https://github.com/Belobug/VIctory-Belobug-AMD/commit/3d71ad1a6547836ac1dbd19bfab2d759c965d307): decode the ATC probe immediate, resource width, and cache flags.
 
@@ -419,5 +422,7 @@ D
 - **Rareuncommon**, [vector sum of absolute differences](https://github.com/Marvisak/VIctory/commit/5d6889e8b): lower vector SAD variants.
 - **AnoHunted**, [signed nibble conversion](https://github.com/Marvisak/VIctory/commit/78c12677e): lower `v_cvt_off_f32_i4` and test its conversion.
 - **Oğuz Akın**, Belobug/VIctory-Belobug-AMD `acbeb30b3`, GPL-3.0: validate stack and unwind metadata before walking sampled thread stacks.
+- **gomeaw**, Belobug/VIctory-Belobug-AMD commit 7348b80aa, GPL-3.0: include implicit lane inputs in wave uniformity proofs.
 - **loyodea**, Belobug/VIctory-Belobug-AMD `a31fa6cbf`, GPL-3.0: reject zero translation worker counts and test CLI validation.
 - **sawetco**, Belobug/VIctory-Belobug-AMD commit 4fd34fdd6, GPL-3.0: follow unchanged scalar joins when removing wave64 early-out skips.
+- **Venom**, [VIctory #3503](https://github.com/Marvisak/VIctory/pull/3503), GPL-3.0: reuse the matching shadow buffer entry during lookup.

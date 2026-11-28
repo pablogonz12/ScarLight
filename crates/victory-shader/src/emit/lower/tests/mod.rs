@@ -13,6 +13,18 @@ use crate::{io, ir, resource, structure};
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 #[test]
+fn a_swap_also_depends_on_its_old_destination() {
+    let words = [0x7E02_0280u32, 0x7E00_CB01, S_ENDPGM];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let swap = &p.blocks[0].insts[1];
+    assert_eq!(swap.name(), "v_swap_b32");
+    let new_v1 = swap.write(ir::Reg::V(1)).unwrap();
+    assert!(!super::lane_uniform(&p, &st, &[true]).contains(&new_v1));
+}
+
+#[test]
 fn early_depth_only_for_eligible_pixel_shaders() {
     use super::super::container::SigElement;
     let ps = |db_shader_control| StageIo::Ps {
@@ -479,6 +491,7 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 // Descriptor words read as numbers: kept in their own file (lower.rs is at the size limit).
 mod code_table;
 mod formats;
+mod heap_d16;
 mod singles;
 mod switches;
 mod widened_exec;
@@ -837,4 +850,42 @@ fn an_image_store_of_some_channels_keeps_the_others() {
         assert_ne!(features & 0x800, 0, "dmask {dmask:#x}: SFI0 {features:#x}");
     }
     assert_eq!(store(0xF) & 0x800, 0);
+}
+#[test]
+fn uniform_overwrite_requires_all_lanes_and_ignores_only_preservation() {
+    let code: Vec<u8> = [0x7e02_0200u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut program = crate::ir::build(&code, false, 4).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let output = program.blocks[0].insts[0].write(crate::ir::Reg::V(1)).unwrap();
+    assert!(super::lane_uniform(&program, &structured, &[true]).contains(&output));
+    assert!(!super::lane_uniform(&program, &structured, &[false]).contains(&output));
+    // The same destination read, when semantic rather than preservation, blocks proof.
+    program.blocks[0].insts[0].preserved.clear();
+    assert!(!super::lane_uniform(&program, &structured, &[true]).contains(&output));
+}
+
+#[test]
+fn mac_accumulators_are_semantic_reads_not_preservation() {
+    for (opcode, name) in [
+        (0x06, "v_mac_legacy_f32"),
+        (0x1f, "v_mac_f32"),
+        (0x2b, "v_fmac_f32"),
+        (0x36, "v_fmac_f16"),
+        (0x3c, "v_pk_fmac_f16"),
+    ] {
+        // v_mov_b32 v0, 0; MAC v2, 0, v0; s_endpgm.
+        let words = [0x7e00_0280u32, (opcode << 25) | (2 << 17) | 128, 0xbf81_0000];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&code, false, 4).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let inst = &program.blocks[0].insts[1];
+        assert_eq!(inst.name(), name);
+        assert!(inst.read(crate::ir::Reg::V(2)).is_some(), "{name}");
+        assert!(!inst.preserved.contains(&crate::ir::Reg::V(2)), "{name}");
+        let output = inst.write(crate::ir::Reg::V(2)).unwrap();
+        assert!(!super::lane_uniform(&program, &structured, &[true]).contains(&output), "{name}");
+    }
 }

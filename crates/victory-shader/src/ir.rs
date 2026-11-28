@@ -103,6 +103,8 @@ pub struct Inst {
     pub fields: Fields,
     /// Every register dword read, with the value it holds.
     pub reads: Vec<(Reg, Value)>,
+    /// Reads added solely to preserve inactive lanes of a destination.
+    pub preserved: Vec<Reg>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
 }
@@ -200,9 +202,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         }
         if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
             // Lanes disabled in EXEC keep the old value.
+            let mut preserved = Vec::new();
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
                     reads.push(*w);
+                    preserved.push(*w);
                 }
             }
             let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
@@ -210,6 +214,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 machine,
                 fields,
                 reads: unset(reads),
+                preserved,
                 writes: unset(writes),
             });
         }
@@ -1401,6 +1406,12 @@ fn effects(
                 regs(c, &mut w)?;
             }
             match name {
+                "v_mac_legacy_f32" | "v_mac_f32" | "v_fmac_f32" | "v_mac_f16"
+                | "v_fmac_f16" | "v_pk_fmac_f16" => {
+                    if let Some(d) = &v.dst {
+                        regs(d, &mut r)?;
+                    }
+                }
                 "v_swap_b32" => {
                     regs(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
