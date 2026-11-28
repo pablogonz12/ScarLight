@@ -2728,6 +2728,85 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             assert!(std::slice::from_raw_parts(src_ptr, 64).iter().all(|&b| b == 0xa5));
             assert!(std::slice::from_raw_parts(src_ptr.add(144), 112).iter().all(|&b| b == 0xa5));
         }
+        drop(gpu);
+        verifier_mesh_paths();
+    }
+
+    fn verifier_mesh_paths() {
+        const CAP: u32 = 1 << 27;
+        // mode: 0 normal, 1 window, 2 batch. Two reads of a batched record
+        // must charge its cost twice. The count-buffer case leaves all
+        // destination bytes untouched when the count is zero.
+        fn case(mode: u32, words: [u32; 4], count: u32, before: u32, expected: [u32; 3], after: u32) {
+            let mut gpu = WarpHarness::on(false).expect("hardware D3D12 harness required");
+            let (src, src_ptr, src_gpu) = gpu.shared_buffer(256);
+            let (count_buf, count_ptr, _) = gpu.shared_buffer(256);
+            let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+            let (fill, fill_ptr, _) = gpu.shared_buffer(128);
+            let (back, back_ptr, _) = gpu.shared_buffer(128);
+            let dst = gpu.default_uav(128);
+            let (_table, table_ptr, table_gpu) = gpu.shared_buffer(batch::TABLE);
+            unsafe {
+                std::ptr::write_bytes(src_ptr, 0xa5, 256);
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), src_ptr.add(64), 16);
+                std::ptr::write_bytes(count_ptr, 0, 256);
+                count_ptr.cast::<u32>().add(8).write_volatile(count);
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                budget_ptr.cast::<u32>().write_volatile(before);
+                std::ptr::write_bytes(fill_ptr, 0x6d, 128);
+                gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                gpu.list.CopyBufferRegion(&dst, 0, &fill, 0, 128);
+            }
+            if mode == 2 {
+                let pass = make_from(&gpu.device, batch::SOURCE).expect("batch shader");
+                batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COPY_DEST), budget_gpu, [src_gpu; 4], table_gpu);
+                let mut table = unsafe { batch::Table::new(table_ptr, 0, [42, 0, 0, 0]) };
+                assert_eq!(table.place(42, 64, 10), Some(0));
+                assert_eq!(table.place(42, 64, 10), Some(0));
+            } else {
+                assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COPY_DEST),
+                    budget_gpu, (&src, 64), Some((&count_buf, 32)), (10, 16, 2), mode == 1));
+            }
+            unsafe {
+                gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                gpu.list.CopyBufferRegion(&back, 0, &dst, 0, 128);
+                gpu.list.Close().unwrap();
+                let cmd: ID3D12CommandList = gpu.list.cast().unwrap();
+                gpu.queue.ExecuteCommandLists(&[Some(cmd)]);
+                gpu.queue.Signal(&gpu.fence, 1).unwrap();
+                gpu.fence.SetEventOnCompletion(1, gpu.event).unwrap();
+                assert_eq!(WaitForSingleObject(gpu.event, 15_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+                assert!(gpu.fence.GetCompletedValue() >= 1);
+                let got = std::slice::from_raw_parts(back_ptr.cast::<u32>(), 32);
+                eprintln!("mesh path mode={mode} input={words:?} count={count} got={:?} budget={}", &got[..5], budget_ptr.cast::<u32>().read_volatile());
+                if mode != 2 && count == 0 {
+                    assert!(got.iter().all(|&v| v == 0x6d6d6d6d));
+                } else {
+                    assert_eq!(&got[..3], &expected);
+                    assert_eq!(got[3], if mode == 2 { 0x6d6d6d6d } else { words[3] });
+                    assert!(got[4..].iter().all(|&v| v == 0x6d6d6d6d));
+                }
+                assert_eq!(budget_ptr.cast::<u32>().read_volatile(), after);
+                assert!(std::slice::from_raw_parts(src_ptr, 64).iter().all(|&v| v == 0xa5));
+                assert!(std::slice::from_raw_parts(src_ptr.add(80), 176).iter().all(|&v| v == 0xa5));
+            }
+        }
+        let grid = [3, 2, 4, 0x12345678];
+        case(0, grid, 0, 0, [0, 0, 0], 0);
+        case(0, grid, 1, 0, [24, 1, 1], 24 * 128);
+        case(1, grid, 1, 0, [24, 1, 1], 24 * 128);
+        case(2, grid, 1, 0, [24, 1, 1], 2 * 24 * 128);
+        for mode in 0..=2 {
+            let multiplier = if mode == 2 { 2 } else { 1 };
+            case(mode, [3, 1, 1, 9], 1, 0, [3, 1, 1], multiplier * 3 * 128);
+            for zero in [[0, 2, 4, 9], [3, 0, 4, 9], [3, 2, 0, 9]] {
+                case(mode, zero, 1, 0, [0, 1, 1], 0);
+            }
+            case(mode, [u32::MAX, u32::MAX, u32::MAX, 9], 1, 0, [0, 0, 0], 0);
+            case(mode, [257, 256, 1, 9], 1, 0, [0, 0, 0], 0);
+            case(mode, [65535, 1, 1, 9], 1, 0, [65535, 1, 1], multiplier * 65535 * 128);
+            case(mode, grid, 1, CAP - 1000, [0, 0, 0], CAP);
+        }
     }
 
     /// The list's budget starts empty at each submission, wherever it
