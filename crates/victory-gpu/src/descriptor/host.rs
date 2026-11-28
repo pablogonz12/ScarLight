@@ -5195,6 +5195,122 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// Exercise the actual null and neutral descriptors on the GPU. This
+    /// checks the fallback primitives, not the transitions that select them.
+    #[test]
+    fn readiness_fallback_descriptors_sample_expected_values() {
+        sample_unwritten_host_copy(false);
+    }
+
+    #[test]
+    fn readiness_fresh_ordinary_host_texture_before_upload_reads_zero() {
+        sample_unwritten_host_copy(true);
+    }
+
+    fn sample_unwritten_host_copy(fresh: bool) {
+        use windows::core::{Interface, s};
+        let host = host().expect("a D3D12 device is required");
+        let resource = if fresh {
+            // Placed textures are kept in a process-wide cache, so their
+            // synthetic title memory must remain valid for the process.
+            let memory = Box::leak(vec![0x7bu8; 256 * 256 * 4].into_boxed_slice());
+            let desc = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+            let resource = crate::resource::texture_at(memory.as_ptr() as u64, &desc).expect("title texture");
+            assert!(crate::resource::made_copy(resource).is_none(), "host copy must be new");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            assert!(crate::resource::host_tiled(resource).is_none(), "ordinary texture required");
+            Some((resource, copy))
+        } else {
+            None
+        };
+        let cs = crate::host::compile(r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors = 2)), UAV(u0), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_POINT)"
+Texture2D<float4> empty : register(t0);
+Texture2D<float4> neutral : register(t1);
+SamplerState nearest : register(s0);
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void look() {
+    result.Store4(0, asuint(empty.SampleLevel(nearest, float2(0.5, 0.5), 0)));
+    result.Store4(16, asuint(neutral.SampleLevel(nearest, float2(0.5, 0.5), 0)));
+}
+"#, s!("look"), s!("cs_5_1")).expect("compile readiness shader");
+        // SAFETY: objects and descriptors remain live until the fence completes.
+        unsafe {
+            let device = &host.device;
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &cs).unwrap();
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+                ..Default::default()
+            }).unwrap();
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            }).unwrap();
+            let view = View::Shader(0, Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
+            let mut at = views.GetCPUDescriptorHandleForHeapStart();
+            let _kept = if let Some((resource, _)) = &resource {
+                let view = View::Shader(*resource as usize, Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
+                make(&view, at).expect("fresh texture descriptor")
+            } else {
+                null_for(&view, at);
+                None
+            };
+            at.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let _neutral = neutral_for(&view, at).expect("neutral descriptor");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
+                DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut result = None;
+            device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut result).unwrap();
+            let result: ID3D12Resource = result.unwrap();
+            let mut back = None;
+            device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).unwrap();
+            let back: ID3D12Resource = back.unwrap();
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+            }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootUnorderedAccessView(1, result.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &result, 0, 32);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(windows::Win32::System::Threading::WaitForSingleObject(event, 20_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let values = std::slice::from_raw_parts(mapped.cast::<f32>(), 8).to_vec();
+            back.Unmap(0, None);
+            assert_eq!(&values[..4], &[0.0; 4], "unwritten texture or null descriptor: {values:?}");
+            for value in &values[4..] {
+                assert!((*value - 128.0 / 255.0).abs() < 0.001, "neutral descriptor: {values:?}");
+            }
+        }
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
