@@ -12,9 +12,28 @@ pub(crate) fn waits(last: Option<u64>, frame: u64, told: bool, on: bool) -> bool
     within && (!(on && told) || last == Some(frame))
 }
 
+/// A first query establishes a watermark; historical journal entries are
+/// not new notifications. Keep this separate from the read retry sentinel.
+pub(crate) fn guard_notice(seen: &mut Option<u64>, now: u64, writes: &[(usize, u64)]) -> bool {
+    let previous = *seen;
+    *seen = Some(previous.map_or(now, |old| old.max(now)));
+    previous.is_some_and(|old| writes.iter().any(|&(_, written)| written > old))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_told_guard_notice_does_not_replay_old_journal_entries() {
+        let mut seen = None;
+        assert!(!guard_notice(&mut seen, 12, &[(0, 4), (1, 12)]));
+        assert!(!guard_notice(&mut seen, 13, &[(0, 4), (1, 12)]));
+        assert!(guard_notice(&mut seen, 14, &[(0, 14), (1, 12)]));
+        assert!(!guard_notice(&mut seen, 12, &[(0, 4)]));
+        assert!(!guard_notice(&mut seen, 15, &[(0, 14), (1, 12)]));
+        assert!(guard_notice(&mut seen, 16, &[(1, 16)]));
+    }
 
     // Synthetic seam: notifications and partially mapped bytes are supplied
     // here, not by the OS guard or the staging/detile/upload machinery.

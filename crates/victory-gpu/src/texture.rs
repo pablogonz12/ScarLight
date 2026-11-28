@@ -101,6 +101,8 @@ struct Last {
     partial: Option<u64>,
     /// A guard notification not yet covered by a read.
     partial_notice: bool,
+    /// Last guard journal query, independent of the no-wait read retry flag.
+    guard_seen: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -1312,7 +1314,9 @@ impl Staging {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
-            last.partial_notice |= partial_told && !unwritten;
+            if partial_told {
+                last.partial_notice |= crate::partial_told::guard_notice(&mut last.guard_seen, now, &written);
+            }
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
