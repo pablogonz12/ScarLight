@@ -99,6 +99,8 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// A guard notification not yet covered by a read.
+    partial_notice: bool,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -1278,6 +1280,7 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            last.partial_notice = false;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -1301,6 +1304,7 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let partial_told = crate::partial_told::enabled();
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
@@ -1308,6 +1312,7 @@ impl Staging {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
+            last.partial_notice |= partial_told && !unwritten;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
@@ -1318,10 +1323,10 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
+            if unwritten && !turn && !hot && !last.partial_notice {
                 return 0;
             }
-            blind = unwritten;
+            blind = unwritten && !last.partial_notice;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1353,14 +1358,14 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Ordinarily read at most every 30 frames. An opted-in guard
+            // notification permits a read earlier, at most once per frame.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if crate::partial_told::waits(last.partial, frame, last.partial_notice, partial_told) {
                 return 0;
             }
             last.partial = Some(frame);
+            last.partial_notice = false;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1385,6 +1390,7 @@ impl Staging {
             }
             return size;
         }
+        last.partial_notice = false;
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
@@ -1442,6 +1448,7 @@ impl Staging {
             true
         });
         if read {
+            last.partial_notice = false;
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
