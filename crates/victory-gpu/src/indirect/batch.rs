@@ -94,14 +94,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            }
-            asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            asked = record[0] > 65535u ? 0 : record[0];
+            uint3 g = mesh_grid(uint3(record[0], record[1], record[2]));
+            record[0] = g.x;
+            record[1] = g.y;
+            record[2] = g.z;
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;

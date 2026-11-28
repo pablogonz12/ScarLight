@@ -42,6 +42,19 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 
+// A checked product avoids wrapping and refuses grids that cannot run as a
+// single D3D12 mesh dispatch. Zero on any axis remains zero work.
+const MESH_GRID: &str = r#"
+uint3 mesh_grid(uint3 g) {
+    if (g.x > 65535u) return uint3(0, 0, 0);
+    if (g.x == 0 || g.y == 0 || g.z == 0) return uint3(0, 1, 1);
+    if (g.y > 65535u / g.x) return uint3(0, 0, 0);
+    uint xy = g.x * g.y;
+    if (g.z > 65535u / xy) return uint3(0, 0, 0);
+    return uint3(xy * g.z, 1, 1);
+}
+"#;
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -126,17 +139,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches use the linear group index read by translated shaders.
         uint3 g = src_args.Load3(src_at);
         // A record over the most a dispatch runs is a slot the title has
         // not filled (the title leaves all ones there): empty,
         // and not counted below either. (65,535 groups of meshlets read
         // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
-        }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        asked = g.x > 65535u ? 0 : g.x;
+        g = mesh_grid(g);
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -306,7 +316,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{MESH_GRID}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
