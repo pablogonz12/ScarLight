@@ -1991,6 +1991,86 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 mod title_memory_tests {
     use super::with_title;
 
+    #[test]
+    fn partial_told_guarded_partial_staging() {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::*;
+        const HEAD: usize = 0x2_0000;
+        const TOTAL: usize = 0x4_0000;
+        // Keep the section, view and reservation alive until this test process
+        // exits: the guard journal retains their addresses.
+        unsafe {
+            let reservation = VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!reservation.is_null());
+            assert_ne!(VirtualFree(reservation, 0, MEM_RELEASE), 0);
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, HEAD as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, HEAD, reservation).Value.cast::<u8>();
+            assert_eq!(base.cast::<std::ffi::c_void>(), reservation);
+            assert_eq!(VirtualAlloc(base.add(HEAD).cast(), TOTAL - HEAD, MEM_RESERVE, PAGE_NOACCESS), base.add(HEAD).cast());
+            base.write_bytes(0x31, HEAD);
+            crate::inplace::title_memory_section(section as usize, HEAD as u64, true);
+            crate::title_memory_remapped(base as usize, HEAD);
+            crate::inplace::title_memory_view(base as usize, HEAD, section as usize, 0);
+
+            let desc = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+            let resource = crate::resource::texture_at(base as u64, &desc).expect("synthetic texture");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let stage = staging(resource, &copy, 0).expect("staging");
+            assert!(stage.read > HEAD && stage.read <= TOTAL, "partial extent {}", stage.read);
+            assert!(!committed(base, stage.read));
+            assert!(crate::watch::writes(base as usize, base as usize + stage.read, false).is_none(), "view must use guards");
+            let on = crate::partial_told::enabled();
+            let snapshot = || std::slice::from_raw_parts(stage.data, stage.bytes as usize).to_vec();
+            assert_eq!(stage.refresh_timed(), stage.read);
+            assert!(stage.dirty.swap(false, Relaxed));
+            let original = snapshot();
+            assert!(original.contains(&0x31) && original.contains(&0));
+            assert!(original.iter().all(|&v| v == 0 || v == 0x31));
+            let seen = stage.last.lock().unwrap().guard_seen.unwrap_or_else(|| {
+                crate::watch::writes(base as usize, base as usize + stage.read, true).expect("guard watermark").0
+            });
+            crate::frame::test_advance();
+            assert_eq!(stage.refresh_timed(), 0, "no notice stays throttled");
+            assert!(!stage.dirty.load(Relaxed));
+
+            crate::watch::writing(base as usize, HEAD);
+            base.write_bytes(0x62, HEAD);
+            let (now, writes) = crate::watch::writes(base as usize, base as usize + stage.read, true).expect("guard journal");
+            assert!(writes.iter().any(|&(_, at)| at > seen), "journal did not advance: {seen} {now} {writes:?}");
+            let got = stage.refresh_timed();
+            assert_eq!(got, if on { stage.read } else { 0 }, "first notice on={on}");
+            if on {
+                assert!(stage.dirty.swap(false, Relaxed));
+                let expected: Vec<_> = original.iter().map(|&v| if v == 0x31 { 0x62 } else { v }).collect();
+                assert_eq!(snapshot(), expected, "exact replacement staging");
+                crate::watch::writing(base as usize, HEAD);
+                base.write_bytes(0x73, HEAD);
+                assert_eq!(stage.refresh_timed(), 0, "second notice in same frame must wait");
+                assert!(!stage.dirty.load(Relaxed));
+                crate::frame::test_advance();
+                assert_eq!(stage.refresh_timed(), stage.read, "deferred notice must be read");
+            } else {
+                assert!(!stage.dirty.load(Relaxed));
+                assert_eq!(stage.refresh_timed(), 0, "off remains throttled in the same frame");
+                for _ in 0..29 { crate::frame::test_advance(); }
+                assert_eq!(stage.refresh_timed(), stage.read, "baseline 30-frame read");
+            }
+            assert!(stage.dirty.swap(false, Relaxed));
+            let byte = if on { 0x73 } else { 0x62 };
+            let expected: Vec<_> = original.iter().map(|&v| if v == 0x31 { byte } else { v }).collect();
+            assert_eq!(snapshot(), expected, "all staged bytes");
+            crate::frame::test_advance();
+            crate::watch::writing(base as usize, HEAD);
+            base.write_bytes(byte, HEAD);
+            let read = stage.refresh_timed();
+            assert_eq!(read, if on { stage.read } else { 0 });
+            assert!(!stage.dirty.load(Relaxed), "unchanged bytes must not mark an upload");
+            println!("partial_told={on} journal_advanced=true same_frame_bounded=true exact_staging=true");
+        }
+    }
+
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
     /// memory a page of which is taken away between two reads, and the
