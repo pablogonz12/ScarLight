@@ -45,6 +45,8 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+#[cfg(feature = "diagnostics")]
+pub mod stream_stats;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;

@@ -176,7 +176,12 @@ extern "system" fn create_status_array(
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray {
+            entries,
+            written,
+            #[cfg(feature = "diagnostics")]
+            published: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
+        },
     );
     put(out, array)
 }
@@ -474,6 +479,10 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    /// When each entry was written ([`stats::now_us`]); 0 once the title
+    /// has seen it.
+    #[cfg(feature = "diagnostics")]
+    published: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -492,6 +501,8 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    #[cfg(feature = "diagnostics")]
+    stats::polled(this, index, done);
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -565,6 +576,282 @@ struct Lanes {
     since: Option<std::time::Instant>,
 }
 
+#[cfg(feature = "diagnostics")]
+mod stats {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+    use victory_gpu::stream_stats::Histogram;
+
+    pub static ENQ: AtomicU64 = AtomicU64::new(0);
+    pub static DONE: AtomicU64 = AtomicU64::new(0);
+    pub static SUBMITS: AtomicU64 = AtomicU64::new(0);
+    pub static DEPTH: AtomicU64 = AtomicU64::new(0);
+    static MAX_DEPTH: AtomicU64 = AtomicU64::new(0);
+    static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+    static OUT_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static PAGE_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static PAGE_MS: AtomicU64 = AtomicU64::new(0);
+    pub static WAIT: Histogram = Histogram::new();
+    static READ: Histogram = Histogram::new();
+    pub static PUBLISH: Histogram = Histogram::new();
+    pub static TOTAL: Histogram = Histogram::new();
+    static PICK: Histogram = Histogram::new();
+    static FILE: Histogram = Histogram::new();
+    static INFLATE: Histogram = Histogram::new();
+    static DEST: Histogram = Histogram::new();
+    static STAGING: Histogram = Histogram::new();
+    static SUM_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// Microseconds in power-of-two buckets (2^i us), with their sum: the
+    /// true resolution is a factor of two, the mean is exact.
+    pub struct Micros { buckets: [AtomicU64; 32], sum: AtomicU64, max: AtomicU64 }
+    impl Micros {
+        pub const fn new() -> Self {
+            Self { buckets: [const { AtomicU64::new(0) }; 32], sum: AtomicU64::new(0), max: AtomicU64::new(0) }
+        }
+        pub fn record(&self, d: Duration) { self.value(d.as_micros().min(u64::MAX as u128) as u64); }
+        pub fn value(&self, v: u64) {
+            let i = (64 - v.leading_zeros() as usize).min(31);
+            self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            self.sum.fetch_add(v, Ordering::Relaxed);
+            self.max.fetch_max(v, Ordering::Relaxed);
+        }
+        /// count, mean, p50, p95, max (percentiles as bucket upper bounds).
+        fn take(&self) -> (u64, u64, u64, u64, u64) {
+            let counts = self.buckets.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
+            let (sum, max) = (self.sum.swap(0, Ordering::Relaxed), self.max.swap(0, Ordering::Relaxed));
+            let n: u64 = counts.iter().sum();
+            if n == 0 { return (0, 0, 0, 0, 0); }
+            let at = |pct: u64| {
+                let rank = (n * pct).div_ceil(100);
+                let mut seen = 0;
+                for (i, c) in counts.iter().enumerate() {
+                    seen += c;
+                    if seen >= rank { return ((1u64 << i) - 1).min(max); }
+                }
+                max
+            };
+            (n, sum / n, at(50), at(95), max)
+        }
+    }
+    fn show(m: &Micros) -> String {
+        let (n, mean, p50, p95, max) = m.take();
+        format!("{n}:{mean}/{p50}/{p95}/{max}")
+    }
+
+    /// A batch: its first enqueue to its status written.
+    static BATCH: Micros = Micros::new();
+    /// A queue's status written to its next batch's first enqueue: what the
+    /// title does in between (it builds a batch only after the last is done
+    /// when it polls one status entry).
+    pub static THINK: Micros = Micros::new();
+    /// A status written to the title's first `is_complete` that saw it.
+    static SEEN: Micros = Micros::new();
+    static POLLS: AtomicU64 = AtomicU64::new(0);
+    /// Requests in a Submit, and requests outstanding in every queue then.
+    static PER_SUBMIT: Micros = Micros::new();
+    static DEPTH_AT_SUBMIT: Micros = Micros::new();
+    static ACTIVE_MAX: AtomicU64 = AtomicU64::new(0);
+    static SUBMITTING: AtomicU64 = AtomicU64::new(0);
+
+    pub fn now_us() -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+    }
+
+    pub fn batch_published(status: &Status, start: Option<Instant>, now: Instant) {
+        if let Some(start) = start {
+            BATCH.record(now.duration_since(start));
+        }
+        // SAFETY: we hold a reference; the index was checked when enqueued.
+        if let Some(at) = unsafe { &*status.array }.state.published.get(status.index as usize) {
+            at.store(now_us(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn polled(array: Array, index: u32, done: bool) {
+        POLLS.fetch_add(1, Ordering::Relaxed);
+        if !done {
+            return;
+        }
+        // SAFETY: an array we created and the title still holds.
+        if let Some(at) = unsafe { &*array }.state.published.get(index as usize) {
+            let at = at.swap(0, Ordering::Relaxed);
+            if at != 0 {
+                SEEN.value(now_us().saturating_sub(at));
+            }
+        }
+    }
+
+    pub fn submitted(lanes: &Lanes, id: u64) {
+        let reads = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count());
+        PER_SUBMIT.value(reads as u64);
+        let (mut depth, mut active) = (0, 0);
+        for l in lanes.lanes.values() {
+            let n = l.reads.len() + l.running.len();
+            depth += n;
+            active += u64::from(n > 0);
+        }
+        DEPTH_AT_SUBMIT.value(depth as u64);
+        ACTIVE_MAX.fetch_max(active + u64::from(reads > 0 && lanes.lanes.get(&id).is_some_and(|l| l.reads.is_empty() && l.running.is_empty())), Ordering::Relaxed);
+        if id < 64 {
+            SUBMITTING.fetch_or(1 << id, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Times {
+        file: u64,
+        inflate: u64,
+        zlib: u64,
+        bcpack: u64,
+        dest: u64,
+    }
+    thread_local! { static TIMES: std::cell::Cell<Times> = std::cell::Cell::new(Times::default()); }
+    pub fn reset() { TIMES.with(|t| t.set(Times::default())); }
+    pub fn measure<T>(kind: u8, f: impl FnOnce() -> T) -> T {
+        let before = TIMES.with(|t| t.get());
+        let start = Instant::now();
+        let result = f();
+        let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        TIMES.with(|t| {
+            let mut now = t.get();
+            match kind {
+                0 => now.file += elapsed,
+                1 => { now.inflate += elapsed; now.zlib += elapsed; }
+                3 => { now.inflate += elapsed; now.bcpack += elapsed; }
+                _ => now.dest += elapsed.saturating_sub(now.file - before.file + now.inflate - before.inflate),
+            }
+            t.set(now);
+        });
+        result
+    }
+
+    // Fixed atomic slots: workers never wait for the reporting thread. Each
+    // slot retains a candidate until the next report, replacing its minimum.
+    struct Slot { score: AtomicU64, data: [AtomicU64; 8] }
+    const BUSY: u64 = u64::MAX;
+    static SLOW: [Slot; 32] = [const { Slot { score: AtomicU64::new(0), data: [const { AtomicU64::new(0) }; 8] } }; 32];
+    fn candidate(score: u64, data: [u64; 8]) {
+        loop {
+            let Some((old, slot)) = SLOW.iter().map(|s| (s.score.load(Ordering::Acquire), s))
+                .filter(|(v, _)| *v != BUSY).min_by_key(|(v, _)| *v) else { return };
+            if old >= score { return; }
+            if slot.score.compare_exchange(old, BUSY, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
+            for (dst, value) in slot.data.iter().zip(data) { dst.store(value, Ordering::Relaxed); }
+            slot.score.store(score, Ordering::Release);
+            return;
+        }
+    }
+
+    pub fn stages(job: &Job, picked: Instant, done: Instant) {
+        let ms = |ns: u64| ns / 1_000_000;
+        let times = TIMES.with(|t| t.get());
+        let pick = job.note.ready.map_or(0, |s| picked.duration_since(s).as_millis() as u64);
+        let pick_us = job.note.ready.map_or(0, |s| picked.duration_since(s).as_micros() as u64);
+        for (sum, us) in SUM_US.iter().zip([pick_us, times.file / 1000, times.zlib / 1000, times.bcpack / 1000, times.dest / 1000]) {
+            sum.fetch_add(us, Ordering::Relaxed);
+        }
+        let staging_ns = job.note.staging_ns + job.note.staging_since.map_or(0, |s| picked.duration_since(s).as_nanos() as u64);
+        let staging = ms(staging_ns);
+        let file = ms(times.file);
+        let inflate = ms(times.inflate);
+        let dest = ms(times.dest);
+        PICK.record(pick); FILE.record(file); INFLATE.record(inflate); DEST.record(dest); STAGING.record(staging);
+        let codec = match (job.request.options & ZLIB != 0, job.request.options & BCPACK != 0) {
+            (true, true) => 3, (true, false) => 1, (false, true) => 2, _ => 0,
+        };
+        let score = job.note.submitted.map_or(1, |s| (done.duration_since(s).as_micros() as u64).saturating_add(1));
+        candidate(score, [job.request.source_size as u64, job.request.destination_size as u64, codec, pick, file, inflate, dest, staging]);
+    }
+
+    pub fn enqueue() {
+        static START: OnceLock<()> = OnceLock::new();
+        START.get_or_init(|| {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(5));
+                report();
+            });
+        });
+        ENQ.fetch_add(1, Ordering::Relaxed);
+        let depth = DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
+        MAX_DEPTH.fetch_max(depth, Ordering::Relaxed);
+    }
+
+    pub fn read_done(job: &Job, done: Instant, result: &Result<(), HRESULT>, lanes: &mut Lanes) {
+        DEPTH.fetch_sub(1, Ordering::Relaxed);
+        DONE.fetch_add(1, Ordering::Relaxed);
+        if result.is_ok() {
+            READ_BYTES.fetch_add(job.request.source_size as u64, Ordering::Relaxed);
+            OUT_BYTES.fetch_add(job.request.destination_size as u64, Ordering::Relaxed);
+        }
+        if let Some(submitted) = job.note.submitted {
+            READ.record(done.duration_since(submitted).as_millis() as u64);
+        }
+        if let Some(lane) = lanes.lanes.get_mut(&job.lane)
+            && !lane.closed
+        {
+            lane.completed.insert(job.seq, (job.note, done));
+        }
+    }
+
+    fn report() {
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let enq = take(&ENQ);
+        let done = take(&DONE);
+        let submits = take(&SUBMITS);
+        let read = take(&READ_BYTES) as f64 / 1_000_000.0;
+        let out = take(&OUT_BYTES) as f64 / 1_000_000.0;
+        let depth = DEPTH.load(Ordering::Relaxed);
+        let max = MAX_DEPTH.swap(depth, Ordering::Relaxed).max(depth);
+        let wait = WAIT.take();
+        let read_ms = READ.take();
+        let publish = PUBLISH.take();
+        let total = TOTAL.take();
+        let page_waits = take(&PAGE_WAITS);
+        let page_ms = take(&PAGE_MS);
+        let pick = PICK.take(); let file = FILE.take(); let inflate = INFLATE.take();
+        let dest = DEST.take(); let staging = STAGING.take();
+        let sums = SUM_US.each_ref().map(|s| take(s) as f64 / 1000.0);
+        let mut slow = Vec::new();
+        for slot in &SLOW {
+            let score = slot.score.load(Ordering::Acquire);
+            if score == 0 || score == BUSY || slot.score.compare_exchange(score, BUSY, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
+            let data = slot.data.each_ref().map(|v| v.load(Ordering::Relaxed));
+            slot.score.store(0, Ordering::Release);
+            slow.push((score, data));
+        }
+        slow.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
+        if enq != 0 || done != 0 {
+            tracing::info!("stream: enq={enq} done={done} submits={submits} read_mb={read:.1} out_mb={out:.1} depth={depth}/{max} wait_submit_ms={}/{}/{} read_ms={}/{}/{} publish_wait_ms={}/{}/{} total_ms={}/{}/{} pagelist_waits={page_waits}/{page_ms} pick_ms={}/{}/{} file_ms={}/{}/{} inflate_ms={}/{}/{} dest_ms={}/{}/{} staging_wait_ms={}/{}/{} sum_ms={:.3}/{:.3}/{:.3}/{:.3}/{:.3}",
+                wait.0, wait.1, wait.2, read_ms.0, read_ms.1, read_ms.2,
+                publish.0, publish.1, publish.2, total.0, total.1, total.2,
+                pick.0, pick.1, pick.2, file.0, file.1, file.2, inflate.0, inflate.1, inflate.2,
+                dest.0, dest.1, dest.2, staging.0, staging.1, staging.2,
+                sums[0], sums[1], sums[2], sums[3], sums[4]);
+            let entries = slow.iter().take(3).map(|(_, d)| format!("{:.1}/{:.1}/{}/{}/{}/{}/{}/{}",
+                d[0] as f64 / 1024.0, d[1] as f64 / 1024.0,
+                ["none", "zlib", "bcpack", "zlib+bcpack"][d[2] as usize],
+                d[3], d[4], d[5], d[6], d[7])).collect::<Vec<_>>().join(" ");
+            tracing::info!("stream-slow: {entries}");
+            tracing::info!(
+                "stream-batch: batch_us={} think_us={} seen_us={} polls={} per_submit={} depth_at_submit={} queues_busy_max={} queues_submitting={}",
+                show(&BATCH), show(&THINK), show(&SEEN), take(&POLLS), show(&PER_SUBMIT), show(&DEPTH_AT_SUBMIT),
+                ACTIVE_MAX.swap(0, Ordering::Relaxed), SUBMITTING.swap(0, Ordering::Relaxed).count_ones()
+            );
+        }
+    }
+}
+
+#[inline]
+fn stage<T>(kind: u8, f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "diagnostics")]
+    { stats::measure(kind, f) }
+    #[cfg(not(feature = "diagnostics"))]
+    { let _ = kind; f() }
+}
+
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
@@ -579,7 +866,17 @@ struct Lane {
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    #[cfg(feature = "diagnostics")]
+    completed: BTreeMap<u64, (Note, std::time::Instant)>,
     closed: bool,
+    /// When the batch being enqueued began, the start of each batch whose
+    /// status is not written yet, and when the last status was written.
+    #[cfg(feature = "diagnostics")]
+    batch_start: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    batch_starts: VecDeque<Option<std::time::Instant>>,
+    #[cfg(feature = "diagnostics")]
+    last_published: Option<std::time::Instant>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -781,9 +1078,15 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        stats::reset();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
+        #[cfg(feature = "diagnostics")]
+        let read_done = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        stats::stages(&job, started, read_done);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -791,6 +1094,8 @@ fn work(scheduler: &'static Scheduler) {
             traced.end(&job, &result);
         }
         lanes = scheduler.lock();
+        #[cfg(feature = "diagnostics")]
+        stats::read_done(&job, read_done, &result, &mut lanes);
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
@@ -848,6 +1153,10 @@ impl Lanes {
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
+            #[cfg(feature = "diagnostics")]
+            if let Some((_, read)) = lane.reads.front_mut() {
+                read.note.staging_since.get_or_insert_with(std::time::Instant::now);
+            }
             self.starved = true;
             self.refused += 1;
             return None;
@@ -871,6 +1180,15 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        #[cfg(feature = "diagnostics")]
+        for lane in self.lanes.values_mut() {
+            if let Some((_, read)) = lane.reads.front_mut()
+                && (self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging)
+                && let Some(since) = read.note.staging_since.take()
+            {
+                read.note.staging_ns += since.elapsed().as_nanos() as u64;
+            }
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -883,6 +1201,10 @@ impl Lanes {
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
     fn submit(&mut self, id: u64, early: bool) {
+        #[cfg(feature = "diagnostics")]
+        stats::SUBMITS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        stats::submitted(self, id);
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -902,18 +1224,33 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        #[cfg(feature = "diagnostics")]
+        let previous_reads = lane.reads.len();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    #[cfg(feature = "diagnostics")]
+                    if let (Some(enqueued), Some(submitted)) = (read.note.enqueued, read.note.submitted) {
+                        stats::WAIT.record(submitted.duration_since(enqueued).as_millis() as u64);
+                    }
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
         lane.flush();
+        // Workers cannot acquire the lanes lock until the entire batch has
+        // been submitted. Do not count its preparation as worker queue time.
+        #[cfg(feature = "diagnostics")]
+        {
+            let ready = std::time::Instant::now();
+            for (_, read) in lane.reads.iter_mut().skip(previous_reads) {
+                read.note.ready = Some(ready);
+            }
+        }
     }
 }
 
@@ -928,7 +1265,15 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            #[cfg(feature = "diagnostics")]
+            completed: BTreeMap::new(),
             closed: false,
+            #[cfg(feature = "diagnostics")]
+            batch_start: None,
+            #[cfg(feature = "diagnostics")]
+            batch_starts: VecDeque::new(),
+            #[cfg(feature = "diagnostics")]
+            last_published: None,
         }
     }
 
@@ -959,6 +1304,24 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            {
+                let now = std::time::Instant::now();
+                stats::batch_published(&status, self.batch_starts.pop_front().flatten(), now);
+                self.last_published = Some(now);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let later = self.completed.split_off(&seq);
+                let completed = std::mem::replace(&mut self.completed, later);
+                let published = std::time::Instant::now();
+                for (_, (note, done)) in completed {
+                    stats::PUBLISH.record(published.duration_since(done).as_millis() as u64);
+                    if let Some(enqueued) = note.enqueued {
+                        stats::TOTAL.record(published.duration_since(enqueued).as_millis() as u64);
+                    }
+                }
+            }
         }
     }
 }
@@ -986,9 +1349,16 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    #[cfg(feature = "diagnostics")]
+    stats::DEPTH.fetch_sub(
+        (lane.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count() + lane.reads.len()) as u64,
+        Ordering::Relaxed,
+    );
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    #[cfg(feature = "diagnostics")]
+    lane.batch_starts.clear();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1065,13 +1435,23 @@ struct Note {
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    ready: Option<std::time::Instant>,
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
+    #[cfg(feature = "diagnostics")]
+    staging_since: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    staging_ns: u64,
 }
 
 impl Note {
     fn enqueued(request: &Request) -> Note {
+        #[cfg(feature = "diagnostics")]
+        if trace() == 0 {
+            return Note { enqueued: Some(std::time::Instant::now()), ..Note::default() };
+        }
         match trace() {
             0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
@@ -1085,7 +1465,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if cfg!(feature = "diagnostics") || trace() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -1340,6 +1720,20 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    match &command {
+        Command::Read(_) => {
+            stats::enqueue();
+            if lane.batch_start.is_none() {
+                let now = std::time::Instant::now();
+                if let Some(published) = lane.last_published.take() {
+                    stats::THINK.record(now.duration_since(published));
+                }
+                lane.batch_start = Some(now);
+            }
+        }
+        Command::Status(_) => lane.batch_starts.push_back(lane.batch_start.take()),
+    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
@@ -1406,6 +1800,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if bc != 0 {
+        static PATH_LOGGED: OnceLock<()> = OnceLock::new();
+        PATH_LOGGED.get_or_init(|| {
+            tracing::info!("BCPack decoder: {}", if bcpack::uses_vector_lanes() { "AVX2" } else { "scalar" });
+        });
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1421,7 +1821,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         bcpack_dump(bc, &source, size);
     }
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => stage(3, || bcpack::decode(bc, &source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1469,6 +1869,10 @@ fn bcpack_dump(bc: u8, source: &[u8], size: usize) {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    stage(1, || inflate_inner(source, out))
+}
+
+fn inflate_inner(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1579,6 +1983,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    stage(0, || read_file_into(request, out))
+}
+
+fn read_file_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -1626,6 +2034,14 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
+    request: &Request,
+    len: usize,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    stage(2, || into_destination_inner(request, len, fill))
+}
+
+fn into_destination_inner(
     request: &Request,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
@@ -1761,6 +2177,11 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = read_list(list, offset, len);
         known = super::xmem::pages_known(&pages, offset, len);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        stats::PAGE_WAITS.fetch_add(1, Ordering::Relaxed);
+        stats::PAGE_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
     tracing::warn!(
         ms = started.elapsed().as_millis() as u64,
@@ -2261,6 +2682,149 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    #[test]
+    fn burst_is_handed_to_workers_in_parallel() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 2048));
+        for _ in 0..1700 {
+            read(&mut l, 0, 0, 4096);
+        }
+        l.submit(0, false);
+        let l = Arc::new(Mutex::new(l));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..24 {
+                let l = Arc::clone(&l);
+                scope.spawn(move || loop {
+                    let job = l.lock().unwrap().start();
+                    let Some(job) = job else { break };
+                    std::thread::sleep(Duration::from_millis(1));
+                    l.lock().unwrap().finish(&job, Ok(()));
+                });
+            }
+        });
+        let elapsed = start.elapsed();
+        println!("1700 requests, 24 workers, 1 ms each: {elapsed:?}");
+        assert!(l.lock().unwrap().lanes[&0].running.is_empty());
+        assert!(l.lock().unwrap().lanes[&0].reads.is_empty());
+        assert!(elapsed < Duration::from_secs(1), "burst took {elapsed:?}");
+    }
+
+    #[test]
+    fn scheduler_load_measurement() {
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::time::{Duration, Instant};
+
+        fn run(batches: usize, chained: bool) {
+            const N: usize = 1700;
+            let mut lanes = lanes(STAGING);
+            lanes.lanes.insert(0, Lane::new(0, u16::MAX));
+            let shared = Arc::new((Mutex::new(lanes), Condvar::new()));
+            let barrier = Arc::new(Barrier::new(25));
+            let stop = AtomicBool::new(false);
+            let start = Instant::now();
+            let finished: Vec<_> = (0..batches).map(|_| AtomicUsize::new(0)).collect();
+            let released: Vec<_> = (0..batches).map(|_| AtomicU64::new(0)).collect();
+            let latency: Vec<_> = (0..batches).map(|_| AtomicU64::new(0)).collect();
+            let first_pick = AtomicU64::new(0);
+            let active = AtomicUsize::new(0);
+            let max_active = AtomicUsize::new(0);
+            let sleep_us = AtomicU64::new(0);
+            let mut holds = Vec::new();
+            let mut enqueues = Vec::new();
+            let pickers: Vec<_> = (0..10_000).map(|_| AtomicU64::new(0)).collect();
+            std::thread::scope(|scope| {
+                for worker in 0..24 {
+                    let shared = Arc::clone(&shared);
+                    let barrier = Arc::clone(&barrier);
+                    let (finished, latency, stop, first_pick, active, max_active, sleep_us) =
+                        (&finished, &latency, &stop, &first_pick, &active, &max_active, &sleep_us);
+                    let pickers = &pickers;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        loop {
+                            let mut l = shared.0.lock().unwrap();
+                            let job = loop {
+                                if let Some(job) = l.start() { break job; }
+                                if stop.load(Ordering::Relaxed) { return; }
+                                l = shared.1.wait(l).unwrap();
+                            };
+                            let pick = start.elapsed().as_micros() as u64 + 1;
+                            if let Some(bucket) = pickers.get((pick / 1000) as usize) {
+                                bucket.fetch_or(1 << worker, Ordering::Relaxed);
+                            }
+                            let _ = first_pick.compare_exchange(0, pick, Ordering::Relaxed, Ordering::Relaxed);
+                            if chained { shared.1.notify_one(); }
+                            drop(l);
+                            let n = active.fetch_add(1, Ordering::Relaxed) + 1;
+                            max_active.fetch_max(n, Ordering::Relaxed);
+                            let before = Instant::now();
+                            let delay = if batches > 1 && job.seq % 100 == 0 { 50 } else { 1 };
+                            std::thread::sleep(Duration::from_millis(delay));
+                            sleep_us.fetch_add(before.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            active.fetch_sub(1, Ordering::Relaxed);
+                            let mut l = shared.0.lock().unwrap();
+                            l.finish(&job, Ok(()));
+                            let batch = job.seq as usize / N;
+                            if finished[batch].fetch_add(1, Ordering::AcqRel) + 1 == N {
+                                latency[batch].store(start.elapsed().as_micros() as u64 + 1, Ordering::Release);
+                                shared.1.notify_all();
+                            }
+                            drop(l);
+                        }
+                    });
+                }
+                barrier.wait();
+                for batch in 0..batches {
+                    if batch > 0 {
+                        let due = start + Duration::from_micros(
+                            released[0].load(Ordering::Acquire) + 25_000 * batch as u64,
+                        );
+                        if let Some(wait) = due.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
+                    }
+                    let mut l = shared.0.lock().unwrap();
+                    let enqueue_start = Instant::now();
+                    for _ in 0..N { read(&mut l, 0, 0, 80_000); }
+                    enqueues.push(enqueue_start.elapsed().as_micros());
+                    let began = Instant::now();
+                    l.submit(0, false);
+                    holds.push(began.elapsed().as_micros());
+                    released[batch].store(start.elapsed().as_micros() as u64 + 1, Ordering::Release);
+                    if chained { shared.1.notify_one(); } else { shared.1.notify_all(); }
+                }
+                let mut l = shared.0.lock().unwrap();
+                while finished.iter().any(|n| n.load(Ordering::Acquire) != N) {
+                    l = shared.1.wait(l).unwrap();
+                }
+                stop.store(true, Ordering::Relaxed);
+                shared.1.notify_all();
+            });
+            let total = start.elapsed().as_millis();
+            let mut published = 0;
+            let mut times: Vec<_> = latency.iter().zip(&released).map(|(done, release)| {
+                published = published.max(done.load(Ordering::Acquire));
+                published.saturating_sub(release.load(Ordering::Acquire))
+            }).collect();
+            times.sort_unstable();
+            let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+            let first = first_pick.load(Ordering::Relaxed).saturating_sub(released[0].load(Ordering::Relaxed));
+            println!("batches={batches} wake={} total_ms={total} batch_p95_us={p95} hold_avg_us={} hold_max_us={} enqueue_avg_us={} first_pick_us={first} max_active={} avg_sleep_us={} pickers_first_20ms={:?}",
+                if chained { "chain" } else { "all" }, holds.iter().sum::<u128>() / batches as u128,
+                holds.iter().max().unwrap(), enqueues.iter().sum::<u128>() / batches as u128,
+                max_active.load(Ordering::Relaxed), sleep_us.load(Ordering::Relaxed) / (batches * N) as u64,
+                pickers.iter().skip((released[0].load(Ordering::Relaxed) / 1000) as usize)
+                    .take(20).map(|b| b.load(Ordering::Relaxed).count_ones()).collect::<Vec<_>>());
+        }
+        run(1, false);
+        run(1, true);
+        run(30, false);
+        run(30, true);
     }
 
     #[test]
