@@ -1992,6 +1992,98 @@ mod title_memory_tests {
     use super::with_title;
 
     #[test]
+    fn partial_told_no_wait_guarded_retry() {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::*;
+        const HEAD: usize = 0x2_0000;
+        const TOTAL: usize = 0x4_0000;
+        assert!(no_wait(), "run with VICTORY_TEXTURE_NO_WAIT=1");
+        // Section and view deliberately survive the isolated test process:
+        // the guard journal retains their addresses.
+        unsafe {
+            let reservation = VirtualAlloc(std::ptr::null(), TOTAL, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!reservation.is_null());
+            assert_ne!(VirtualFree(reservation, 0, MEM_RELEASE), 0);
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, HEAD as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, HEAD, reservation).Value.cast::<u8>();
+            assert_eq!(base.cast::<std::ffi::c_void>(), reservation);
+            assert_eq!(VirtualAlloc(base.add(HEAD).cast(), TOTAL - HEAD, MEM_RESERVE, PAGE_NOACCESS), base.add(HEAD).cast());
+            base.write_bytes(0x31, HEAD);
+            crate::inplace::title_memory_section(section as usize, HEAD as u64, true);
+            crate::title_memory_remapped(base as usize, HEAD);
+            crate::inplace::title_memory_view(base as usize, HEAD, section as usize, 0);
+            let desc = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+            let resource = crate::resource::texture_at(base as u64, &desc).expect("synthetic texture");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let stage = staging(resource, &copy, 0).expect("staging");
+            assert!(stage.read > HEAD && stage.read <= TOTAL);
+            assert!(!committed(base, stage.read));
+            assert!(crate::watch::writes(base as usize, base as usize + stage.read, false).is_none());
+            let on = crate::partial_told::enabled();
+            let snapshot = || std::slice::from_raw_parts(stage.data, stage.bytes as usize).to_vec();
+            assert_eq!(stage.refresh_timed(), stage.read);
+            assert!(stage.last.lock().unwrap().hash.is_some());
+            assert!(stage.dirty.swap(false, Relaxed));
+            let initial = snapshot();
+            assert!(initial.contains(&0x31) && initial.contains(&0));
+            assert!(initial.iter().all(|&v| v == 0 || v == 0x31));
+            // Record and consume an unchanged write, to leave a real old
+            // journal entry behind before the no-notice failure.
+            crate::watch::writing(base as usize, HEAD);
+            base.write_bytes(0x31, HEAD);
+            crate::frame::test_advance();
+            assert_eq!(stage.refresh_timed(), if on { stage.read } else { 0 });
+            assert!(!stage.dirty.load(Relaxed));
+            let (old_now, old_writes) = crate::watch::writes(base as usize, base as usize + stage.read, true).expect("journal");
+            assert!(!old_writes.is_empty(), "need an old journal entry");
+
+            let fail_during_remap = || {
+                std::thread::scope(|scope| {
+                    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+                    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    scope.spawn(move || {
+                        let _remapping = crate::watch::title_memory_remapping();
+                        ready_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(8));
+                    });
+                    ready_rx.recv_timeout(std::time::Duration::from_secs(8)).expect("remapping lock");
+                    let before = UNLOCKED[1].load(Relaxed);
+                    assert_eq!(stage.refresh_timed(), 0);
+                    assert_eq!(UNLOCKED[1].load(Relaxed), before + 1, "whole read must fail under remapping");
+                    assert_eq!(stage.last.lock().unwrap().asked, 0, "failed read clears retry sentinel");
+                    release_tx.send(()).unwrap();
+                });
+            };
+            crate::frame::test_advance();
+            fail_during_remap();
+            assert!(!stage.last.lock().unwrap().partial_notice, "old journal must not fabricate notice");
+            assert_eq!(stage.refresh_timed(), 0, "without a new notice retain baseline throttle");
+            assert!(!stage.last.lock().unwrap().partial_notice);
+            assert!(!stage.dirty.load(Relaxed));
+
+            crate::watch::writing(base as usize, HEAD);
+            base.write_bytes(0x62, HEAD);
+            let (now, writes) = crate::watch::writes(base as usize, base as usize + stage.read, true).expect("journal");
+            assert!(writes.iter().any(|&(_, at)| at > old_now), "new journal entry required: {old_now} {now} {writes:?}");
+            fail_during_remap();
+            assert_eq!(stage.last.lock().unwrap().partial_notice, on, "genuine notice survives failed read only when opted in");
+            assert!(!stage.dirty.load(Relaxed));
+            assert_eq!(stage.refresh_timed(), if on { stage.read } else { 0 });
+            if !on {
+                for _ in 0..28 { crate::frame::test_advance(); }
+                assert_eq!(stage.refresh_timed(), stage.read, "off retains 30-frame cadence");
+            }
+            assert!(stage.dirty.swap(false, Relaxed));
+            let expected: Vec<_> = initial.iter().map(|&b| if b == 0x31 { 0x62 } else { b }).collect();
+            assert_eq!(snapshot(), expected, "exact detiled replacement");
+            assert!(!stage.last.lock().unwrap().partial_notice);
+            println!("partial_told={on} no_wait=true real_failed_read=true old_notice_replayed=false exact_staging=true");
+        }
+    }
+
+    #[test]
     fn partial_told_guarded_partial_staging() {
         use super::*;
         use std::sync::atomic::Ordering::Relaxed;
