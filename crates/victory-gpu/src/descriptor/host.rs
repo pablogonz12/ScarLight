@@ -5199,8 +5199,30 @@ mod tests {
     /// checks the fallback primitives, not the transitions that select them.
     #[test]
     fn readiness_fallback_descriptors_sample_expected_values() {
+        sample_unwritten_host_copy(false);
+    }
+
+    #[test]
+    fn readiness_fresh_ordinary_host_texture_before_upload_reads_zero() {
+        sample_unwritten_host_copy(true);
+    }
+
+    fn sample_unwritten_host_copy(fresh: bool) {
         use windows::core::{Interface, s};
         let host = host().expect("a D3D12 device is required");
+        let resource = if fresh {
+            // Placed textures are kept in a process-wide cache, so their
+            // synthetic title memory must remain valid for the process.
+            let memory = Box::leak(vec![0x7bu8; 256 * 256 * 4].into_boxed_slice());
+            let desc = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+            let resource = crate::resource::texture_at(memory.as_ptr() as u64, &desc).expect("title texture");
+            assert!(crate::resource::made_copy(resource).is_none(), "host copy must be new");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            assert!(crate::resource::host_tiled(resource).is_none(), "ordinary texture required");
+            Some((resource, copy))
+        } else {
+            None
+        };
         let cs = crate::host::compile(r#"
 #define RS "DescriptorTable(SRV(t0, numDescriptors = 2)), UAV(u0), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_POINT)"
 Texture2D<float4> empty : register(t0);
@@ -5231,7 +5253,13 @@ void look() {
             }).unwrap();
             let view = View::Shader(0, Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
             let mut at = views.GetCPUDescriptorHandleForHeapStart();
-            null_for(&view, at);
+            let _kept = if let Some((resource, _)) = &resource {
+                let view = View::Shader(*resource as usize, Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
+                make(&view, at).expect("fresh texture descriptor")
+            } else {
+                null_for(&view, at);
+                None
+            };
             at.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let _neutral = neutral_for(&view, at).expect("neutral descriptor");
             let desc = D3D12_RESOURCE_DESC {
@@ -5276,7 +5304,7 @@ void look() {
             back.Map(0, None, Some(&mut mapped)).unwrap();
             let values = std::slice::from_raw_parts(mapped.cast::<f32>(), 8).to_vec();
             back.Unmap(0, None);
-            assert_eq!(&values[..4], &[0.0; 4], "null descriptor");
+            assert_eq!(&values[..4], &[0.0; 4], "unwritten texture or null descriptor: {values:?}");
             for value in &values[4..] {
                 assert!((*value - 128.0 / 255.0).abs() < 0.001, "neutral descriptor: {values:?}");
             }
