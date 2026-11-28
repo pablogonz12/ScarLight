@@ -1023,6 +1023,40 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn each_title_piece_is_published_when_copied() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let _journal = crate::watch::journal_test_lock();
+        crate::watch::test_disable_guard_pools();
+        const PAGE: usize = crate::watch::PAGE;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let dst = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(dst, 0);
+        let src = [42u8; 16];
+        let piece = super::Piece {
+            dst, src: src.as_ptr() as usize, len: src.len(), title_dst: true, site: super::SITE_TITLE_COPY,
+        };
+        for together in [false, true] {
+            crate::watch::forget_askings();
+            crate::watch::ask_once(&[(dst, dst + PAGE)]);
+            let (since, _) = crate::watch::asked(dst, dst + PAGE).expect("asked ahead");
+            assert_eq!(crate::watch::written_since(dst, dst + PAGE, since), Some(false));
+            if together {
+                super::write_piece(piece, src.as_ptr());
+            } else {
+                super::copy_piece(piece);
+            }
+            assert_eq!(crate::watch::written_since(dst, dst + PAGE, since), Some(true));
+        }
+        crate::watch::ask_once_end();
+        crate::watch::forget_askings();
+        unsafe { VirtualFree(dst as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
     fn a_barrier_into_the_state_a_texture_is_already_in_is_not_recorded() {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -6843,10 +6877,6 @@ fn run_copies(pieces: &[Piece], batch: &mut Batch) {
             copy_piece(*piece);
         }
     }
-    // The journal learns the writes (with the submission's one asking).
-    for piece in pieces.iter().filter(|p| p.title_dst) {
-        crate::watch::wrote(piece.dst, piece.len);
-    }
     PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -7217,12 +7247,16 @@ fn write_piece(piece: Piece, from: *const u8) {
     // of a run is small (the frame's 14,700 pieces in 6.9 MB), so the write's
     // own call is the cheaper way to be sure the page is there.
     write_mapped(dst as *mut u8, from, len);
+    crate::watch::wrote(dst, len);
 }
 
 /// One piece on its own, the way it went before coalescing: the piece's own
 /// read, its own fallbacks for the pages it cannot have.
 fn copy_piece(piece: Piece) {
     copy_mapped_at(piece.dst as *mut u8, piece.src as *const u8, piece.len, piece.title_dst, piece.site);
+    if piece.title_dst {
+        crate::watch::wrote(piece.dst, piece.len);
+    }
 }
 
 /// Copies title memory at submission. The ranges were checked against their

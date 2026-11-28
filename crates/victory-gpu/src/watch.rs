@@ -333,6 +333,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// [`forget_askings`]s, so each test starts from a journal of its own and
 /// leaves none for the next.
 #[cfg(test)]
+pub(crate) fn test_disable_guard_pools() {
+    tests::POOLS.with(|value| value.set(Some(false)));
+}
+
+#[cfg(test)]
 pub(crate) fn journal_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
