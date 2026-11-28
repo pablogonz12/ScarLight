@@ -850,3 +850,18 @@ fn an_image_store_of_some_channels_keeps_the_others() {
     }
     assert_eq!(store(0xF) & 0x800, 0);
 }
+#[test]
+fn uniform_overwrite_requires_all_lanes_and_ignores_only_preservation() {
+    let code: Vec<u8> = [0x7e02_0200u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut program = crate::ir::build(&code, false, 4).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let output = program.blocks[0].insts[0].write(crate::ir::Reg::V(1)).unwrap();
+    assert!(super::lane_uniform(&program, &structured, &[true]).contains(&output));
+    assert!(!super::lane_uniform(&program, &structured, &[false]).contains(&output));
+    // The same destination read, when semantic rather than preservation, blocks proof.
+    program.blocks[0].insts[0].preserved.clear();
+    assert!(!super::lane_uniform(&program, &structured, &[true]).contains(&output));
+}
