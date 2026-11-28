@@ -3736,6 +3736,10 @@ fn relay_worker() {
                 let seen = std::time::Instant::now();
                 for item in &items {
                     if let Late::Run(flight) = item {
+                        #[cfg(feature = "diagnostics")]
+                        crate::event_timeline::point_at(crate::event_timeline::Stage::RelaySeen, seen);
+                        #[cfg(feature = "diagnostics")]
+                        crate::event_timeline::interval(crate::event_timeline::Stage::RelayFlightObserved, flight.handed, seen);
                         line.flight_times.get_or_insert_with(FlightTimes::default)
                             .add(seen.saturating_duration_since(flight.handed), flight.list_count);
                     }
@@ -5097,18 +5101,24 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
+                    #[cfg(feature = "diagnostics")]
+                    crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    let _wait_result = WaitForSingleObject(event, INFINITE);
+                    #[cfg(feature = "diagnostics")]
+                    if _wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 { crate::event_timeline::point(crate::event_timeline::Stage::CopyFenceSeen); }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5118,7 +5128,9 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                let _wait_result = WaitForSingleObject(event, INFINITE);
+                #[cfg(feature = "diagnostics")]
+                if _wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 { crate::event_timeline::point(crate::event_timeline::Stage::CopyFenceSeen); }
                 Ok(after)
             })()
         };
@@ -5417,13 +5429,17 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::event_timeline::point(crate::event_timeline::Stage::CopySubmit);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    let _wait_result = WaitForSingleObject(self.event, INFINITE);
+                    #[cfg(feature = "diagnostics")]
+                    if _wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 { crate::event_timeline::point(crate::event_timeline::Stage::CopyFenceSeen); }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6119,6 +6135,8 @@ impl Host {
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             let handed = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            crate::event_timeline::point_at(crate::event_timeline::Stage::RelayHandoff, handed);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;

@@ -880,6 +880,8 @@ struct Lane {
     batch_starts: VecDeque<Option<std::time::Instant>>,
     #[cfg(feature = "diagnostics")]
     last_published: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    submit_called: Option<std::time::Instant>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -1229,11 +1231,15 @@ impl Lanes {
         trace_batch(id, &lane.unsubmitted, early);
         #[cfg(feature = "diagnostics")]
         let previous_reads = lane.reads.len();
+        #[cfg(feature = "diagnostics")]
+        let called = lane.submit_called.take().unwrap_or_else(std::time::Instant::now);
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
+                    #[cfg(feature = "diagnostics")]
+                    victory_gpu::event_timeline::end_token(read.note.hold.take(), called);
                     read.note.submitted(&read.request, early);
                     #[cfg(feature = "diagnostics")]
                     victory_gpu::event_timeline::point(victory_gpu::event_timeline::Stage::StorageSubmit);
@@ -1280,6 +1286,8 @@ impl Lane {
             batch_starts: VecDeque::new(),
             #[cfg(feature = "diagnostics")]
             last_published: None,
+            #[cfg(feature = "diagnostics")]
+            submit_called: None,
         }
     }
 
@@ -1360,6 +1368,8 @@ fn close_lane(id: u64) {
         (lane.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count() + lane.reads.len()) as u64,
         Ordering::Relaxed,
     );
+    #[cfg(feature = "diagnostics")]
+    for command in &lane.unsubmitted { if let Command::Read(read) = command { victory_gpu::event_timeline::end_token(read.note.hold, std::time::Instant::now()); } }
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
@@ -1443,6 +1453,8 @@ struct Note {
     submitted: Option<std::time::Instant>,
     #[cfg(feature = "diagnostics")]
     ready: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    hold: Option<victory_gpu::event_timeline::Token>,
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
@@ -1718,10 +1730,14 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        #[cfg(feature = "diagnostics")]
+        let capacity_timeline = victory_gpu::event_timeline::begin(victory_gpu::event_timeline::Stage::StorageCapacityWait);
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        drop(capacity_timeline);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1741,6 +1757,10 @@ fn queue(this: QueueRef, command: Command) {
         }
         Command::Status(_) => lane.batch_starts.push_back(lane.batch_start.take()),
     }
+    #[cfg(feature = "diagnostics")]
+    let mut command = command;
+    #[cfg(feature = "diagnostics")]
+    if let Command::Read(read) = &mut command { read.note.hold = victory_gpu::event_timeline::begin_token(victory_gpu::event_timeline::Stage::StorageUnsubmittedHold); }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
@@ -1752,6 +1772,8 @@ fn queue(this: QueueRef, command: Command) {
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
+    #[cfg(feature = "diagnostics")]
+    let submit_called = std::time::Instant::now();
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -1759,6 +1781,8 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
+    #[cfg(feature = "diagnostics")]
+    if let Some(lane) = lanes.lanes.get_mut(&id) { lane.submit_called = Some(submit_called); }
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);

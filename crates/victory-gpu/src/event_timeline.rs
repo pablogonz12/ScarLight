@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 32768;
-const OPEN: usize = 1024;
+const OPEN: usize = 8192;
 const BUSY: u64 = u64::MAX;
-const NAMES: [&str; 10] = ["present", "mapped_lock", "mapped_probe", "mapped_fence", "storage_enqueue", "storage_submit", "storage_done", "storage_publish", "storage_submit_wait", "storage_work"];
+const NAMES: [&str; 20] = ["present", "mapped_lock", "mapped_probe", "mapped_fence", "storage_enqueue", "storage_submit", "storage_done", "storage_publish", "storage_submit_wait", "storage_work", "pipeline_queued", "pipeline_finished", "pipeline_first_wait", "copy_submit", "copy_fence_seen", "relay_handoff", "relay_seen", "storage_capacity_wait", "storage_unsubmitted_hold", "relay_flight_observed"];
 
 #[derive(Clone, Copy)]
-pub enum Stage { Present, MappedLock, MappedProbe, MappedFence, StorageEnqueue, StorageSubmit, StorageDone, StoragePublish, StorageSubmitWait, StorageWork }
+pub enum Stage { Present, MappedLock, MappedProbe, MappedFence, StorageEnqueue, StorageSubmit, StorageDone, StoragePublish, StorageSubmitWait, StorageWork, PipelineQueued, PipelineFinished, PipelineFirstWait, CopySubmit, CopyFenceSeen, RelayHandoff, RelaySeen, StorageCapacityWait, StorageUnsubmittedHold, RelayFlightObserved }
 
 struct Slot { seq: AtomicU64, start: AtomicU64, end: AtomicU64, kind: AtomicU64 }
 impl Slot {
@@ -50,7 +50,8 @@ impl Ring {
     fn end(&self, token: (usize, u64), end: u64) {
         let slot = &self.open[token.0];
         if slot.seq.compare_exchange(token.1, BUSY, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            self.record(Event { start: slot.start.load(Ordering::Relaxed), end, kind: slot.kind.load(Ordering::Relaxed) as usize });
+            let start = slot.start.load(Ordering::Relaxed);
+            self.record(Event { start, end: end.max(start), kind: slot.kind.load(Ordering::Relaxed) as usize });
             slot.seq.store(0, Ordering::Release);
         }
     }
@@ -78,6 +79,10 @@ pub fn point_at(kind: Stage, at: Instant) { if enabled() { let t = tick(at); RIN
 pub fn interval(kind: Stage, start: Instant, end: Instant) { if enabled() { RING.record(Event { start: tick(start), end: tick(end), kind: kind as usize }); } }
 pub struct Span(Option<(usize, u64)>);
 pub fn begin(kind: Stage) -> Span { Span(if enabled() { RING.begin(kind, tick(Instant::now())) } else { None }) }
+#[derive(Clone, Copy)]
+pub struct Token((usize, u64));
+pub fn begin_token(kind: Stage) -> Option<Token> { if enabled() { RING.begin(kind, tick(Instant::now())).map(Token) } else { None } }
+pub fn end_token(token: Option<Token>, at: Instant) { if let Some(token) = token { RING.end(token.0, tick(at)); } }
 impl Drop for Span { fn drop(&mut self) { if let Some(token) = self.0.take() { RING.end(token, tick(Instant::now())); } } }
 pub fn present(now: Instant, previous: Option<Instant>) {
     if !enabled() { return; }
@@ -104,6 +109,13 @@ mod tests {
         assert_eq!(ring.lost.load(Ordering::Relaxed), 1);
         let token = ring.begin(Stage::MappedFence, 1).unwrap();
         assert!(ring.summary(2, 4).contains("mapped_fence:1/0.000")); ring.end(token, 5);
+        let hold = ring.begin(Stage::StorageUnsubmittedHold, 100).unwrap();
+        let wait = ring.begin(Stage::StorageCapacityWait, 120).unwrap();
+        let open = ring.summary(150, 200);
+        assert!(open.contains("storage_unsubmitted_hold:1/0.000"));
+        assert!(open.contains("storage_capacity_wait:1/0.000"));
+        ring.end(hold, 210); ring.end(wait, 220);
+        assert!(ring.summary(150, 200).contains("storage_unsubmitted_hold:1/0.000"));
     }
     #[test] #[ignore] fn event_microbench() {
         static RING_BENCH: Ring = Ring::new();
