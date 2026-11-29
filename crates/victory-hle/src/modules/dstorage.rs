@@ -43,14 +43,35 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
-// The first request freezes the provider, including its absence. Only a trusted
-// bootstrap may install parsed tables, before any request starts.
-static BCPACK_TABLES: OnceLock<Option<Tables>> = OnceLock::new();
+/// An internal decoder failed to decode the entire output.
+#[derive(Debug)]
+pub struct BcpackDecodeError;
+
+/// Host-provided decoder; implementations must fill the entire output on
+/// success. Calls may occur concurrently on DirectStorage workers.
+pub trait BcpackDecoder: Send + Sync {
+    fn decode(&self, kind: u8, input: &[u8], output: &mut [u8]) -> Result<(), BcpackDecodeError>;
+}
+
+enum BcpackProvider {
+    Tables(Tables),
+    Decoder(Box<dyn BcpackDecoder>),
+}
+
+// The first request freezes the provider, including its absence.
+static BCPACK_PROVIDER: OnceLock<Option<BcpackProvider>> = OnceLock::new();
 
 /// Install explicitly supplied, parsed tables before any storage request.
 /// Returns an error if a provider was already installed or frozen.
 pub fn install_bcpack_tables(tables: Tables) -> Result<(), &'static str> {
-    BCPACK_TABLES.set(Some(tables)).map_err(|_| "BCPack provider already installed or frozen")
+    BCPACK_PROVIDER.set(Some(BcpackProvider::Tables(tables)))
+        .map_err(|_| "BCPack provider already installed or frozen")
+}
+
+/// Install one host decoder before any storage request; no library is loaded.
+pub fn install_bcpack_decoder(decoder: Box<dyn BcpackDecoder>) -> Result<(), &'static str> {
+    BCPACK_PROVIDER.set(Some(BcpackProvider::Decoder(decoder)))
+        .map_err(|_| "BCPack provider already installed or frozen")
 }
 
 /// The factory interface the title asks for.
@@ -1864,18 +1885,18 @@ extern "system" fn close(this: QueueRef) {
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     // Freeze provider selection before inspecting any payload.
-    let tables = BCPACK_TABLES.get_or_init(|| None).as_ref();
+    let provider = BCPACK_PROVIDER.get_or_init(|| None).as_ref();
     let options = request.options;
     route::dispatch(
         options,
-        tables.is_some(),
+        provider.is_some(),
         |reason| {
             static WARNED_TABLES: AtomicBool = AtomicBool::new(false);
             static WARNED_OPTIONS: AtomicBool = AtomicBool::new(false);
             static WARNED_CODEC: AtomicBool = AtomicBool::new(false);
             let (warned, why, hr) = match reason {
                 route::Rejection::UnsupportedOptions => (&WARNED_OPTIONS, "unsupported options", E_NOTIMPL),
-                route::Rejection::MissingTables => (&WARNED_TABLES, "missing BCPack tables", E_NOTIMPL),
+                route::Rejection::MissingTables => (&WARNED_TABLES, "missing BCPack provider", E_NOTIMPL),
                 route::Rejection::UnsupportedCodec => (&WARNED_CODEC, "unsupported BCPack format", INVALID_DATA),
             };
             if !warned.load(Ordering::Relaxed) && !warned.swap(true, Ordering::Relaxed) {
@@ -1887,11 +1908,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             }
             hr
         },
-        |zlib, bc| execute_supported(request, zlib, bc, tables),
+        |zlib, bc| execute_supported(request, zlib, bc, provider),
     )
 }
 
-fn execute_supported(request: &Request, zlib: bool, bc: u8, tables: Option<&Tables>) -> Result<(), HRESULT> {
+fn execute_supported(request: &Request, zlib: bool, bc: u8, provider: Option<&BcpackProvider>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1928,12 +1949,25 @@ fn execute_supported(request: &Request, zlib: bool, bc: u8, tables: Option<&Tabl
     } else {
         source
     };
-    into_destination(request, size, |out| match tables.filter(|_| bc != 0) {
-        Some(tables) => stage(3, || bcpack::decode(bc, &source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    if let Some(BcpackProvider::Decoder(decoder)) = provider.filter(|_| bc != 0) {
+        let mut decoded = Vec::new();
+        decoded.try_reserve_exact(size).map_err(|_| fail(E_OUTOFMEMORY, "allocating decoded output"))?;
+        decoded.resize(size, 0);
+        stage(3, || decoder.decode(bc, &source, &mut decoded))
+            .map_err(|_| fail(INVALID_DATA, "BCPack decoder"))?;
+        into_destination(request, size, |out| {
+            out.copy_from_slice(&decoded);
+            Ok(out.len())
+        })?;
+    } else {
+        into_destination(request, size, |out| match provider.filter(|_| bc != 0) {
+            Some(BcpackProvider::Tables(tables)) => stage(3, || bcpack::decode(bc, &source, out, tables))
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            Some(BcpackProvider::Decoder(_)) => unreachable!(),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        })?;
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -3062,6 +3096,7 @@ mod tests {
             assert_eq!(execute(&r), Err(E_NOTIMPL));
             assert_eq!(out, [0xa5; 16]);
         }
+        assert!(install_bcpack_decoder(Box::new(SyntheticDecoder(Default::default()))).is_err());
     }
 
     fn generated_bc4_fixture() -> (Vec<u8>, [u8; 88], [u8; 16]) {
@@ -3094,17 +3129,31 @@ mod tests {
         (bytes, stream, expected)
     }
 
+    struct SyntheticDecoder(std::sync::Arc<Mutex<Vec<(u8, Vec<u8>, usize)>>>);
+
+    impl BcpackDecoder for SyntheticDecoder {
+        fn decode(&self, kind: u8, input: &[u8], output: &mut [u8]) -> Result<(), BcpackDecodeError> {
+            self.0.lock().unwrap().push((kind, input.to_vec(), output.len()));
+            if input.first() == Some(&0xff) {
+                if let Some(first) = output.first_mut() { *first = 0x99; }
+                return Err(BcpackDecodeError);
+            }
+            output.fill(kind);
+            Ok(())
+        }
+    }
+
     #[test]
     fn generated_bc4_direct_and_zlib_routes() {
         let (bytes, stream, expected) = generated_bc4_fixture();
-        let tables = Tables::parse(&bytes).unwrap();
+        let provider = BcpackProvider::Tables(Tables::parse(&bytes).unwrap());
         for zlib in [false, true] {
             let input = if zlib { compress_zlib(&stream) } else { stream.to_vec() };
             let mut output = [0; 16];
             let mut r = request(MEMORY_SOURCE | 4 << 1 | u64::from(zlib), output.as_mut_ptr().cast(), 16,
                 input.as_ptr().cast(), 0, input.len());
             r.intermediate_size = stream.len() as u32;
-            assert_eq!(execute_supported(&r, zlib, 4, Some(&tables)), Ok(()));
+            assert_eq!(execute_supported(&r, zlib, 4, Some(&provider)), Ok(()));
             assert_eq!(output, expected);
         }
     }
@@ -3114,9 +3163,9 @@ mod tests {
     #[ignore = "requires a fresh process and explicit exact selection"]
     fn generated_bc4_installed_provider_execute() {
         let (bytes, stream, expected) = generated_bc4_fixture();
-        assert!(BCPACK_TABLES.get().is_none());
+        assert!(BCPACK_PROVIDER.get().is_none());
         assert!(install_bcpack_tables(Tables::parse(&bytes).unwrap()).is_ok());
-        let installed = BCPACK_TABLES.get().unwrap().as_ref().unwrap() as *const Tables;
+        let installed = BCPACK_PROVIDER.get().unwrap().as_ref().unwrap() as *const BcpackProvider;
 
         let execute_fixture = |zlib| {
             let input = if zlib { compress_zlib(&stream) } else { stream.to_vec() };
@@ -3131,7 +3180,8 @@ mod tests {
         let mut different = bytes;
         different[128 * 9 * 2 + 256 + 64 + 256] = 0x77;
         assert!(install_bcpack_tables(Tables::parse(&different).unwrap()).is_err());
-        assert_eq!(BCPACK_TABLES.get().unwrap().as_ref().unwrap() as *const Tables, installed);
+        assert!(install_bcpack_decoder(Box::new(SyntheticDecoder(Default::default()))).is_err());
+        assert_eq!(BCPACK_PROVIDER.get().unwrap().as_ref().unwrap() as *const BcpackProvider, installed);
         execute_fixture(false);
         execute_fixture(true);
 
@@ -3160,6 +3210,95 @@ mod tests {
         assert_eq!(rejected, [0xa5; 16]);
         assert_eq!(output, input);
         void(queue, 0x40);
+    }
+
+    /// Process-global provider: run this test alone in a fresh process.
+    #[test]
+    #[ignore = "requires a fresh process and explicit exact selection"]
+    fn generated_external_provider_is_staged_and_isolated() {
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        assert!(BCPACK_PROVIDER.get().is_none());
+        assert!(install_bcpack_decoder(Box::new(SyntheticDecoder(calls.clone()))).is_ok());
+        assert!(install_bcpack_decoder(Box::new(SyntheticDecoder(Default::default()))).is_err());
+        let (bytes, _, _) = generated_bc4_fixture();
+        assert!(install_bcpack_tables(Tables::parse(&bytes).unwrap()).is_err());
+
+        let plain = [1u8, 2, 3, 4, 5];
+        for kind in [1u8, 3, 4, 5, 6, 7] {
+            for zlib in [false, true] {
+                let input = if zlib { compress_zlib(&plain) } else { plain.to_vec() };
+                let mut output = [0xa5u8; 16];
+                let mut r = request(MEMORY_SOURCE | (kind as u64) << 1 | u64::from(zlib),
+                    output.as_mut_ptr().cast(), output.len(), input.as_ptr().cast(), 0, input.len());
+                r.intermediate_size = 64; // Must pass the actual inflated length, not this capacity.
+                assert_eq!(execute(&r), Ok(()));
+                assert_eq!(output, [kind; 16]);
+            }
+        }
+        let failed = [0xffu8, 3, 2];
+        let mut output = [0xa5u8; 16];
+        let r = request(MEMORY_SOURCE | 4 << 1, output.as_mut_ptr().cast(), output.len(),
+            failed.as_ptr().cast(), 0, failed.len());
+        assert_eq!(execute(&r), Err(INVALID_DATA));
+        assert_eq!(output, [0xa5; 16]);
+        // The page-list pointer is intentionally invalid: a failed callback
+        // must not inspect the page destination at all.
+        let r = request(MEMORY_SOURCE | PAGE_DESTINATION | 4 << 1,
+            std::ptr::dangling_mut::<u8>().cast(), 16, failed.as_ptr().cast(), 0, failed.len());
+        assert_eq!(execute(&r), Err(INVALID_DATA));
+
+        let mut page = [0usize; 1];
+        let mut count = 1;
+        assert_eq!(crate::modules::xmem::XMemAllocatePhysicalPages(0, &mut count, page.as_mut_ptr()), 1);
+        crate::modules::xmem::page_window(&page, 0, 16).unwrap().bytes().fill(0xa5);
+        let r = request(MEMORY_SOURCE | PAGE_DESTINATION | 4 << 1,
+            page.as_mut_ptr().cast(), 16, failed.as_ptr().cast(), 0, failed.len());
+        assert_eq!(execute(&r), Err(INVALID_DATA));
+        assert_eq!(crate::modules::xmem::page_window(&page, 0, 16).unwrap().bytes(), &[0xa5; 16]);
+        let r = request(MEMORY_SOURCE | PAGE_DESTINATION | 4 << 1,
+            page.as_mut_ptr().cast(), 16, plain.as_ptr().cast(), 0, plain.len());
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(crate::modules::xmem::page_window(&page, 0, 16).unwrap().bytes(), &[4; 16]);
+
+        let before = calls.lock().unwrap().len();
+        for kind in [2, 8, 9, 10, 11, 12, 13, 14, 15] {
+            let r = request(MEMORY_SOURCE | kind << 1,
+                std::ptr::dangling_mut::<u8>().cast(), 16,
+                std::ptr::dangling::<u8>().cast(), 0, 16);
+            assert_eq!(execute(&r), Err(INVALID_DATA));
+        }
+        let mut raw = [0; 5];
+        let r = request(MEMORY_SOURCE, raw.as_mut_ptr().cast(), raw.len(), plain.as_ptr().cast(), 0, plain.len());
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(raw, plain);
+        let packed = compress_zlib(&plain);
+        let mut inflated = [0u8; 5];
+        let r = request(MEMORY_SOURCE | ZLIB, inflated.as_mut_ptr().cast(), inflated.len(),
+            packed.as_ptr().cast(), 0, packed.len());
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(inflated, plain);
+        let (queue, array) = (new_queue(1), status_array(2));
+        let mut rejected = [0xa5u8; 16];
+        let mut copied = [0u8; 5];
+        enqueue(queue, &request(MEMORY_SOURCE | 4 << 1, rejected.as_mut_ptr().cast(), rejected.len(),
+            failed.as_ptr().cast(), 0, failed.len()));
+        enqueue_status(queue, array, 0);
+        enqueue(queue, &request(MEMORY_SOURCE, copied.as_mut_ptr().cast(), copied.len(),
+            plain.as_ptr().cast(), 0, plain.len()));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), INVALID_DATA);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(rejected, [0xa5; 16]);
+        assert_eq!(copied, plain);
+        void(queue, 0x40);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1);
+        for (i, (kind, input, size)) in calls[..12].iter().enumerate() {
+            assert_eq!(*kind, [1, 3, 4, 5, 6, 7][i / 2]);
+            assert_eq!(input, &plain);
+            assert_eq!(*size, 16);
+        }
     }
 
     #[test]
