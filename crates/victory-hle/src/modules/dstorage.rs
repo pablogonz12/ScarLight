@@ -15,7 +15,8 @@
 //! compressed source in flight. Each request reads its source (memory, or a
 //! file opened for overlapped reads, so the workers read one file in
 //! parallel), inflates zlib data or copies it, and writes the destination
-//! (an address, or physical pages). BCPack requests return E_NOTIMPL before
+//! (an address, or physical pages). Without an explicitly installed provider,
+//! BCPack requests return E_NOTIMPL before
 //! reading their payload. Completion is what stays
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
@@ -31,14 +32,26 @@ use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+use victory_formats::bcpack::{self, Tables};
+
 #[path = "dstorage_route.rs"]
 mod route;
-use route::{BCPACK, MEMORY_SOURCE, PAGE_DESTINATION, ZLIB};
 
+use route::{BCPACK, MEMORY_SOURCE, PAGE_DESTINATION, ZLIB};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
+
+// The first request freezes the provider, including its absence. Only a trusted
+// bootstrap may install parsed tables, before any request starts.
+static BCPACK_TABLES: OnceLock<Option<Tables>> = OnceLock::new();
+
+/// Install explicitly supplied, parsed tables before any storage request.
+/// Returns an error if a provider was already installed or frozen.
+pub fn install_bcpack_tables(tables: Tables) -> Result<(), &'static str> {
+    BCPACK_TABLES.set(Some(tables)).map_err(|_| "BCPack provider already installed or frozen")
+}
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -1850,11 +1863,12 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
-    // This local developer/testing base cannot decode BCPack. Reject before
-    // inspecting any source, destination, or request-provided diagnostic text.
+    // Freeze provider selection before inspecting any payload.
+    let tables = BCPACK_TABLES.get_or_init(|| None).as_ref();
     let options = request.options;
     route::dispatch(
         options,
+        tables.is_some(),
         || {
             static WARNED_BCPACK: AtomicBool = AtomicBool::new(false);
             static WARNED_OPTIONS: AtomicBool = AtomicBool::new(false);
@@ -1872,11 +1886,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             }
             E_NOTIMPL
         },
-        |zlib| execute_supported(request, zlib),
+        |zlib, bc| execute_supported(request, zlib, bc, tables),
     )
 }
 
-fn execute_supported(request: &Request, zlib: bool) -> Result<(), HRESULT> {
+fn execute_supported(request: &Request, zlib: bool, bc: u8, tables: Option<&Tables>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1896,7 +1910,7 @@ fn execute_supported(request: &Request, zlib: bool) -> Result<(), HRESULT> {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
     let size = request.destination_size as usize;
-    if !zlib {
+    if !zlib && bc == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
@@ -1905,7 +1919,20 @@ fn execute_supported(request: &Request, zlib: bool) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    into_destination(request, size, |out| inflate(&source, out).map_err(|hr| fail(hr, "zlib")))?;
+    let source = if bc != 0 && zlib {
+        let mut packed = vec![0; request.intermediate_size as usize];
+        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        packed.truncate(n);
+        Cow::Owned(packed)
+    } else {
+        source
+    };
+    into_destination(request, size, |out| match tables.filter(|_| bc != 0) {
+        Some(tables) => stage(3, || bcpack::decode(bc, &source, out, tables))
+            .map(|()| out.len())
+            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -3033,6 +3060,46 @@ mod tests {
                 std::ptr::dangling::<u8>().cast(), 0, 16);
             assert_eq!(execute(&r), Err(E_NOTIMPL));
             assert_eq!(out, [0xa5; 16]);
+        }
+    }
+
+    #[test]
+    fn generated_bc4_direct_and_zlib_routes() {
+        // Synthetic models and stream, not a real table or compatibility test.
+        let mut bytes = Vec::new();
+        for m in 0..128 {
+            let g = m / 16;
+            for b in 0..9 {
+                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        bytes.extend([0; 256 + 64 + 256]);
+        bytes.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
+        bytes.resize(bcpack::TABLES_SIZE, 0);
+        let tables = Tables::parse(&bytes).unwrap();
+        let stream: [u8; 88] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
+            0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
+            0x24, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0x10, 0x10, 0x10, 0x10, 0, 0, 0, 0,
+            0x20, 0x68, 0xb0, 0xf8, 0x24, 0x24, 0x24, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let code = [0u64, 2, 3, 4, 5, 6, 7, 1];
+        let block = |e0: u64, e1: u64, add: usize| {
+            let bits = (0..16).fold(0, |a, p| a | code[(p + add) & 7] << (16 + 3 * p));
+            (e0 | e1 << 8 | bits).to_le_bytes()
+        };
+        let mut expected = [0; 16];
+        expected[..8].copy_from_slice(&block(138, 125, 0));
+        expected[8..].copy_from_slice(&block(139, 126, 1));
+        for zlib in [false, true] {
+            let input = if zlib { compress_zlib(&stream) } else { stream.to_vec() };
+            let mut output = [0; 16];
+            let mut r = request(MEMORY_SOURCE | 4 << 1 | u64::from(zlib), output.as_mut_ptr().cast(), 16,
+                input.as_ptr().cast(), 0, input.len());
+            r.intermediate_size = stream.len() as u32;
+            assert_eq!(execute_supported(&r, zlib, 4, Some(&tables)), Ok(()));
+            assert_eq!(output, expected);
         }
     }
 
