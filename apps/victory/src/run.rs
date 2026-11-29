@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+pub(crate) mod bcpack_preflight;
+
 #[cfg(windows)]
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
@@ -41,6 +43,24 @@ fn check_cpu_features() -> Result<()> {
 
 #[cfg(windows)]
 pub fn run(
+    exe: &Path,
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Console,
+    bcpack: bcpack_preflight::Options,
+) -> Result<()> {
+    bcpack_preflight::then(bcpack, |tables| {
+        if let Some(tables) = tables {
+            victory_hle::modules::dstorage::install_bcpack_tables(tables)
+                .map_err(anyhow::Error::msg)?;
+        }
+        run_after_preflight(exe, unimplemented, strict, execute, console)
+    })
+}
+
+#[cfg(windows)]
+fn run_after_preflight(
     exe: &Path,
     unimplemented: Unimplemented,
     strict: bool,
@@ -636,6 +656,6 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
+pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console, _: bcpack_preflight::Options) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }

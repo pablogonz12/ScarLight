@@ -157,6 +157,15 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Explicit absolute path to BCPack tables (requires the expected hash).
+        #[arg(long)]
+        bcpack_tables: Option<PathBuf>,
+        /// Expected BLAKE3 digest of the supplied tables (identity, not provenance).
+        #[arg(long)]
+        bcpack_tables_blake3: Option<String>,
+        /// Refuse to run or bind without an explicitly verified table provider.
+        #[arg(long)]
+        require_bcpack_tables: bool,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
@@ -247,11 +256,18 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            bcpack_tables,
+            bcpack_tables_blake3,
+            require_bcpack_tables,
             console,
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            run::run(&exe, unimplemented, strict, execute, console)
+            run::run(&exe, unimplemented, strict, execute, console, run::bcpack_preflight::Options {
+                path: bcpack_tables,
+                digest: bcpack_tables_blake3,
+                required: require_bcpack_tables,
+            })
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
@@ -317,6 +333,16 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bcpack_options_are_not_repeatable() {
+        for flag in ["--bcpack-tables", "--bcpack-tables-blake3"] {
+            assert!(Cli::try_parse_from(["victory", "run", "placeholder", flag, "a", flag, "b"]).is_err());
+        }
+        assert!(Cli::try_parse_from([
+            "victory", "run", "placeholder", "--require-bcpack-tables", "--require-bcpack-tables"
+        ]).is_err());
+    }
 
     #[test]
     fn config_check_fails_on_a_path_inside_the_repo() {
