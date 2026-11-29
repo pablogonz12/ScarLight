@@ -3063,8 +3063,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn generated_bc4_direct_and_zlib_routes() {
+    fn generated_bc4_fixture() -> (Vec<u8>, [u8; 88], [u8; 16]) {
         // Synthetic models and stream, not a real table or compatibility test.
         let mut bytes = Vec::new();
         for m in 0..128 {
@@ -3077,7 +3076,6 @@ mod tests {
         bytes.extend([0; 256 + 64 + 256]);
         bytes.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
         bytes.resize(bcpack::TABLES_SIZE, 0);
-        let tables = Tables::parse(&bytes).unwrap();
         let stream: [u8; 88] = [
             0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
             0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
@@ -3092,6 +3090,13 @@ mod tests {
         let mut expected = [0; 16];
         expected[..8].copy_from_slice(&block(138, 125, 0));
         expected[8..].copy_from_slice(&block(139, 126, 1));
+        (bytes, stream, expected)
+    }
+
+    #[test]
+    fn generated_bc4_direct_and_zlib_routes() {
+        let (bytes, stream, expected) = generated_bc4_fixture();
+        let tables = Tables::parse(&bytes).unwrap();
         for zlib in [false, true] {
             let input = if zlib { compress_zlib(&stream) } else { stream.to_vec() };
             let mut output = [0; 16];
@@ -3101,6 +3106,33 @@ mod tests {
             assert_eq!(execute_supported(&r, zlib, 4, Some(&tables)), Ok(()));
             assert_eq!(output, expected);
         }
+    }
+
+    /// Process-global provider: run this test alone in a fresh process.
+    #[test]
+    #[ignore = "requires a fresh process and explicit exact selection"]
+    fn generated_bc4_installed_provider_execute() {
+        let (bytes, stream, expected) = generated_bc4_fixture();
+        assert!(BCPACK_TABLES.get().is_none());
+        assert!(install_bcpack_tables(Tables::parse(&bytes).unwrap()).is_ok());
+        let installed = BCPACK_TABLES.get().unwrap().as_ref().unwrap() as *const Tables;
+
+        let execute_fixture = |zlib| {
+            let input = if zlib { compress_zlib(&stream) } else { stream.to_vec() };
+            let mut output = [0; 16];
+            let mut r = request(MEMORY_SOURCE | 4 << 1 | u64::from(zlib), output.as_mut_ptr().cast(), 16,
+                input.as_ptr().cast(), 0, input.len());
+            r.intermediate_size = stream.len() as u32;
+            assert_eq!(execute(&r), Ok(()));
+            assert_eq!(output, expected);
+        };
+        execute_fixture(false);
+        let mut different = bytes;
+        different[128 * 9 * 2 + 256 + 64 + 256] = 0x77;
+        assert!(install_bcpack_tables(Tables::parse(&different).unwrap()).is_err());
+        assert_eq!(BCPACK_TABLES.get().unwrap().as_ref().unwrap() as *const Tables, installed);
+        execute_fixture(false);
+        execute_fixture(true);
     }
 
     #[test]
