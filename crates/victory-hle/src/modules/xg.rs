@@ -44,6 +44,8 @@ const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
 const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
+const OPTIMIZE_FOR_PERFORMANCE: u32 = 1;
+const OPTIMIZE_FOR_MEMORY_FOOTPRINT: u32 = 2;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
 
@@ -71,9 +73,13 @@ fn suggested(desc: &ResourceDesc) -> Swizzle {
 /// result in the description's layout field.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
-    _flags: u32,
+    flags: u32,
     out: *mut u32,
 ) -> HRESULT {
+    let incompatible = OPTIMIZE_FOR_PERFORMANCE | OPTIMIZE_FOR_MEMORY_FOOTPRINT;
+    if flags & incompatible == incompatible {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
@@ -669,6 +675,24 @@ mod tests {
         d.dimension = TEXTURE_1D;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x100);
+    }
+
+    #[test]
+    fn suggestions_reject_conflicting_optimization_flags() {
+        let d = desc(256, 256, 1, 98, 0);
+        let mut out = 0xdead_beef;
+        assert_eq!(
+            XGSuggestSwizzleMode(
+                &d,
+                OPTIMIZE_FOR_PERFORMANCE | OPTIMIZE_FOR_MEMORY_FOOTPRINT,
+                &mut out,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(out, 0xdead_beef);
+        for flags in [0, OPTIMIZE_FOR_PERFORMANCE, OPTIMIZE_FOR_MEMORY_FOOTPRINT] {
+            assert_eq!(XGSuggestSwizzleMode(&d, flags, &mut out), S_OK);
+        }
     }
 
     /// The title's calls: layout, then a copy in and out of each mip.
