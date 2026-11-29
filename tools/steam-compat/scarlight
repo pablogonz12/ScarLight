@@ -210,6 +210,22 @@ case "$verb" in
     ;;
 esac
 
+# The .18 provider-aware executable must never start without an explicit pair.
+# These values are passed as arguments only; the application opens and validates
+# the table. Other versions and non-launch verbs retain their existing behavior.
+BCPACK_ARGS=()
+if [ "$VERSION" = 11.14.18 ]; then
+  BCPACK_PATH="${SCARLIGHT_BCPACK_TABLES:-}"
+  BCPACK_HASH="${SCARLIGHT_BCPACK_BLAKE3:-}"
+  if [[ "$BCPACK_PATH" != /* || "$BCPACK_PATH" == *\\* ||
+        "$BCPACK_PATH" == *:* || "$BCPACK_PATH" == *$'\n'* ||
+        "$BCPACK_PATH" == *$'\r'* || ! "$BCPACK_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "scarlight: .18 requires an absolute local BCPack path and a 64-digit BLAKE3 digest" >&2
+    exit 1
+  fi
+  BCPACK_ARGS=(--require-bcpack-tables --bcpack-tables "Z:${BCPACK_PATH//\//\\}" --bcpack-tables-blake3 "$BCPACK_HASH")
+fi
+
 GAME="${1:-}"
 shift || true
 
@@ -360,10 +376,10 @@ stop_sampler() {
 trap stop_sampler EXIT
 if [ -n "${SCARLIGHT_DRY_RUN:-}" ]; then
   log "start (dry run): $RUN/victory.exe run $WGAME (imports only, no --execute)"
-  "$WINE" "$RUN/victory.exe" run "$WGAME" "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
+  "$WINE" "$RUN/victory.exe" run "$WGAME" "${BCPACK_ARGS[@]}" "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
 else
   log "start: $RUN/victory.exe run $WGAME --execute"
-  "$WINE" "$RUN/victory.exe" run "$WGAME" --execute "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
+  "$WINE" "$RUN/victory.exe" run "$WGAME" --execute "${BCPACK_ARGS[@]}" "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
 fi
 rc=$?
 stop_sampler
