@@ -54,7 +54,7 @@ pub trait BcpackDecoder: Send + Sync {
 }
 
 enum BcpackProvider {
-    Tables(Tables),
+    Tables(Box<Tables>),
     Decoder(Box<dyn BcpackDecoder>),
 }
 
@@ -64,7 +64,7 @@ static BCPACK_PROVIDER: OnceLock<Option<BcpackProvider>> = OnceLock::new();
 /// Install explicitly supplied, parsed tables before any storage request.
 /// Returns an error if a provider was already installed or frozen.
 pub fn install_bcpack_tables(tables: Tables) -> Result<(), &'static str> {
-    BCPACK_PROVIDER.set(Some(BcpackProvider::Tables(tables)))
+    BCPACK_PROVIDER.set(Some(BcpackProvider::Tables(Box::new(tables))))
         .map_err(|_| "BCPack provider already installed or frozen")
 }
 
@@ -3146,7 +3146,7 @@ mod tests {
     #[test]
     fn generated_bc4_direct_and_zlib_routes() {
         let (bytes, stream, expected) = generated_bc4_fixture();
-        let provider = BcpackProvider::Tables(Tables::parse(&bytes).unwrap());
+        let provider = BcpackProvider::Tables(Box::new(Tables::parse(&bytes).unwrap()));
         for zlib in [false, true] {
             let input = if zlib { compress_zlib(&stream) } else { stream.to_vec() };
             let mut output = [0; 16];
