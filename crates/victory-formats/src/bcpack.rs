@@ -9,8 +9,8 @@
 //! back references (to one of the last 256 blocks, or to a per-format
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
-//! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! the BC7 control codes and the dictionaries are constants of the format.
+//! This local build does not bundle those tables; callers must supply them.
 
 use std::fmt;
 
@@ -127,11 +127,6 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables VIctory ships with.
-    pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
-    }
-
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
@@ -1591,11 +1586,6 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_shipped_tables_parse() {
-        assert!(super::Tables::builtin().is_ok());
-    }
-
     use super::*;
 
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
@@ -1818,7 +1808,7 @@ mod tests {
     }
 
     /// The window table finds the bucket a scan of the starts finds, for
-    /// every slot of every model, in the shipped tables and in ours (whose
+    /// every slot of every model, in our synthetic tables (whose
     /// buckets are wide) and in tables whose buckets are one slot wide.
     #[test]
     fn bucket_lookup_matches_a_scan_of_the_starts() {
@@ -1833,7 +1823,6 @@ mod tests {
             }
         }
         for t in [
-            Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
             Tables::parse(&narrow).unwrap(),
         ] {
@@ -1879,11 +1868,10 @@ mod tests {
     }
 
     /// A payload step decodes the symbol and state the first version did, for
-    /// every model and slot of the shipped tables and ours, at assorted states.
+    /// every model and slot of our synthetic tables, at assorted states.
     #[test]
     fn payload_step_matches_the_reference_decode() {
         for t in [
-            Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
         ] {
             for model in 0..MODELS as u8 {
@@ -1988,7 +1976,7 @@ mod tests {
 
     /// The vector lanes decode what the scalar ones do, symbol for symbol,
     /// and fail where they fail, with the blocks before complete: on whole,
-    /// cut and noise streams, with our tables and the shipped ones.
+    /// cut and noise streams, with our synthetic tables.
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn the_vector_lanes_match_the_scalar_lanes() {
@@ -1999,7 +1987,6 @@ mod tests {
             return;
         }
         let ours = Tables::parse(&tables()).unwrap();
-        let shipped = Tables::builtin().unwrap();
         let layouts: [(&[u8], usize); 3] = [
             (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
             (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
@@ -2045,7 +2032,6 @@ mod tests {
                     .collect();
                 let blocks = 1 + round % 60;
                 same(&ours, widths, per, blocks, &src);
-                same(&shipped, widths, per, blocks, &src);
             }
         }
     }
@@ -2109,15 +2095,4 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
-    #[test]
-    fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
-        }
-    }
 }

@@ -1,3 +1,7 @@
+> **LOCAL DEVELOPER/TESTING BASE — NOT A RELEASE.** This build rejects all
+> BCPack requests and is knowingly incompatible wherever BCPack is used.
+> It is not suitable for gameplay or distribution.
+
 <div align="center">
 
 <img src="docs/brand/logo.svg" alt="Scarlight" width="420">

@@ -41,11 +41,8 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-APACHE",
 ];
 
-/// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+/// Reject the unverified bundled table without opening its contents.
+const UNVERIFIED_TABLE: &str = "crates/victory-formats/src/bcpack-tables.bin";
 
 /// Files whose type is not on the allowlist but which still get every other
 /// check (size, forbidden signatures, NUL bytes, encoded-data runs).
@@ -97,11 +94,24 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"\xD0\xCF\x11\xE0", "MSI/OLE"),
 ];
 
+fn refuse_local_unverified_table(root: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(root.join(UNVERIFIED_TABLE)) {
+        Ok(_) => bail!("{UNVERIFIED_TABLE}: redistribution provenance is unverified"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("checking {UNVERIFIED_TABLE}")),
+    }
+}
+
 pub fn run(root: &Path, staged: bool) -> Result<()> {
+    // An ignored local copy would not appear in Git's normal candidate list.
+    if !staged {
+        refuse_local_unverified_table(root)?;
+    }
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
+        if path == UNVERIFIED_TABLE {
+            violations.push(format!("{path}: redistribution provenance is unverified"));
             continue;
         }
         let content = if staged {
@@ -159,6 +169,9 @@ pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
         return git(&[
             "diff",
             "--cached",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-only",
             "--diff-filter=ACMR",
             "-z",
@@ -318,6 +331,30 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{check, check_with};
+
+    #[test]
+    fn unverified_table_path_is_rejected_without_opening_it() {
+        let root = std::env::temp_dir().join(format!("asset-policy-path-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join(super::UNVERIFIED_TABLE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(super::refuse_local_unverified_table(&root).is_ok());
+        std::fs::File::create(&path).unwrap();
+        assert!(super::refuse_local_unverified_table(&root).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("nonexistent-test-target", &path).unwrap();
+            assert!(super::refuse_local_unverified_table(&root).is_err());
+        }
+    }
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]

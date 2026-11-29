@@ -12,9 +12,11 @@
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
 //! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
-//! memory), inflates zlib data and/or unpacks BCPack data, and writes the
-//! destination (an address, or physical pages). Completion is what stays
+//! compressed source in flight. Each request reads its source (memory, or a
+//! file opened for overlapped reads, so the workers read one file in
+//! parallel), inflates zlib data or copies it, and writes the destination
+//! (an address, or physical pages). BCPack requests return E_NOTIMPL before
+//! reading their payload. Completion is what stays
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
@@ -29,7 +31,10 @@ use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-use victory_formats::bcpack::{self, Tables};
+#[path = "dstorage_route.rs"]
+mod route;
+use route::{BCPACK, MEMORY_SOURCE, PAGE_DESTINATION, ZLIB};
+
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -1426,13 +1431,6 @@ struct Request {
     name: *const c_char,
 }
 
-// Request options.
-/// Inflate zlib (RFC 1950) data.
-const ZLIB: u64 = 1;
-/// Bits 1-4: decode BCPack data of this BC format number (0: none).
-const BCPACK: u64 = 0xf << 1;
-const PAGE_DESTINATION: u64 = 1 << 21;
-const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
 
@@ -1852,6 +1850,33 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    // This local developer/testing base cannot decode BCPack. Reject before
+    // inspecting any source, destination, or request-provided diagnostic text.
+    let options = request.options;
+    route::dispatch(
+        options,
+        || {
+            static WARNED_BCPACK: AtomicBool = AtomicBool::new(false);
+            static WARNED_OPTIONS: AtomicBool = AtomicBool::new(false);
+            let (warned, why) = if options & BCPACK != 0 {
+                (&WARNED_BCPACK, "unsupported BCPack format")
+            } else {
+                (&WARNED_OPTIONS, "unsupported options")
+            };
+            if !warned.load(Ordering::Relaxed) && !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    options = format_args!("{options:#x}"),
+                    hr = format_args!("{:#010x}", E_NOTIMPL as u32),
+                    "dstorage: request failed: {why}"
+                );
+            }
+            E_NOTIMPL
+        },
+        |zlib| execute_supported(request, zlib),
+    )
+}
+
+fn execute_supported(request: &Request, zlib: bool) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1867,15 +1892,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         );
         hr
     };
-    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
-        return Err(fail(E_NOTIMPL, "unsupported options"));
-    }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
-    let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
-    if options & (ZLIB | BCPACK) == 0 {
+    if !zlib {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
@@ -1883,33 +1904,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    if bc != 0 {
-        static PATH_LOGGED: OnceLock<()> = OnceLock::new();
-        PATH_LOGGED.get_or_init(|| {
-            tracing::info!("BCPack decoder: {}", if bcpack::uses_vector_lanes() { "AVX2" } else { "scalar" });
-        });
-    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    #[cfg(feature = "diagnostics")]
-    if bc != 0 {
-        bcpack_dump(bc, &source, size);
-    }
-    into_destination(request, size, |out| match tables {
-        Some(tables) => stage(3, || bcpack::decode(bc, &source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    into_destination(request, size, |out| inflate(&source, out).map_err(|hr| fail(hr, "zlib")))?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1917,36 +1913,6 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
-}
-
-/// `VICTORY_BCPACK_DUMP=<folder>` (diagnostics builds): the first 400 BCPack
-/// streams of 64 KiB or more (after zlib) as `bc<bc>-<n>-<destination
-/// bytes>.bin`, to measure and check the decoder away from the game. A failed
-/// write is logged (once) and does not count towards the 400.
-#[cfg(feature = "diagnostics")]
-fn bcpack_dump(bc: u8, source: &[u8], size: usize) {
-    use std::sync::atomic::AtomicUsize;
-    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_BCPACK_DUMP").map(Into::into)) else {
-        return;
-    };
-    if source.len() < 64 << 10 || WRITTEN.load(Ordering::Relaxed) >= 400 {
-        return;
-    }
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("bc{bc}-{n:04}-{size}.bin"));
-    match std::fs::write(&path, source) {
-        Ok(()) => {
-            WRITTEN.fetch_add(1, Ordering::Relaxed);
-        }
-        Err(e) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!(path = %path.display(), "dstorage: VICTORY_BCPACK_DUMP write failed: {e}");
-        }
-        Err(_) => {}
-    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1998,46 +1964,6 @@ fn inflate_inner(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
-}
-
-/// The BCPack format's constant tables, parsed once for the process. If
-/// they do not parse every BCPack request fails: one warning, then debug.
-fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    match TABLES.get_or_init(load_bcpack_tables) {
-        Ok(tables) => Ok(tables),
-        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
-            Err(E_NOTIMPL)
-        }
-        Err(_) => {
-            tracing::debug!("dstorage: BCPack request failed: no tables");
-            Err(E_NOTIMPL)
-        }
-    }
-}
-
-/// The tables VIctory ships with.
-#[cfg(not(test))]
-fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
-}
-
-/// Tests decode streams made against tables of their own, from this folder.
-#[cfg(test)]
-static BCPACK_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-
-#[cfg(test)]
-fn use_bcpack_tables(dir: std::path::PathBuf) {
-    let _ = BCPACK_DIR.set(dir);
-}
-
-#[cfg(test)]
-fn load_bcpack_tables() -> Result<Tables, String> {
-    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
-    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -2524,12 +2450,11 @@ mod tests {
         enqueue_status(queue, array, 1);
         void(queue, 0x30);
         // Segment 2: a BCPack request (BC7) whose stream is empty fails.
-        with_test_tables();
         enqueue(queue, &request(7 << 1, bcpack, 16, file, 0, 0));
         enqueue_status(queue, array, 2);
         void(queue, 0x30);
 
-        assert_eq!(wait(array, 2), INVALID_DATA);
+        assert_eq!(wait(array, 2), E_NOTIMPL);
         assert_eq!(result(array, 0), END_OF_FILE);
         assert_eq!(result(array, 1), S_OK);
         assert_eq!(buffers[2], contents[100..116]);
@@ -3100,79 +3025,15 @@ mod tests {
     }
 
     #[test]
-    fn zlib_then_bcpack() {
-        with_test_tables();
-        let packed = compress_zlib(&BC4_STREAM);
-        let (_dir, file) = file_with(&packed);
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut out = [0u8; 16];
-        let options = ZLIB | 4 << 1;
-        let mut r = request(options, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
-        r.intermediate_size = BC4_STREAM.len() as u32;
-        enqueue(queue, &r);
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, bc4_blocks());
-    }
-
-    /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
-    /// next 3 bits), in a folder kept for the test process.
-    fn with_test_tables() {
-        static DIR: OnceLock<()> = OnceLock::new();
-        DIR.get_or_init(|| {
-            let mut t = Vec::new();
-            for m in 0..128 {
-                let g = m / 16;
-                for b in 0..9 {
-                    let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                    t.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            t.extend([0; 256 + 64 + 256]);
-            t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
-            let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("tables.bin"), t).unwrap();
-            use_bcpack_tables(dir);
-        });
-    }
-
-    /// Two BC4 blocks from the format's test encoder: endpoints 10, -3 with
-    /// indices p -> p & 7, then the same block plus 1 everywhere.
-    const BC4_STREAM: [u8; 88] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
-        0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
-        0x24, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0x10, 0x10, 0x10, 0x10, 0, 0, 0, 0,
-        0x20, 0x68, 0xb0, 0xf8, 0x24, 0x24, 0x24, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-
-    /// What `BC4_STREAM` unpacks to.
-    fn bc4_blocks() -> [u8; 16] {
-        let code = [0u64, 2, 3, 4, 5, 6, 7, 1];
-        let block = |e0: u64, e1: u64, add: usize| {
-            let bits = (0..16).fold(0, |a, p| a | code[(p + add) & 7] << (16 + 3 * p));
-            (e0 | e1 << 8 | bits).to_le_bytes()
-        };
-        let mut out = [0; 16];
-        out[..8].copy_from_slice(&block(138, 125, 0));
-        out[8..].copy_from_slice(&block(139, 126, 1));
-        out
-    }
-
-    #[test]
-    fn bcpack_requests_unpack_into_the_destination() {
-        with_test_tables();
-        let mut contents = pattern(100);
-        contents.extend_from_slice(&BC4_STREAM);
-        let (_dir, file) = file_with(&contents);
-        let (queue, array) = (new_queue(0), status_array(1));
-        let mut out = [0u8; 16];
-        enqueue(queue, &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88));
-        enqueue_status(queue, array, 0);
-        void(queue, 0x30);
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(out, bc4_blocks());
+    fn bcpack_requests_are_rejected_before_payload_access() {
+        let mut out = [0xa5u8; 16];
+        // A non-null, invalid source must never be dereferenced for either option.
+        for options in [4 << 1, ZLIB | 4 << 1] {
+            let r = request(options | MEMORY_SOURCE, out.as_mut_ptr().cast(), 16,
+                std::ptr::dangling::<u8>().cast(), 0, 16);
+            assert_eq!(execute(&r), Err(E_NOTIMPL));
+            assert_eq!(out, [0xa5; 16]);
+        }
     }
 
     #[test]
