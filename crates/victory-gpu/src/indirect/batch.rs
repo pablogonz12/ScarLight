@@ -298,42 +298,57 @@ pub(super) fn record(
 }
 
 #[cfg(test)]
-mod tests {
+mod table_key_regression {
     use super::*;
 
-    /// The CPU cost of filling a batch's table and re-reading its records,
-    /// which `place` is called for on every indirect execution
-    /// (`VICTORY_INDIRECT_BATCH` is on by default). Run with
-    /// `cargo test -p victory-gpu -- --ignored bench_table_place`; the writes
-    /// to the table are the same on both sides of a change, so the ratio of
-    /// the numbers is the improvement of the lookup.
     #[test]
-    #[ignore]
-    fn bench_table_place() {
-        const ROUNDS: u32 = 2048;
-        let mut memory = vec![0u32; TABLE as usize / 4 + 1];
-        let start = std::time::Instant::now();
-        let mut sink: u64 = 0;
-        for _ in 0..ROUNDS {
-            // SAFETY: the vector holds the table and outlives its use.
-            let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
-            for i in 0..JOBS {
-                sink += t.place(7, (1024 + 16 * i) as u64, 0).unwrap_or(0);
-            }
-            // The records the title's tile classes read again, three times.
-            for _ in 0..3 {
-                for i in 0..JOBS {
-                    sink += t.place(7, (1024 + 16 * i) as u64, 0).unwrap_or(0);
-                }
+    fn source_kind_rollover_refusal_and_fresh_list() {
+        let mut memory = vec![0xcccc_cccc_u32; (TABLE / 4) as usize + 2];
+        // SAFETY: the aligned interior is TABLE bytes and outlives the table.
+        let mut table = unsafe { Table::new(memory.as_mut_ptr().add(1).cast(), 4096, [7, 9, 11, 13]) };
+        for (s, id) in [7, 9, 11, 13].into_iter().enumerate() {
+            for (k, kind) in [0, 1, 2, 10].into_iter().enumerate() {
+                let i = (4 * s + k) as u32;
+                assert_eq!(table.place(id, 64, kind), Some(u64::from(4096 + i * SLOT)));
+                assert_eq!(table.place(id, 64, kind), Some(u64::from(4096 + i * SLOT)));
+                assert_eq!(table.times[i as usize], 2);
+                assert_eq!(&memory[1 + 4 + 4 * i as usize..1 + 8 + 4 * i as usize],
+                    &[job(s as u32, kind, 2), 64, 4096 + i * SLOT, 0]);
             }
         }
-        let calls = ROUNDS as u64 * (JOBS as u64 + 3 * JOBS as u64);
-        println!(
-            "table place: {:.2} ns/call ({} rounds, {} calls, sink={})",
-            start.elapsed().as_nanos() as f64 / calls as f64,
-            ROUNDS,
-            calls,
-            sink
-        );
+        assert_eq!(table.place(99, 64, 0), None);
+        assert_eq!(table.place(7, 65, 0), None);
+        assert_eq!(table.place(7, u64::from(u32::MAX) - 3, 10), None);
+        assert_eq!(table.place(7, 64, 15), None);
+        assert_eq!(table.place(7, 1024, 10), Some(u64::from(4096 + 16 * SLOT)));
+        for _ in 1..TIMES {
+            assert_eq!(table.place(7, 1024, 10), Some(u64::from(4096 + 16 * SLOT)));
+        }
+        assert_eq!(table.times[16], TIMES);
+        assert_eq!(table.place(7, 1024, 10), Some(u64::from(4096 + 17 * SLOT)));
+        assert_eq!(table.times[17], 1);
+        for i in 18..JOBS {
+            assert_eq!(table.place(7, u64::from(4096 + i * 16), 0), Some(u64::from(4096 + i * SLOT)));
+        }
+        assert_eq!(memory[1], JOBS);
+        let before = memory.clone();
+        assert_eq!(table.place(7, 100_000, 0), None);
+        assert_eq!(memory, before);
+        for _ in 2..TIMES {
+            assert_eq!(table.place(7, 64, 0), Some(4096));
+        }
+        assert_eq!(table.times[0], TIMES);
+        let before = memory.clone();
+        assert_eq!(table.place(7, 64, 0), None);
+        assert_eq!(memory, before);
+        assert_eq!(memory[0], 0xcccc_cccc);
+        assert_eq!(*memory.last().unwrap(), 0xcccc_cccc);
+        drop(table);
+        let mut next_memory = vec![0_u32; (TABLE / 4) as usize];
+        // SAFETY: the aligned allocation is TABLE bytes and outlives the table.
+        let mut next = unsafe { Table::new(next_memory.as_mut_ptr().cast(), 4096, [7, 9, 11, 13]) };
+        assert_eq!(next.place(7, 64, 0), Some(4096));
+        assert_eq!(next.times, [1]);
+        assert_eq!(next_memory[0], 1);
     }
 }

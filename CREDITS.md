@@ -428,6 +428,7 @@ D
 - **crashbashash**, VIctory-proton Linux branch (GPL-3.0): Proton integration, Linux launcher, memory and rendering optimizations.
 - **crashbashash**, VIctory-proton Linux branch: eight-lane AVX2 BCPack decoder with scalar fallback (commit `3b3c912c6bb8`).
 - **Belobug (beloooo)** and contributors, VIctory-Belobug-AMD (GPL-3.0): AMD-oriented renderer and compatibility core. All original commit authors are preserved in history.
+- **spk-c**, [fxceless/victory-fork #1499](https://github.com/fxceless/victory-fork/pull/1499), GPL-3.0-or-later: pack indirect batch table lookup keys.
 
 ## Imported fork history contributors
 
