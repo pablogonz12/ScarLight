@@ -210,20 +210,85 @@ case "$verb" in
     ;;
 esac
 
-# The .18 provider-aware executable must never start without an explicit pair.
-# These values are passed as arguments only; the application opens and validates
-# the table. Other versions and non-launch verbs retain their existing behavior.
+# The .18 provider-aware executable must never start without exactly one pair.
+# The application opens and validates the selected file. Other versions and
+# non-launch verbs retain their existing behavior.
 BCPACK_ARGS=()
+BCPACK_DLL_NAME=
 if [ "$VERSION" = 11.14.18 ]; then
-  BCPACK_PATH="${SCARLIGHT_BCPACK_TABLES:-}"
-  BCPACK_HASH="${SCARLIGHT_BCPACK_BLAKE3:-}"
+  TABLE_PATH="${SCARLIGHT_BCPACK_TABLES:-}"
+  TABLE_HASH="${SCARLIGHT_BCPACK_BLAKE3:-}"
+  DLL_PATH="${SCARLIGHT_BCPACK_DLL:-}"
+  DLL_HASH="${SCARLIGHT_BCPACK_DLL_BLAKE3:-}"
+  if [[ -n "$TABLE_PATH$TABLE_HASH" && -z "$DLL_PATH$DLL_HASH" ]]; then
+    BCPACK_PATH="$TABLE_PATH"; BCPACK_HASH="$TABLE_HASH"; BCPACK_KIND=tables
+  elif [[ -n "$DLL_PATH$DLL_HASH" && -z "$TABLE_PATH$TABLE_HASH" ]]; then
+    BCPACK_PATH="$DLL_PATH"; BCPACK_HASH="$DLL_HASH"; BCPACK_KIND=dll
+  else
+    echo "scarlight: .18 requires an absolute local BCPack path and a 64-digit BLAKE3 digest for exactly one provider" >&2
+    exit 1
+  fi
   if [[ "$BCPACK_PATH" != /* || "$BCPACK_PATH" == *\\* ||
         "$BCPACK_PATH" == *:* || "$BCPACK_PATH" == *$'\n'* ||
         "$BCPACK_PATH" == *$'\r'* || ! "$BCPACK_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "scarlight: .18 requires an absolute local BCPack path and a 64-digit BLAKE3 digest" >&2
     exit 1
   fi
-  BCPACK_ARGS=(--require-bcpack-tables --bcpack-tables "Z:${BCPACK_PATH//\//\\}" --bcpack-tables-blake3 "$BCPACK_HASH")
+  if [ "$BCPACK_KIND" = tables ]; then
+    BCPACK_ARGS=(--require-bcpack-tables --bcpack-tables "Z:${BCPACK_PATH//\//\\}" --bcpack-tables-blake3 "$BCPACK_HASH")
+  else
+    base="${BCPACK_PATH##*/}"
+    if [[ ! "${base,,}" =~ ^[a-z0-9_-]+[.]dll$ ]]; then
+      echo "scarlight: BCPack DLL basename must contain only ASCII letters, digits, underscores or hyphens and end in .dll" >&2
+      exit 1
+    fi
+    BCPACK_DLL_NAME="${base,,}"
+    BCPACK_DLL_NAME="${BCPACK_DLL_NAME%.dll}"
+    case "$BCPACK_DLL_NAME" in
+      d3d12|d3d12core|dxgi|d3d11|d3d10core|d3dcompiler_47)
+        echo "scarlight: BCPack DLL basename conflicts with a graphics override" >&2; exit 1 ;;
+    esac
+    BCPACK_ARGS=(--require-bcpack-provider --bcpack-dll "Z:${BCPACK_PATH//\//\\}" --bcpack-dll-blake3 "$BCPACK_HASH")
+
+    # Preserve caller and EXTRA_ENV overrides, but refuse syntax whose meaning
+    # could change the selected decoder's native-only rule. Do this before any
+    # staging or Wine invocation. Never print the settings or provider identity.
+    BCPACK_INHERITED_OVERRIDES="${WINEDLLOVERRIDES:-}"
+    BCPACK_EXTRA_OVERRIDES=
+    BCPACK_EXTRA_SEEN=0
+    for kv in $EXTRA_ENV; do
+      case "$kv" in WINEDLLOVERRIDES=*)
+        if [ "$BCPACK_EXTRA_SEEN" = 1 ]; then
+          echo "scarlight: repeated WINEDLLOVERRIDES in EXTRA_ENV" >&2; exit 1
+        fi
+        BCPACK_EXTRA_SEEN=1
+        BCPACK_EXTRA_OVERRIDES="${kv#*=}" ;;
+      esac
+    done
+    check_bcpack_overrides() {
+      local entry names modes name
+      local -a entries parts
+      [ -z "$1" ] && return 0
+      IFS=';' read -r -a entries <<< "$1"
+      [[ "$1" != *';;'* && "$1" != ';'* && "$1" != *';' ]] || return 1
+      for entry in "${entries[@]}"; do
+        [[ "$entry" == *=* ]] || return 1
+        names="${entry%%=*}"; modes="${entry#*=}"
+        [[ "$modes" =~ ^(n|b|native|builtin)(,(n|b|native|builtin))*$ ]] || return 1
+        [[ -n "$names" && "$names" != ,* && "$names" != *, && "$names" != *,,* ]] || return 1
+        IFS=',' read -r -a parts <<< "$names"
+        for name in "${parts[@]}"; do
+          [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+          name="${name,,}"; name="${name%.dll}"
+          [ "$name" != "$BCPACK_DLL_NAME" ] || return 1
+        done
+      done
+    }
+    if ! check_bcpack_overrides "$BCPACK_INHERITED_OVERRIDES" || ! check_bcpack_overrides "$BCPACK_EXTRA_OVERRIDES"; then
+      echo "scarlight: conflicting or unsupported WINEDLLOVERRIDES for BCPack DLL mode" >&2
+      exit 1
+    fi
+  fi
 fi
 
 GAME="${1:-}"
@@ -341,6 +406,15 @@ export VICTORY_NO_WATCHDOG=1 VICTORY_LOG="${VICTORY_LOG:-info}"
 export MESA_SHADER_CACHE_DIR="$DATA/mesa_cache"
 export MESA_SHADER_CACHE_MAX_SIZE="$MESA_CACHE_MAX_SIZE"
 for kv in $EXTRA_ENV; do export "${kv?}"; done
+if [ -n "$BCPACK_DLL_NAME" ]; then
+  # EXTRA_ENV otherwise replaces the graphics overrides. Preserve both sources
+  # and add the decoder as native only, with no built-in fallback.
+  WINEDLLOVERRIDES="$OVERRIDES=n,b"
+  [ -z "$BCPACK_INHERITED_OVERRIDES" ] || WINEDLLOVERRIDES+=";$BCPACK_INHERITED_OVERRIDES"
+  [ -z "$BCPACK_EXTRA_OVERRIDES" ] || WINEDLLOVERRIDES+=";$BCPACK_EXTRA_OVERRIDES"
+  WINEDLLOVERRIDES+=";$BCPACK_DLL_NAME=n"
+  export WINEDLLOVERRIDES
+fi
 export VICTORY_RT_FALLBACK_NO_BVH=1 VICTORY_AMBIENT=0.35 VICTORY_AMBIENT_SHADE=0
 export VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CARD_REHASH_RUNS=1
 export VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2

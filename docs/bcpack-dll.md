@@ -21,3 +21,31 @@ calls are serialized. Only BCPack modes 1 and 3–7 are forwarded.
 Without `--execute` the file and digest are checked before title access but the
 DLL is not loaded and no decode is performed. Execute loads and registers it
 before title access. A verified dry run is not a decode or compatibility test.
+
+## Private Steam compatibility tool configuration
+
+For the `.18` wrapper only, put shell assignments in the installed tool's
+private `scarlight.conf` alongside `scarlight` (it is sourced by the wrapper).
+For example, replace both placeholders locally, keeping the quotes:
+
+```sh
+SCARLIGHT_BCPACK_DLL='/absolute/local/path with spaces/decoder.dll'
+SCARLIGHT_BCPACK_DLL_BLAKE3='64-hex-digit-digest'
+```
+
+Use a private, user-readable configuration file and do not put the path or
+digest in the repository. Do not set the table variables at the same time.
+The existing `SCARLIGHT_BCPACK_TABLES` and `SCARLIGHT_BCPACK_BLAKE3` pair
+remains the alternative. Environment variables also work when actually passed
+to the wrapper, but a shell's environment is not necessarily Steam's.
+Do not use `EXTRA_ENV` for the path: it is split on whitespace.
+
+The wrapper converts the Unix absolute path to Wine's `Z:` path without
+splitting spaces. The DLL basename must consist of ASCII letters, digits,
+underscores or hyphens followed by `.dll`; graphics DLL names are disallowed.
+Only in DLL mode it preserves compatible inherited and `EXTRA_ENV`
+`WINEDLLOVERRIDES`, keeps the graphics settings, and adds a native-only entry
+for that basename. Conflicting decoder overrides, wildcard entries and
+unsupported override syntax fail closed rather than being silently discarded.
+The app still checks the resolved file, volume and digest; this configuration
+does not itself establish that a Wine drive or DLL is usable.
