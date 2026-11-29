@@ -9,14 +9,37 @@ pub(crate) struct Options {
     pub path: Option<PathBuf>,
     pub digest: Option<String>,
     pub required: bool,
+    pub dll_path: Option<PathBuf>,
+    pub dll_digest: Option<String>,
+    pub provider_required: bool,
+}
+
+pub(super) struct Selection {
+    pub tables: Option<Tables>,
+    #[cfg(windows)]
+    pub dll: Option<super::bcpack_dll::VerifiedDll>,
 }
 
 /// Continue to startup only after selection and validation have succeeded.
 pub(super) fn then<T>(
     options: Options,
-    next: impl FnOnce(Option<Tables>) -> Result<T>,
+    next: impl FnOnce(Selection) -> Result<T>,
 ) -> Result<T> {
-    next(load(options)?)
+    let dll_selected = options.dll_path.is_some() || options.dll_digest.is_some();
+    ensure!(!dll_selected || (options.path.is_none() && options.digest.is_none() && !options.required),
+        "BCPack table and DLL selections are mutually exclusive");
+    ensure!(!options.provider_required || dll_selected || options.path.is_some() || options.digest.is_some(),
+        "an explicit BCPack provider is required");
+    #[cfg(windows)]
+    let dll = match (options.dll_path.as_deref(), options.dll_digest.as_deref()) {
+        (None, None) => None,
+        (Some(path), Some(digest)) => Some(super::bcpack_dll::VerifiedDll::open(path, digest)?),
+        _ => bail!("BCPack DLL requires both an absolute path and expected BLAKE3 digest"),
+    };
+    #[cfg(not(windows))]
+    ensure!(!dll_selected, "BCPack DLL provider is only supported on Windows");
+    let tables = load(options)?;
+    next(Selection { tables, #[cfg(windows)] dll })
 }
 
 fn load(options: Options) -> Result<Option<Tables>> {
@@ -79,7 +102,7 @@ mod tests {
     }
 
     fn options(path: Option<PathBuf>, digest: Option<String>, required: bool) -> Options {
-        Options { path, digest, required }
+        Options { path, digest, required, dll_path: None, dll_digest: None, provider_required: false }
     }
 
     #[test]
@@ -92,6 +115,28 @@ mod tests {
     }
 
     #[test]
+    fn provider_selection_fails_before_startup() {
+        let called = Cell::new(false);
+        let reject = |opts| {
+            assert!(then(opts, |_| { called.set(true); Ok(()) }).is_err());
+            assert!(!called.get());
+        };
+        let mut missing = options(None, None, false);
+        missing.provider_required = true;
+        reject(missing);
+        let mut mixed = options(Some("table".into()), Some("hash".into()), false);
+        mixed.dll_path = Some("dll".into());
+        reject(mixed);
+        let mut legacy_required = options(None, None, true);
+        legacy_required.dll_path = Some("dll".into());
+        legacy_required.dll_digest = Some("hash".into());
+        reject(legacy_required);
+        let mut partial = options(None, None, false);
+        partial.dll_path = Some("dll".into());
+        reject(partial);
+    }
+
+    #[test]
     fn generated_file_is_verified_and_invalid_input_never_reaches_startup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("generated");
@@ -99,8 +144,8 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let hash = blake3::hash(&bytes).to_hex().to_string();
         let called = Cell::new(false);
-        then(options(Some(path.clone()), Some(hash.clone()), true), |tables| {
-            assert!(tables.is_some());
+        then(options(Some(path.clone()), Some(hash.clone()), true), |selection| {
+            assert!(selection.tables.is_some());
             called.set(true);
             Ok(())
         }).unwrap();

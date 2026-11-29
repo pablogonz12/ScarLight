@@ -166,6 +166,15 @@ enum Command {
         /// Refuse to run or bind without an explicitly verified table provider.
         #[arg(long)]
         require_bcpack_tables: bool,
+        /// Explicit absolute local drive path to a compatible BCPack DLL.
+        #[arg(long)]
+        bcpack_dll: Option<PathBuf>,
+        /// Expected BLAKE3 digest of the selected DLL (identity, not provenance).
+        #[arg(long)]
+        bcpack_dll_blake3: Option<String>,
+        /// Refuse to run or bind without an explicitly verified provider.
+        #[arg(long)]
+        require_bcpack_provider: bool,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
@@ -259,6 +268,9 @@ fn main() -> Result<()> {
             bcpack_tables,
             bcpack_tables_blake3,
             require_bcpack_tables,
+            bcpack_dll,
+            bcpack_dll_blake3,
+            require_bcpack_provider,
             console,
             title_args,
         } => {
@@ -267,6 +279,9 @@ fn main() -> Result<()> {
                 path: bcpack_tables,
                 digest: bcpack_tables_blake3,
                 required: require_bcpack_tables,
+                dll_path: bcpack_dll,
+                dll_digest: bcpack_dll_blake3,
+                provider_required: require_bcpack_provider,
             })
         }
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -336,11 +351,14 @@ mod tests {
 
     #[test]
     fn bcpack_options_are_not_repeatable() {
-        for flag in ["--bcpack-tables", "--bcpack-tables-blake3"] {
+        for flag in ["--bcpack-tables", "--bcpack-tables-blake3", "--bcpack-dll", "--bcpack-dll-blake3"] {
             assert!(Cli::try_parse_from(["victory", "run", "placeholder", flag, "a", flag, "b"]).is_err());
         }
         assert!(Cli::try_parse_from([
             "victory", "run", "placeholder", "--require-bcpack-tables", "--require-bcpack-tables"
+        ]).is_err());
+        assert!(Cli::try_parse_from([
+            "victory", "run", "placeholder", "--require-bcpack-provider", "--require-bcpack-provider"
         ]).is_err());
     }
 

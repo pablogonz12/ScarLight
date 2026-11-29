@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 pub(crate) mod bcpack_preflight;
+#[cfg(windows)]
+mod bcpack_dll;
 
 #[cfg(windows)]
 #[path = "fsr_4k.rs"]
@@ -50,10 +52,18 @@ pub fn run(
     console: Console,
     bcpack: bcpack_preflight::Options,
 ) -> Result<()> {
-    bcpack_preflight::then(bcpack, |tables| {
-        if let Some(tables) = tables {
+    bcpack_preflight::then(bcpack, |provider| {
+        if let Some(tables) = provider.tables {
             victory_hle::modules::dstorage::install_bcpack_tables(tables)
                 .map_err(anyhow::Error::msg)?;
+        }
+        if let Some(dll) = provider.dll {
+            if execute {
+                victory_hle::modules::dstorage::install_bcpack_decoder(Box::new(dll.load()?))
+                    .map_err(anyhow::Error::msg)?;
+            } else {
+                println!("BCPack DLL identity verified; not loaded in dry run");
+            }
         }
         run_after_preflight(exe, unimplemented, strict, execute, console)
     })
