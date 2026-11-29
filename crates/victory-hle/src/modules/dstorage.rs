@@ -1869,22 +1869,23 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     route::dispatch(
         options,
         tables.is_some(),
-        || {
-            static WARNED_BCPACK: AtomicBool = AtomicBool::new(false);
+        |reason| {
+            static WARNED_TABLES: AtomicBool = AtomicBool::new(false);
             static WARNED_OPTIONS: AtomicBool = AtomicBool::new(false);
-            let (warned, why) = if options & BCPACK != 0 {
-                (&WARNED_BCPACK, "unsupported BCPack format")
-            } else {
-                (&WARNED_OPTIONS, "unsupported options")
+            static WARNED_CODEC: AtomicBool = AtomicBool::new(false);
+            let (warned, why, hr) = match reason {
+                route::Rejection::UnsupportedOptions => (&WARNED_OPTIONS, "unsupported options", E_NOTIMPL),
+                route::Rejection::MissingTables => (&WARNED_TABLES, "missing BCPack tables", E_NOTIMPL),
+                route::Rejection::UnsupportedCodec => (&WARNED_CODEC, "unsupported BCPack format", INVALID_DATA),
             };
             if !warned.load(Ordering::Relaxed) && !warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     options = format_args!("{options:#x}"),
-                    hr = format_args!("{:#010x}", E_NOTIMPL as u32),
+                    hr = format_args!("{:#010x}", hr as u32),
                     "dstorage: request failed: {why}"
                 );
             }
-            E_NOTIMPL
+            hr
         },
         |zlib, bc| execute_supported(request, zlib, bc, tables),
     )
@@ -3133,6 +3134,32 @@ mod tests {
         assert_eq!(BCPACK_TABLES.get().unwrap().as_ref().unwrap() as *const Tables, installed);
         execute_fixture(false);
         execute_fixture(true);
+
+        for bc in [2, 8, 9, 10, 11, 12, 13, 14, 15] {
+            for zlib in [false, true] {
+                let r = request(MEMORY_SOURCE | bc << 1 | u64::from(zlib),
+                    std::ptr::dangling_mut::<u8>().cast(), 16,
+                    std::ptr::dangling::<u8>().cast(), 0, 16);
+                assert_eq!(execute(&r), Err(INVALID_DATA));
+            }
+        }
+
+        let (queue, array) = (new_queue(1), status_array(2));
+        let mut rejected = [0xa5u8; 16];
+        let input = [0x37u8; 16];
+        let mut output = [0u8; 16];
+        enqueue(queue, &request(MEMORY_SOURCE | ZLIB | 2 << 1, rejected.as_mut_ptr().cast(), 16,
+            std::ptr::dangling::<u8>().cast(), 0, 16));
+        enqueue_status(queue, array, 0);
+        enqueue(queue, &request(MEMORY_SOURCE, output.as_mut_ptr().cast(), 16,
+            input.as_ptr().cast(), 0, 16));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), INVALID_DATA);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(rejected, [0xa5; 16]);
+        assert_eq!(output, input);
+        void(queue, 0x40);
     }
 
     #[test]

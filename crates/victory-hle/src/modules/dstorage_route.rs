@@ -7,18 +7,31 @@ pub(crate) const BCPACK: u64 = 0xf << 1;
 pub(crate) const PAGE_DESTINATION: u64 = 1 << 21;
 pub(crate) const MEMORY_SOURCE: u64 = 1 << 22;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    UnsupportedOptions,
+    MissingTables,
+    UnsupportedCodec,
+}
+
 /// Reject unsupported requests without invoking the payload-accessing closure.
 pub(crate) fn dispatch<T, E>(
     options: u64,
     tables_available: bool,
-    unsupported: impl FnOnce() -> E,
+    unsupported: impl FnOnce(Rejection) -> E,
     supported: impl FnOnce(bool, u8) -> Result<T, E>,
 ) -> Result<T, E> {
-    if (options & BCPACK != 0 && !tables_available)
-        || options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
-        return Err(unsupported());
+    let bc = ((options & BCPACK) >> 1) as u8;
+    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
+        return Err(unsupported(Rejection::UnsupportedOptions));
     }
-    supported(options & ZLIB != 0, ((options & BCPACK) >> 1) as u8)
+    if bc != 0 && !tables_available {
+        return Err(unsupported(Rejection::MissingTables));
+    }
+    if bc == 2 || bc > 7 {
+        return Err(unsupported(Rejection::UnsupportedCodec));
+    }
+    supported(options & ZLIB != 0, bc)
 }
 
 #[cfg(test)]
@@ -39,26 +52,38 @@ mod tests {
             ] {
                 let called = Cell::new(false);
                 let rejected = Cell::new(0);
-                let result: Result<(), &str> = dispatch(
+                let result: Result<(), Rejection> = dispatch(
                     (bc << 1) | flags,
                     false,
-                    || {
+                    |reason| {
                         rejected.set(rejected.get() + 1);
-                        "unsupported"
+                        reason
                     },
                     |_, _| {
                         called.set(true);
                         Ok(())
                     },
                 );
-                assert_eq!(result, Err("unsupported"));
+                assert_eq!(result, Err(if flags & (1 << 7) != 0 {
+                    Rejection::UnsupportedOptions
+                } else {
+                    Rejection::MissingTables
+                }));
                 assert_eq!(rejected.get(), 1);
                 assert!(!called.get());
             }
         }
-        let result: Result<(), &str> =
-            dispatch(1 << 7, true, || "unsupported", |_, _| panic!("payload access"));
-        assert_eq!(result, Err("unsupported"));
+        let result: Result<(), Rejection> =
+            dispatch(1 << 7, true, |reason| reason, |_, _| panic!("payload access"));
+        assert_eq!(result, Err(Rejection::UnsupportedOptions));
+        for tables in [false, true] {
+            for bit in [1 << 5, 1 << 7] {
+                let result: Result<(), Rejection> = dispatch(
+                    (2 << 1) | bit, tables, |reason| reason, |_, _| panic!("payload access"),
+                );
+                assert_eq!(result, Err(Rejection::UnsupportedOptions));
+            }
+        }
     }
 
     #[test]
@@ -74,7 +99,7 @@ mod tests {
                 let result: Result<bool, &str> = dispatch(
                     flags | if zlib { ZLIB } else { 0 },
                     false,
-                    || panic!("supported request rejected"),
+                    |_| panic!("supported request rejected"),
                     |route, bc| {
                         assert_eq!(bc, 0);
                         calls.set(calls.get() + 1);
@@ -88,16 +113,20 @@ mod tests {
     }
 
     #[test]
-    fn installed_provider_routes_all_bc_kinds_and_preserves_flags() {
+    fn installed_provider_routes_only_supported_bc_kinds_and_preserves_flags() {
         for bc in 1..=15 {
             for zlib in [false, true] {
-                let result: Result<(bool, u8), ()> = dispatch(
+                let result: Result<(bool, u8), Rejection> = dispatch(
                     (bc << 1) | if zlib { ZLIB } else { 0 },
                     true,
-                    || panic!("provider-backed request rejected"),
+                    |reason| reason,
                     |z, kind| Ok((z, kind)),
                 );
-                assert_eq!(result, Ok((zlib, bc as u8)));
+                if bc == 2 || bc > 7 {
+                    assert_eq!(result, Err(Rejection::UnsupportedCodec));
+                } else {
+                    assert_eq!(result, Ok((zlib, bc as u8)));
+                }
             }
         }
     }
