@@ -1303,10 +1303,51 @@ mod tests {
         }
     }
 
-    /// The submission's pieces close together in title memory go in one kernel
-    /// read (`VICTORY_RPM_COALESCE`), and every piece still gets the bytes its
-    /// own read would have given it. A piece whose union covers a page the
-    /// title does not have falls back to its own read, bytes unchanged.
+    #[test]
+    fn coalescing_does_not_read_a_guarded_gap() {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: the test exclusively owns the allocation, accesses only its
+        // readable outer pages, and frees it after the dispatcher returns.
+        unsafe {
+            const PAGE: usize = 4096;
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            for i in 0..3 * PAGE {
+                base.add(i).write((i * 37 % 251) as u8);
+            }
+            let piece = |src, dst| super::Piece {
+                src: base as usize + src, dst: base as usize + dst, len: 32,
+                title_dst: false, site: super::SITE_FILL,
+            };
+            let pieces = [piece(32, 128), piece(2 * PAGE + 32, 2 * PAGE + 128)];
+            let expected: Vec<Vec<u8>> = [32, 2 * PAGE + 32].iter()
+                .map(|&offset| (offset..offset + 32).map(|i| (i * 37 % 251) as u8).collect()).collect();
+            let steps = pieces.map(|p| super::Step::Fill(p.dst, p.src, p.len));
+            let mut batch = super::Batch::default();
+            assert_eq!(super::coalesced_end(&pieces, 0), 2);
+            super::run_deferred_steps(&steps, &mut batch, true, |_, _| panic!("unexpected step"));
+            for (p, expected) in pieces.iter().zip(&expected) {
+                assert_eq!(std::slice::from_raw_parts(p.dst as *const u8, p.len), expected);
+                std::ptr::write_bytes(p.dst as *mut u8, 0xa5, p.len);
+            }
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(base.add(PAGE).cast(), &mut info, std::mem::size_of_val(&info)), 0);
+            assert_ne!(info.Protect & PAGE_GUARD, 0);
+            let before = (info.Protect, info.State, info.Type, info.AllocationBase);
+            // Do not attempt the union read unless admission has rejected it.
+            assert_eq!(super::coalesced_end(&pieces, 0), 1, "guarded gap admitted");
+            super::run_deferred_steps(&steps, &mut batch, true, |_, _| panic!("unexpected step"));
+            for (p, expected) in pieces.iter().zip(&expected) {
+                assert_eq!(std::slice::from_raw_parts(p.dst as *const u8, p.len), expected);
+            }
+            assert_ne!(VirtualQuery(base.add(PAGE).cast(), &mut info, std::mem::size_of_val(&info)), 0);
+            assert_eq!((info.Protect, info.State, info.Type, info.AllocationBase), before);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     #[test]
     fn a_coalesced_read_hands_every_piece_the_same_bytes_in_fewer_calls() {
         use windows_sys::Win32::System::Memory::*;
@@ -6866,8 +6907,10 @@ fn run_copies(pieces: &[Piece], batch: &mut Batch) {
         add(C::Copies, 1);
         add(C::CopyBytes, piece.len as u64);
     }
-    // The earlier grouping is only a hint: mappings may have changed since
-    // then. Recheck while holding the remapping guard through the last write.
+    // The earlier grouping is only a hint. Recheck under the runtime mapping
+    // lock, which excludes cooperating runtime map/unmap/move operations through
+    // the last write. It does not serialize arbitrary protection changes such
+    // as VirtualProtect, so the protection query is not a TOCTOU guarantee.
     let reading = (pieces.len() > 1).then(crate::watch::title_memory_reading_now).flatten();
     if reading.is_some() && coalesced_end(pieces, 0) == pieces.len() {
         read_pieces_together(pieces);
@@ -7156,6 +7199,9 @@ fn coalesced_end(pieces: &[Piece], i: usize) -> usize {
         if nhi - nlo > COALESCE_SPAN {
             break;
         }
+        if readable_plain_union(nlo, nhi - nlo) != Some(allocation) {
+            break;
+        }
         if pieces[i..end].iter().any(|q| q.dst < from && to < q.dst + q.len) {
             break;
         }
@@ -7163,6 +7209,32 @@ fn coalesced_end(pieces: &[Piece], i: usize) -> usize {
         end += 1;
     }
     end
+}
+
+/// Admit a union only when one private committed region covers it and its
+/// protection permits reads without consuming a guard.
+fn readable_plain_union(at: usize, len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    let end = at.checked_add(len)?;
+    if len == 0 {
+        return None;
+    }
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: VirtualQuery writes only to the supplied information structure.
+    if unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) } == 0
+        || info.State != MEM_COMMIT
+        || info.Type != MEM_PRIVATE
+        || end > (info.BaseAddress as usize).checked_add(info.RegionSize)?
+        || info.Protect & PAGE_GUARD != 0
+        || !matches!(info.Protect & 0xff, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+    {
+        return None;
+    }
+    Some(info.AllocationBase as usize)
 }
 
 /// Only private, committed bytes wholly within a single queried region can be
