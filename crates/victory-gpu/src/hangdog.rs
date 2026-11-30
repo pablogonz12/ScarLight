@@ -1,8 +1,9 @@
 //! Bounded submission history and fence deadline detection.
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::Duration;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Record {
     pub frame: u64,
     pub lists: usize,
@@ -10,6 +11,18 @@ pub(crate) struct Record {
     pub draws_total: u64,
     pub dispatches_total: u64,
     pub pipelines: Vec<String>,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("frame", &self.frame)
+            .field("lists", &self.lists)
+            .field("draws_total", &self.draws_total)
+            .field("dispatches_total", &self.dispatches_total)
+            .field("pipelines", &self.pipelines)
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +149,21 @@ mod tests {
         }
         let frames: Vec<_> = history.0.iter().rev().map(|r| r.frame).collect();
         assert_eq!(frames, (4..20).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn record_debug_includes_submission_details() {
+        let record = Record {
+            frame: 11,
+            lists: 2,
+            draws_total: 31,
+            dispatches_total: 5,
+            pipelines: vec!["example".into()],
+        };
+        assert_eq!(
+            format!("{record:?}"),
+            r#"Record { frame: 11, lists: 2, draws_total: 31, dispatches_total: 5, pipelines: ["example"] }"#,
+        );
     }
 
     #[test]
