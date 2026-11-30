@@ -1309,10 +1309,12 @@ mod tests {
     /// them (which the title does not initialize) is not read as its bytes.
     #[test]
     fn a_copy_location_is_written_down_without_its_padding() {
-        let mut raw = [0xffu8; size_of::<CopyLocation>()];
-        let place = raw.as_mut_ptr().cast::<CopyLocation>();
-        // SAFETY: the fields are written where they go; the rest stays 0xff.
+        let mut raw = std::mem::MaybeUninit::<CopyLocation>::uninit();
+        let place = raw.as_mut_ptr();
+        // SAFETY: the storage is aligned and large enough for CopyLocation;
+        // the fields are initialized before the reference is made.
         unsafe {
+            place.cast::<u8>().write_bytes(0xff, size_of::<CopyLocation>());
             std::ptr::addr_of_mut!((*place).resource).write(0x1000 as This);
             std::ptr::addr_of_mut!((*place).kind).write(1);
             std::ptr::addr_of_mut!((*place).footprint).write(std::mem::zeroed());
