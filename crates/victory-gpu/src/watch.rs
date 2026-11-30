@@ -644,7 +644,7 @@ pub(crate) const BLOCK: usize = PAGE;
 /// stale, so its copy-back leaves them alone ([`copy_back_skips_remapped`]).
 /// A copy that takes a range afresh clears it ([`remapped_taken`]), but only
 /// where the mark is no newer than the generation it saw before reading
-/// ([`remap_generation`]); a range no copy takes again costs one entry.
+/// ([`remap_generation`]). Neighbors can have different generations.
 static REMAPPED: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
 
 /// Numbers the remappings: a copy that sees the same number before and after
@@ -684,27 +684,7 @@ fn remapped_range(at: usize, len: usize) {
     // Under the map's lock, so a copy that reads the generation next sees
     // this mark (or does not, if it cleared first).
     let generation = REMAP_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let (mut start, mut end, mut generation) = (from, to, generation);
-    if let Some((&s, &(e, g))) = map.range(..=from).next_back()
-        && e >= from
-    {
-        (start, end, generation) = (s, end.max(e), generation.max(g));
-        map.remove(&s);
-    }
-    loop {
-        let next = map.range(start..).next().map(|(&s, &(e, g))| (s, e, g));
-        match next {
-            Some((s, e, g)) if s <= end => {
-                end = end.max(e);
-                // The newest remap of the range is the one a copy has to
-                // have read: a mark older than it must not clear it.
-                generation = generation.max(g);
-                map.remove(&s);
-            }
-            _ => break,
-        }
-    }
-    map.insert(start, (end, generation));
+    crate::remap_marks::mark(&mut map, from, to, generation);
 }
 
 /// Whether any byte of `[at, at + len)` was unmapped or remapped by the
@@ -760,34 +740,6 @@ pub(crate) fn unremapped_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
-/// Takes the marks of `[from, to)` no newer than `generation` out of the
-/// map; the newer ones stay (a remap a copy did not read).
-fn clear_marks(map: &mut BTreeMap<usize, (usize, u64)>, from: usize, to: usize, generation: u64) {
-    if to <= from {
-        return;
-    }
-    // The one range that may start before `from`, then the ones that start
-    // inside: nothing below them can overlap.
-    let before = map.range(..=from).next_back().map(|(&s, &(e, g))| (s, e, g));
-    let covered: Vec<(usize, usize, u64)> = before
-        .filter(|&(_, e, _)| e > from)
-        .into_iter()
-        .chain(map.range(from..to).map(|(&s, &(e, g))| (s, e, g)))
-        .collect();
-    for (s, e, g) in covered {
-        if g > generation {
-            continue;
-        }
-        map.remove(&s);
-        if s < from {
-            map.insert(s, (from, g));
-        }
-        if e > to {
-            map.insert(to, (e, g));
-        }
-    }
-}
-
 /// A copy took the bytes of `[at, at + len)` afresh: what the runtime did to
 /// them before `generation` (taken with [`remap_generation`] before the read)
 /// is in its snapshot now; a remap after it is not.
@@ -818,12 +770,12 @@ pub(crate) fn remapped_taken(generation: u64, at: usize, len: usize) {
             break;
         }
         if held_from > run {
-            clear_marks(&mut map, run, held_from.min(to), generation);
+            crate::remap_marks::clear(&mut map, run, held_from.min(to), generation);
         }
         run = run.max(held_to);
     }
     if run < to {
-        clear_marks(&mut map, run, to, generation);
+        crate::remap_marks::clear(&mut map, run, to, generation);
     }
 }
 
@@ -2526,9 +2478,8 @@ mod mapping_tests {
         assert!(read.load(Ordering::SeqCst));
     }
 
-    /// A range the runtime unmapped or remapped is marked once, joined with
-    /// the marks next to it, until a copy takes it afresh: that is what keeps
-    /// a pending copy-back's bytes out of a new mapping.
+    /// A remap is marked until a copy takes it afresh, independently of
+    /// adjacent marks: that keeps stale copy-back bytes out of new mappings.
     #[test]
     fn remapping_marks_blocks_until_a_copy_takes_them_again() {
         let _journal = super::journal_test_lock();
@@ -2550,15 +2501,17 @@ mod mapping_tests {
         title_memory_remapped(at, BLOCK);
         assert!(remapped_any(at, BLOCK), "a remapped range is marked");
         assert!(!remapped_any(at + BLOCK, BLOCK), "the range after it is not");
-        assert_eq!(marks(at), 1, "one range holds both blocks");
+        assert_eq!(marks(at), 1, "only the remapped block is marked");
         remapped_taken(crate::watch::remap_generation(), at, BLOCK);
         assert!(!remapped_any(at, BLOCK), "a copy that takes it clears the mark");
-        // Two ranges remapped apart join; a copy taking one leaves the other.
+        // An adjacent remap cannot change the generation of a block whose
+        // new contents a copy has already read but not acknowledged.
         title_memory_remapped(at + BLOCK, BLOCK);
+        let generation = crate::watch::remap_generation();
         title_memory_remapped(at, BLOCK);
-        assert_eq!(marks(at), 1, "the marks next to each other join");
+        assert_eq!(marks(at), 2, "the two generations stay separate");
         assert!(remapped_any(at, 2 * BLOCK));
-        remapped_taken(crate::watch::remap_generation(), at + BLOCK, BLOCK);
+        remapped_taken(generation, at + BLOCK, BLOCK);
         assert!(!remapped_any(at + BLOCK, BLOCK), "the taken bytes are current");
         assert!(remapped_any(at, BLOCK), "the range no copy took stays marked");
         assert_eq!(crate::watch::unremapped_runs(at, 2 * BLOCK), [(at + BLOCK, at + 2 * BLOCK)]);

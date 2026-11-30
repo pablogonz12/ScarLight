@@ -86,6 +86,8 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod reflection;
+#[cfg(any(windows, test))]
+mod remap_marks;
 // Host memory is read like the rest of `host` (`GlobalMemoryStatusEx`); the
 // Linux build tests other modules.
 #[cfg(windows)]
