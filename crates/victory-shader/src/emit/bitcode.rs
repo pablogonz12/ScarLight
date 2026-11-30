@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod opt;
+#[cfg(test)]
+pub(super) mod wave_schedule;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

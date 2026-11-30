@@ -1,5 +1,8 @@
 # Credits
 
+- **AscilCH [#561](https://github.com/fxceless/victory-fork/pull/561)**, GPL-3.0:
+  assign the partial tail of a split wave64 compute group a fixed thread-ID range.
+
 - **Marvis [da82e444](https://github.com/Marvisak/VIctory/commit/da82e444)**, GPL-3.0:
   correctly rounded normalized buffer format conversion.
 

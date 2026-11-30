@@ -495,6 +495,7 @@ mod heap_d16;
 mod singles;
 mod switches;
 mod widened_exec;
+mod wave_schedule;
 mod desc_data;
 mod mad_u16_lerp;
 mod vop3p_dot;
