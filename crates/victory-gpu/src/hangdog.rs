@@ -61,6 +61,25 @@ impl Deadlines {
     }
 }
 
+#[cfg(any(windows, test))]
+struct State<T> {
+    history: History,
+    pending: Vec<T>,
+}
+
+#[cfg(any(windows, test))]
+impl<T> Default for State<T> {
+    fn default() -> Self {
+        Self { history: History::default(), pending: Vec::new() }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn collect_pending<T>(state: &std::sync::Mutex<State<T>>, pending: &mut Vec<T>) {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    pending.append(&mut state.pending);
+}
+
 #[cfg(windows)]
 mod runtime {
     use super::*;
@@ -75,15 +94,9 @@ mod runtime {
         deadlines: Deadlines,
     }
 
-    #[derive(Default)]
-    struct State {
-        history: History,
-        pending: Vec<Pending>,
-    }
+    static STATE: OnceLock<Mutex<State<Pending>>> = OnceLock::new();
 
-    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-
-    fn state() -> &'static Mutex<State> {
+    fn state() -> &'static Mutex<State<Pending>> {
         STATE.get_or_init(|| {
             std::thread::Builder::new()
                 .name("gpu-hangdog".into())
@@ -94,11 +107,12 @@ mod runtime {
     }
 
     fn watch() {
+        let mut pending_fences: Vec<Pending> = Vec::new();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+            collect_pending(state(), &mut pending_fences);
             let mut overdue = Vec::new();
-            state.pending.retain_mut(|pending| {
+            pending_fences.retain_mut(|pending| {
                 // SAFETY: the COM fence is kept alive by Pending.
                 let completed = unsafe { pending.fence.GetCompletedValue() };
                 if completed == u64::MAX || completed >= pending.value {
@@ -109,8 +123,14 @@ mod runtime {
                 }
                 true
             });
-            for (value, seconds) in overdue {
-                tracing::warn!("GPU fence overdue {seconds} s: value={value}, newest first: {:?}", state.history.0.iter().rev().collect::<Vec<_>>());
+            if !overdue.is_empty() {
+                let history = {
+                    let state = state().lock().unwrap_or_else(|e| e.into_inner());
+                    state.history.0.iter().rev().cloned().collect::<Vec<_>>()
+                };
+                for (value, seconds) in overdue {
+                    tracing::warn!("GPU fence overdue {seconds} s: value={value}, newest first: {:?}", history);
+                }
             }
         }
     }
@@ -129,8 +149,11 @@ mod runtime {
     }
 
     pub(crate) fn dump() {
-        let state = state().lock().unwrap_or_else(|e| e.into_inner());
-        tracing::warn!("GPU fence overdue device removal: newest first: {:?}", state.history.0.iter().rev().collect::<Vec<_>>());
+        let history = {
+            let state = state().lock().unwrap_or_else(|e| e.into_inner());
+            state.history.0.iter().rev().cloned().collect::<Vec<_>>()
+        };
+        tracing::warn!("GPU fence overdue device removal: newest first: {:?}", history);
     }
 }
 
@@ -140,6 +163,21 @@ pub(crate) use runtime::{dump, fence_started, record};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_collected_before_poll_preserves_concurrent_submissions() {
+        let state = std::sync::Mutex::new(State::<u64>::default());
+        state.lock().unwrap().pending.push(1);
+        let mut pending = Vec::new();
+        collect_pending(&state, &mut pending);
+        pending.retain_mut(|value| {
+            // Simulate a submission during the external fence query.
+            state.try_lock().expect("poll must not hold the submission lock").pending.push(2);
+            *value != 1
+        });
+        collect_pending(&state, &mut pending);
+        assert_eq!(pending, vec![2]);
+    }
 
     #[test]
     fn ring_keeps_last_sixteen_newest_first() {
