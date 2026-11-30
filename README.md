@@ -92,22 +92,19 @@ often a new one comes.
 
 ## Status
 
-**Not playable yet.** This is early work, and it is better to say so plainly: the game starts, its
-menus work, and its world appears — but the picture is incomplete and dark in places, and it runs at
-a few frames per second. One game has been tried, on one graphics card.
+**Experimental.** The title reaches its world, but visual artifacts remain. Performance and
+stability vary by build and scene. The results below are from one title on an AMD Radeon RX 9070 XT
+with Mesa RADV. Not tested on NVIDIA hardware.
 
-| What | Today |
+| Area | Status |
 |---|---|
-| Starting the game, menus, sound, controller | Works; menus at 30 fps |
-| The game's world | Shows, but only partly: lit and textured in places, much of the scene dark |
-| Speed | **0.1–3 fps**: 1.5–3 in the fixed scene we measure, down to 0.1 in busy scenes while the game's copies and textures queue up |
-| Shaders | **751 / 751** of the game's world shaders translate; 749 / 751 build a real pipeline on the driver |
-| Time to the world | 133–218 s |
-| Stability | Some builds hang at start or when the world loads |
-| **Playable** | **No** |
+| Startup and input | Menus, audio, and controller input worked in testing. |
+| Picture | The world renders, but visual artifacts remain. |
+| Performance | No verified current gameplay FPS figure. Cutscene peaks do not establish sustained gameplay performance. |
 
-Measured 25 Nov 2026 on one machine: **AMD RX 9070 XT**, Mesa 26.3.1 (RADV), CachyOS, GE-Proton11-14.
-No other card and no other game have been tried, so nothing here promises anything about yours.
+The [progress report](docs/PROGRESS.md) preserves the 25 Nov 2026 diagnostics snapshot, including
+its fixed-scene FPS and offline shader results. Those figures describe that build, not
+current gameplay performance.
 
 <!-- progress:start -->
 [![Shader instruction coverage](https://pablogonz12.github.io/Scarlight/progress/shaders.svg)](https://pablogonz12.github.io/Scarlight/progress/)
