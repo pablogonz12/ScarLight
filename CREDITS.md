@@ -551,3 +551,7 @@ The following authors appear in the source history relative to the Scarlight bas
 ## Standalone BCPack candidate
 
 Decoder implementation adapted from [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows/pull/3293), including Ahmet Dedeler's [bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs), Microsoft [silicon-rans](https://github.com/microsoft/silicon-rans) and [DirectXTex](https://github.com/microsoft/DirectXTex). The candidate replaces the older disputed predictor data through synthetic API observations; original licenses and attribution remain in the vendor notices.
+
+## Idle pool sweep lock lifetime
+
+- lxcky77 (Mangrove [9a954c135](https://github.com/Marsietiss/Mangrove/commit/9a954c135baef89cc483667d6b50d04c9e7b3a74)), crediting trustno1-coder/VIctory-NVIDIA #4393: inspiration for an independently adapted periodic pool reclamation change.

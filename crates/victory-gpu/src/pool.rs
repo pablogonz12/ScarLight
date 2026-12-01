@@ -53,19 +53,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+    sweep_idle(&TEXTURES, tick, limit);
+    let staging_limit = if crate::residency::critical_commit() {
+        0
+    } else if pressure {
+        1
+    } else {
+        limit
+    };
+    sweep_idle(&STAGING, tick, staging_limit);
+}
+
+fn sweep_idle<B: Clone>(allocator: &Mutex<Pool<B>>, tick: u64, limit: usize) {
+    // Remove only wholly free blocks under the mutex. Driver release may
+    // stall, so keep the retired allocations alive until after unlocking.
+    let mut retired = Vec::new();
+    if let Ok(mut pool) = allocator.try_lock() {
+        pool.reclaim_with(tick, limit, true, |block| retired.push(block));
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, staging_limit, true);
-    }
+    drop(retired);
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -319,6 +325,10 @@ impl<B: Clone> Pool<B> {
     /// [`Pool::rested`] with at most `limit` empty blocks kept; `sweep`: the
     /// empty blocks are looked at even if no piece came back.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_with(now, limit, sweep, drop);
+    }
+
+    fn reclaim_with(&mut self, now: u64, limit: usize, sweep: bool, mut retire: impl FnMut(Block<B>)) {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -337,8 +347,10 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && let Some(retired) = block.take()
+                    {
+                        retire(retired);
                     }
                 }
             }
@@ -743,6 +755,46 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn budget_sweep_releases_allocator_during_retired_block_drop() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        // A stand-in for a driver's synchronous heap/resource release.
+        struct SlowRelease {
+            began: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Drop for SlowRelease {
+            fn drop(&mut self) {
+                let _ = self.began.send(());
+                let _ = self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let (began, began_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let allocator = Arc::new(Mutex::new(Pool::new(0)));
+        allocator.lock().unwrap().add(Arc::new(SlowRelease { began, resume: Mutex::new(resume_rx) }), 0);
+        let worker_allocator = Arc::clone(&allocator);
+        let worker = std::thread::spawn(move || sweep_idle(&worker_allocator, REST, 0));
+        let entered = began_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let during_release = allocator.try_lock().ok().map(|pool| pool.blocks());
+        let _ = resume.send(());
+        worker.join().unwrap();
+        assert!(entered, "the periodic sweep must retire the empty block");
+        assert_eq!(during_release, Some(0), "the retired block must be off-index and the allocator available during driver release");
+    }
+
+    #[test]
+    fn budget_sweep_skips_a_busy_allocator() {
+        let allocator = Mutex::new(Pool::new(0));
+        let mut held = allocator.lock().unwrap();
+        held.add(1u32, 0);
+        sweep_idle(&allocator, REST, 0);
+        assert_eq!(held.blocks(), 1);
     }
 
     #[test]
