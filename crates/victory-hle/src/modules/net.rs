@@ -31,6 +31,7 @@ use crate::{HleExport, HleModule, hle_export};
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
 const WSAEINVAL: i32 = 10022;
+const WSAEOPNOTSUPP: i32 = 10045;
 const WSAEADDRNOTAVAIL: i32 = 10049;
 const WSAENETUNREACH: i32 = 10051;
 const WSASERVICE_NOT_FOUND: i32 = 10108;
@@ -307,11 +308,25 @@ pub extern "system" fn WSAConnectByList(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
-    if !list.is_null() {
-        // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
+    if list.is_null()
+        || !reserved.is_null()
+        || (!local.is_null() && local_len.is_null())
+        || (!remote.is_null() && remote_len.is_null())
+    {
+        wsa_error(WSAEINVAL);
+        return 0;
+    }
+    // Validate the count before constructing a slice, including on the native path.
+    // SAFETY: the caller supplies the address-list header.
+    let count = unsafe { list.cast::<i32>().read() };
+    if !(1..=1024).contains(&count) {
+        wsa_error(WSAEINVAL);
+        return 0;
+    }
+    {
+        // SAFETY: the caller supplies `count` pointer-aligned address entries.
         let entries = unsafe {
-            let count = usize::try_from(list.cast::<i32>().read()).unwrap_or(0);
-            std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count)
+            std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count as usize)
         };
         if !entries
             .iter()
@@ -645,9 +660,44 @@ pub extern "system" fn GetAddrInfoExA(
     if !resolvable(narrow(name)) {
         return blocked_lookup(result);
     }
-    host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
+    type Lookup = extern "system" fn(
+        *const c_char,
+        *const c_char,
+        u32,
+        *const c_void,
+        *const c_void,
+        *mut *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut Handle,
+    ) -> i32;
+    static HOST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let Some(address) = *HOST.get_or_init(|| crate::host::function("ws2_32.dll", "GetAddrInfoExA"))
+    else {
+        // Wine may omit the ANSI extended resolver. Do not call a missing
+        // export or pretend ordinary addrinfo has the extended structure layout.
+        return unavailable_extended_lookup(result, handle);
+    };
+    // SAFETY: this address names the system export with the declared ABI.
+    let lookup: Lookup = unsafe { std::mem::transmute(address) };
+    lookup(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
     )
+}
+
+fn unavailable_extended_lookup(result: *mut *mut c_void, handle: *mut Handle) -> i32 {
+    // SAFETY: non-null output arguments point to the caller's output slots.
+    unsafe {
+        if !result.is_null() {
+            result.write(std::ptr::null_mut());
+        }
+        if !handle.is_null() {
+            handle.write(std::ptr::null_mut());
+        }
+    }
+    wsa_error(WSAEOPNOTSUPP);
+    WSAEOPNOTSUPP
 }
 
 pub extern "system" fn GetAddrInfoExW(
@@ -968,6 +1018,131 @@ mod tests {
         listener.accept().unwrap();
         host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32)(socket);
     }
+    #[test]
+    fn unavailable_extended_lookup_clears_outputs_and_reports_unsupported() {
+        let _winsock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut result = std::ptr::dangling_mut::<c_void>();
+        let mut handle = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            unavailable_extended_lookup(&mut result, &mut handle),
+            WSAEOPNOTSUPP
+        );
+        assert!(result.is_null());
+        assert!(handle.is_null());
+        assert_eq!(
+            host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32)(),
+            WSAEOPNOTSUPP
+        );
+        assert_eq!(
+            unavailable_extended_lookup(std::ptr::null_mut(), std::ptr::null_mut()),
+            WSAEOPNOTSUPP
+        );
+    }
+
+    #[test]
+    fn address_lists_validate_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        let n = std::ptr::null_mut();
+        assert_eq!(
+            WSAConnectByList(
+                INVALID_SOCKET,
+                std::ptr::null(),
+                n,
+                n.cast(),
+                n,
+                n.cast(),
+                std::ptr::null(),
+                n.cast()
+            ),
+            0
+        );
+        assert_eq!(last_error(), WSAEINVAL);
+        for count in [-1i32, 0, 1025] {
+            assert_eq!(
+                WSAConnectByList(
+                    INVALID_SOCKET,
+                    (&raw const count).cast(),
+                    n,
+                    n.cast(),
+                    n,
+                    n.cast(),
+                    std::ptr::null(),
+                    n.cast()
+                ),
+                0
+            );
+            assert_eq!(last_error(), WSAEINVAL);
+        }
+        let away = v4(AWAY, listener.local_addr().unwrap().port());
+        #[repr(C)]
+        struct Addresses {
+            count: i32,
+            items: [SocketAddress; 1],
+        }
+        let list = Addresses {
+            count: 1,
+            items: [SocketAddress {
+                addr: away.as_ptr(),
+                len: 16,
+            }],
+        };
+        assert_eq!(
+            WSAConnectByList(
+                INVALID_SOCKET,
+                (&raw const list).cast(),
+                n,
+                n.cast(),
+                n,
+                n.cast(),
+                std::ptr::null(),
+                n.cast()
+            ),
+            0
+        );
+        assert_eq!(last_error(), WSAENETUNREACH);
+    }
+
+    #[test]
+    fn address_list_public_route_connects_loopback() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = v4(HOME, listener.local_addr().unwrap().port());
+        #[repr(C)]
+        struct Addresses {
+            count: i32,
+            items: [SocketAddress; 1],
+        }
+        let list = Addresses {
+            count: 1,
+            items: [SocketAddress {
+                addr: address.as_ptr(),
+                len: 16,
+            }],
+        };
+        let socket =
+            host!("ws2_32.dll", "socket": extern "system" fn(i32, i32, i32) -> Socket)(2, 1, 6);
+        assert_ne!(socket, INVALID_SOCKET);
+        let n = std::ptr::null_mut();
+        assert_eq!(
+            WSAConnectByList(
+                socket,
+                (&raw const list).cast(),
+                n,
+                n.cast(),
+                n,
+                n.cast(),
+                std::ptr::null(),
+                n.cast()
+            ),
+            1
+        );
+        listener.accept().unwrap();
+        assert_eq!(
+            host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32)(socket),
+            0
+        );
+    }
+
     use victory_pe::ImportSymbol;
 
     fn v4(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -1184,7 +1359,12 @@ mod tests {
         // exist on newer Windows (WinHttpGetProxySettingsEx is absent from
         // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
         // them only when the host really lacks them.
-        const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        // WSAConnectByList has a tested compatibility implementation when absent.
+        const PROVIDED_BY_HLE: &[&str] = &[
+            "WinHttpGetProxySettingsEx",
+            "WSAConnectByList",
+            "GetAddrInfoExA",
+        ];
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
@@ -1192,7 +1372,7 @@ mod tests {
                 "ws2_32.dll"
             };
             let present = crate::host::function(dll, e.name).is_some();
-            if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
+            if !present && PROVIDED_BY_HLE.contains(&e.name) {
                 continue;
             }
             assert!(present, "{dll} lacks {}", e.name);
