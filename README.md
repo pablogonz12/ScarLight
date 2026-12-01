@@ -1,6 +1,6 @@
-> **LOCAL DEVELOPER/TESTING BASE — NOT A RELEASE.** This build rejects all
-> BCPack requests and is knowingly incompatible wherever BCPack is used.
-> It is not suitable for gameplay or distribution.
+> **Development integration branch, not a numbered release.** Compatibility,
+> exact-package verification and redistribution review are still in progress.
+> Passing tests is not a legal clearance or a release approval.
 
 <div align="center">
 
@@ -42,13 +42,34 @@ graphics driver does the drawing.
 
 You do not run anything from a terminal: Steam launches the game, the way it does with Proton.
 
-## Content and testing
+## Lawful interoperability, content and testing
 
-Use ScarLight only with software you have permission to run in this environment. Owning a copy
-does not by itself establish that permission. Do not upload, request, share, or link to leaked or
-otherwise unauthorized code, builds, or assets in issues, discussions, pull requests, or releases.
-No game files are needed to build ScarLight or run its source-based tests. See
-[Contributing](CONTRIBUTING.md#testing-without-game-files) to get started.
+ScarLight is an independent, experimental interoperability project for Linux. Its intended
+scope is interoperability code, not distribution of commercial software, console SDKs,
+firmware, or game content. Its open-source
+licence grants rights in the code covered by that licence, not in third-party products.
+
+Use ScarLight only with software you are legally entitled and authorized to run in this
+environment. Possession of a copy does not establish that authorization. Do not use the project
+to defeat licensing or access controls, or to obtain or distribute unauthorized software.
+
+- Contributions and release packages must contain only material with documented redistribution
+  rights. A public repository, a file-format description, or a passing test does not by itself
+  establish those rights. Preserve original authorship, notices, and corresponding-source
+  obligations for all third-party components.
+- Do not upload, request, share, or link to leaked or unauthorized executables, SDK files, keys,
+  proprietary tables, shaders, game assets, or derived dumps. Use generated fixtures and
+  sanitized diagnostics in public reports.
+- Historical branches, tags and release assets require their own provenance review. A file being
+  absent from a newer checkout does not establish the rights to older distributions.
+- Report a suspected licensing or content issue through the repository's issue tracker using
+  only the affected file or release reference and a description of the concern. Do not attach
+  the suspected material. Rights holders may also use
+  [GitHub's copyright process](https://docs.github.com/en/site-policy/content-removal-policies/dmca-takedown-policy).
+
+No game files or proprietary SDK are required for the source-based test suite. See
+[Contributing](CONTRIBUTING.md#testing-without-game-files) and the
+[asset and distribution policy](docs/asset-policy.md).
 
 ## What you need
 
@@ -67,11 +88,8 @@ Install the newest release (including pre-releases):
 curl -fsSL https://raw.githubusercontent.com/pablogonz12/Scarlight/main/install.sh | bash
 ```
 
-To install a particular version instead:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/pablogonz12/Scarlight/main/install.sh | SCARLIGHT_VERSION=11.14.8 bash
-```
+For version selection and the package's dependencies, see [docs/steam.md](docs/steam.md).
+Check the source, notices and release information for the exact version before installing.
 
 The installer checks the download and reports how to install the required GE-Proton base.
 To install that base too, pass `--with-proton` to bash after `-s --`.
@@ -95,9 +113,9 @@ often a new one comes.
 
 ## Status
 
-**Experimental.** The title reaches its world, but visual artifacts remain. Performance and
-stability vary by build and scene. The results below are from one title on an AMD Radeon RX 9070 XT
-with Mesa RADV. Not tested on NVIDIA hardware.
+**Experimental.** Compatibility, rendering accuracy, frame pacing and stability remain
+incomplete. Previous tests used an AMD Radeon RX 9070 XT with Mesa RADV.
+There is no verified current sustained gameplay FPS or catalogue-wide compatibility claim.
 
 | Area | Status |
 |---|---|
@@ -173,16 +191,16 @@ Design notes: [docs/architecture.md](docs/architecture.md).
 To follow development as it happens, see the dated
 [development log](docs/ROADMAP.md#development-log).
 
-| Stage | Goal | Where it stands |
+| Priority | Goal | Verification |
 |---|---|---|
-| **Now** | One core, every shader | The best translator and GPU code of the related projects merged into one core: 751 of 751 world shaders and 2,907 of 2,912 recorded shaders translate offline |
-| **Now** | Speed: stop copying the game's memory every frame | Most of a slow frame is copies of the game's memory. In progress: copies on the graphics card, the game's private memory shared with the card instead of copied, and copies that avoid a slow path in Wine |
-| **Now** | Loading and pop-in | Files are read at a small fraction of what the disk can do; the reader is being measured stage by stage |
-| **Next** | Dark areas lit | The game traces rays in its own compute shaders, and that part is switched off today; turning it on (or using the card's ray tracing on RADV) is the way to light shadowed areas |
-| **Next** | Faces and missing geometry | Specific shaders and copies that are dropped; each has a named cause |
-| **Later** | Talk to Vulkan directly | Shaders straight from the console's instructions to SPIR-V, with no DXIL in between: an experimental translator already covers about half of the compute shaders |
+| Now | Correct high-detail geometry and resource residency | Generated draw, descriptor and memory-lifetime regressions |
+| Now | Correct texture readback and temporal rendering | Generated subresource, layout and synchronization regressions |
+| Now | Reduce asset streaming stalls and improve frame pacing | Stage timing, allocation contention and matched performance tests |
+| Next | Improve pipeline availability and translation correctness | Synthetic shader and pipeline tests |
+| Later | Explore a direct Vulkan backend | Independent conformance and performance evidence |
 
-No dates; these are goals, not results. Every number above is from offline checks on one machine.
+These are development goals, not claims of completed fixes. Historical offline results
+are documented separately.
 
 ## Help wanted
 
@@ -200,8 +218,10 @@ all** — this project spends its time where those three meet:
 
 Send a [test report](https://github.com/pablogonz12/Scarlight/issues/new?template=test-report.yml) or
 [bug report](https://github.com/pablogonz12/Scarlight/issues/new?template=bug-report.yml) with your
-card, driver and Mesa version, kernel, distribution, Proton build, and the last ~50 lines of
-`scarlight.log`. Text and logs only: no game files, no screenshots. Pull requests are welcome;
+card, driver and Mesa version, kernel, distribution, Proton build, exact ScarLight source or
+package identity, and a minimal sanitized diagnostic excerpt. Remove private paths, proprietary
+identifiers, dumps and other third-party content; do not attach raw logs or screenshots.
+Synthetic reproductions are preferred. Pull requests are welcome;
 [CONTRIBUTING.md](CONTRIBUTING.md) has the build, test and asset rules, and
 [Discussions](https://github.com/pablogonz12/Scarlight/discussions) is where questions go.
 
@@ -217,7 +237,6 @@ GPL-3.0-or-later; see [LICENSE](LICENSE).
 
 Not affiliated with or endorsed by Microsoft. Xbox and Xbox Series are trademarks of Microsoft.
 
-<sub>Development lab of the previous line (offline shader checks, GPU run queue, performance ledger,
-worker pipeline) lives on branch
-[`legacy/amd-hub`](https://github.com/pablogonz12/Scarlight/tree/legacy/amd-hub), with tag
-`legacy-amd-hub-2026-11-25`. Nothing is deleted; `main` continues from the same commit.</sub>
+The licence and third-party notices apply to their respective components. See
+[CREDITS.md](CREDITS.md) and [the asset policy](docs/asset-policy.md) for attribution and
+distribution requirements. Older history and packages remain subject to separate review.

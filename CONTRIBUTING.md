@@ -5,6 +5,17 @@ history, authorship and commit dates are kept in this tree.
 Fixes arrive as merged commits that keep their authors (see [CREDITS.md](CREDITS.md)), plus our own
 work. Contributions of any size are welcome, and a test report is as useful as a patch.
 
+## Provenance and lawful contributions
+
+Follow the [asset and distribution policy](docs/asset-policy.md). For
+third-party contributions, identify the original author, source URL, exact
+revision, licence and any additional rights applicable to code or data.
+Preserve notices and corresponding-source obligations. Public availability,
+an inferred format, or a passing test is not a substitute for authorization.
+Do not contribute material with unresolved redistribution rights, proprietary
+SDK content, leaked software or material intended to circumvent access controls.
+Use generated test inputs and sanitized diagnostic summaries, not raw dumps.
+
 ## Picking something to do
 
 * [`good first issue`](https://github.com/pablogonz12/Scarlight/labels/good%20first%20issue)
