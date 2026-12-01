@@ -8,4 +8,4 @@ Both launcher paths set `VICTORY_NO_WATCHDOG=1`, `VICTORY_RT_FALLBACK_NO_BVH=1`,
 
 The paired Proton revision adds synchronous guard handling when supported by Wine; `VICTORY_SYNC_GUARDS=0` disables it. Unsupported Wine versions retain the existing behavior. The standalone launcher defaults to the paired build.
 
-BCPack decoding requires an explicitly selected local provider. Supply either `--bcpack-tables` with `--bcpack-tables-blake3`, or `--bcpack-dll` with `--bcpack-dll-blake3`; the two provider modes are mutually exclusive. No table or provider DLL is bundled. Only use provider files you are permitted to use. Without a provider, BCPack requests are rejected before payload access. Raw and zlib-only requests remain supported. These prerequisites are separate from selecting the Proton fast path; no performance equivalence is claimed for an unverified provider.
+BCPack is decoded by the source-built standalone decoder by default, without any extra user configuration. Optional local providers are described in [bcpack-dll.md](bcpack-dll.md). Full gameplay and performance validation remains pending.

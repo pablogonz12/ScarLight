@@ -53,6 +53,8 @@ you can switch a title back to the previous one by picking it again.
 4. Restart Steam, then *Library → right-click the title → Properties → Compatibility →* tick
    **Force the use of a specific Steam Play compatibility tool** and pick **Scarlight `<version>`**.
 
+BCPack decoding is built in: no decoder DLL, table file, digest, or launch option is needed. The wrapper initializes the selected local Proton library paths for fresh prefixes.
+
 DXC's `dxil.dll` and `dxcompiler.dll`, and Microsoft's `d3dcompiler_47.dll`, are not in a release:
 both are the user's own (see [steam.md](steam.md#dxc-which-a-release-does-not-carry)). Everything
 else is in the tarball: our build, vkd3d-proton's pair, the licence texts, and a `VERSION` file with

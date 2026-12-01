@@ -1,0 +1,9 @@
+# Standalone BCPack decoder
+
+Pinned implementation: [Xbox2Windows d049001ab9a906588f47868277b77e9a00e27053](https://github.com/R0Y00/Xbox2Windows/commit/d049001ab9a906588f47868277b77e9a00e27053), with MIT and original third-party notices preserved. The upstream source and its synthetic test methodology are described in its standalone decoder documentation. The public entropy model derives from Microsoft silicon-rans (MIT); BC6H wire descriptors adapt MIT DirectXTex. Credit Ahmet Dedeler for the original block reconstruction code.
+
+The upstream BC3/4/5/7 table values traced to older VIctory data with unresolved redistribution provenance. In this candidate, all of those rank, control and dictionary arrays were independently reconstructed using generated lane streams and a local reference API, parsing only the standard BC output fields. The historical arrays were replaced with empty placeholders before the query encoder was compiled. BC1/2/6H retain the upstream documented synthetic reconstruction. No historical table blob, reference library, private path or title bytes are included. Decimal notation in the entropy-model header is only a source representation change.
+
+The portability changes use C++20 bit operations, two distinct scalar and AVX2 translation units, and Rust runtime CPU/OS selection. The bridge catches C++ exceptions; DirectStorage stages output and publishes only on successful complete decoding. Legacy explicitly configured providers remain supported. The new built-in path supports BC1 through BC7.
+
+The local reconstruction is not a legal opinion or a strict clean-room claim. The synthetic and binding tests do not establish full gameplay compatibility or a legal clearance. The original upstream notices below are preserved for the inherited code; their description of BC3/4/5/7 table origins refers to the replaced upstream values, not the newly observed arrays.

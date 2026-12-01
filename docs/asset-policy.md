@@ -35,19 +35,19 @@ limit and the forbidden-signature list still apply, and nothing else in the tree
 gets this exemption. A recording is of our own interface, never of a title:
 no frames, no shaders, no game assets.
 
-## BCPack tables
+## BCPack decoder
 
-No BCPack tables or third-party decoder DLLs are bundled. A caller may explicitly
-select a local table or decoder DLL with the matching digest; the two provider
-modes cannot be combined. The wrapper verifies the selected identity before
-execution. Those caller-supplied files are outside this repository and are not
-covered by its licence; the caller must have permission to use them.
+The old unverified binary table and third-party SDK decoder libraries are
+not bundled. The source-built standalone decoder uses licensed public
+codec code and documented synthetic format reconstruction, with the original
+notices retained. See the standalone decoder vendor README for provenance.
+This implementation is not a legal opinion or permission to bundle
+title data. Explicit local providers remain optional overrides; their files
+stay outside the repository and the operator must have permission to use them.
 
-Without an installed provider, DirectStorage rejects BCPack requests before
-reading the payload. Unsupported combined compression modes are rejected even
-when a provider is selected. Raw copy and zlib-only requests remain supported.
-A successful provider identity check is not a claim of format compatibility or
-performance: those require separate verification of that exact provider.
+The built-in path supports all seven BC block formats and rejects malformed
+requests without publishing partial output. The legacy explicit providers
+retain their original supported-format limits.
 
 ## Where data lives
 

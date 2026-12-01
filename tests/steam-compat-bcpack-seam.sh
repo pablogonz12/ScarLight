@@ -19,7 +19,8 @@ with open(os.environ["MOCK_OUTPUT"], "w") as f:
             "VICTORY_NO_WATCHDOG", "VICTORY_RT_FALLBACK_NO_BVH",
             "VICTORY_AMBIENT", "VICTORY_TEXTURE_NO_WAIT", "VICTORY_PORT_CBV",
             "VICTORY_CARD_BUFFERS_MIN_MB", "VKD3D_CONFIG", "WINEDLLOVERRIDES")
-    }}, f)
+    }, "runtime": {k: os.environ.get(k) for k in (
+        "WINESERVER", "WINEDLLPATH", "LD_LIBRARY_PATH", "WINEPREFIX")}}, f)
 PY
 chmod +x "$CT/GE-Proton11-14/files/bin/wine"
 cat > "$CT/GE-Proton11-14/files/bin/wineserver" <<'SH'
@@ -66,12 +67,16 @@ import json,sys
 c=json.load(open(sys.argv[1]))
 assert c['argv'][1:]==['run','Z:' + sys.argv[2].replace('/',chr(92))]+(['--execute'] if sys.argv[3]=='normal' else []), c
 assert c['env']['WINEDLLOVERRIDES']=='d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b'
+from pathlib import Path
+base=Path(sys.argv[1]).parent
+proton=base/'home/.local/share/Steam/compatibilitytools.d/GE-Proton11-14/files'
+assert c['runtime']=={
+ 'WINESERVER': str(proton/'bin/wineserver'),
+ 'WINEDLLPATH': str(proton/'lib/vkd3d')+':'+str(proton/'lib/wine'),
+ 'LD_LIBRARY_PATH': str(proton/'lib/x86_64-linux-gnu')+':'+str(proton/'lib/i386-linux-gnu'),
+ 'WINEPREFIX': str(base/'data/pfx')}
 PYTEST
-    if [ "$mode" = normal ]; then
-      grep -q 'BCPack decoding unavailable' "$T/stderr"
-    else
-      ! grep -q 'BCPack decoding unavailable' "$T/stderr"
-    fi
+    ! grep -q 'BCPack decoding unavailable' "$T/stderr"
   done
 }
 bash -n "$TOOL/scarlight"

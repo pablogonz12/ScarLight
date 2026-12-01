@@ -199,6 +199,13 @@ WINE="$PDIR/files/bin/wine"
 WSRV="$PDIR/files/bin/wineserver"
 export WINEPREFIX="$DATA/pfx"
 
+# We invoke Proton's Wine directly instead of Proton's Python entry point.
+# Mirror its library search setup for both an existing and a new prefix.
+# These files come from the selected local Proton installation, not our tarball.
+export WINESERVER="$WSRV"
+export WINEDLLPATH="$PDIR/files/lib/vkd3d:$PDIR/files/lib/wine${WINEDLLPATH:+:$WINEDLLPATH}"
+export LD_LIBRARY_PATH="$PDIR/files/lib/x86_64-linux-gnu:$PDIR/files/lib/i386-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 case "$verb" in
   getcompatpath) "$WINE" winepath -w "$1" 2>/dev/null; exit ;;
   getnativepath) "$WINE" winepath -u "$1" 2>/dev/null; exit ;;
@@ -210,7 +217,7 @@ case "$verb" in
     ;;
 esac
 
-# A provider is optional until the title actually requests BCPack.
+# An external provider is optional; the executable has a built-in decoder.
 # Non-launch verbs have already returned. An explicitly configured provider
 # must still pass every validation check before the executable is started.
 BCPACK_ARGS=()
@@ -221,12 +228,7 @@ configure_bcpack_provider() {
   DLL_PATH="${SCARLIGHT_BCPACK_DLL:-}"
   DLL_HASH="${SCARLIGHT_BCPACK_DLL_BLAKE3:-}"
   if [[ -z "$TABLE_PATH$TABLE_HASH$DLL_PATH$DLL_HASH" ]]; then
-    # Bind-only runs do not decode data; ordinary launches can proceed for
-    # titles using raw/zlib. Unsupported BCPack requests fail in DirectStorage.
-    if [ "${SCARLIGHT_DRY_RUN:-0}" != 1 ]; then
-      echo "scarlight: BCPack decoding unavailable; titles using it need a compatible local provider" >&2
-      log "BCPack decoding unavailable (no provider configured)"
-    fi
+    # No external configuration is needed: the executable uses its built-in decoder.
     return 0
   fi
   if [[ -n "$TABLE_PATH$TABLE_HASH" && -z "$DLL_PATH$DLL_HASH" ]]; then

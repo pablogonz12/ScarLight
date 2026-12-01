@@ -250,6 +250,12 @@ if [ "$INCLUDE_DXC" = 1 ]; then
     "$STAGE/files/licenses/"
 fi
 install -m 644 "$HERE/licenses/README.md" "$STAGE/files/licenses/README.md"
+# Preserve notices for source-built codec code embedded in the executable.
+BCPACK_NOTICES="$ROOT/crates/victory-formats/vendor/standalone-bcpack"
+install -m 644 "$BCPACK_NOTICES/LICENSE-MIT" "$STAGE/files/licenses/BCPACK-LICENSE-MIT.txt"
+install -m 644 "$BCPACK_NOTICES/LICENSE-APACHE" "$STAGE/files/licenses/BCPACK-LICENSE-APACHE.txt"
+install -m 644 "$BCPACK_NOTICES/THIRD_PARTY_NOTICES.md" "$STAGE/files/licenses/BCPACK-THIRD-PARTY-NOTICES.txt"
+
 
 if [ "$INCLUDE_DXC" = 1 ]; then
   DXC_NOTE="DXC ${DXC_VERSION:-unknown}
