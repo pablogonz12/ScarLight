@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  # Verify an exact candidate branch without creating a release tag.
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
