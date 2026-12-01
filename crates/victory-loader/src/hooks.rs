@@ -176,7 +176,7 @@ const RT_FALLBACK_NO_BVH: &[Patch] = &[
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
-pub(crate) unsafe fn apply_asked(base: usize, size: usize, hash: &blake3::Hash) {
+pub(crate) unsafe fn apply_asked(base: usize, size: usize, hash: &blake3::Hash) -> Result<(), crate::frame_rate::InstallError> {
     for hook in HOOKS {
         if !std::env::var_os(hook.env).is_some_and(|v| !v.is_empty() && v != "0") {
             continue;
@@ -203,6 +203,7 @@ pub(crate) unsafe fn apply_asked(base: usize, size: usize, hash: &blake3::Hash) 
                 Patched::Failed(why) => {
                     tracing::warn!(site, what = p.site.what, why, "title hook: not applied")
                 }
+                Patched::Modified(_) => return Err(crate::frame_rate::InstallError { at: p.site.at, outcome: done }),
             }
         }
         tracing::info!(
@@ -212,6 +213,7 @@ pub(crate) unsafe fn apply_asked(base: usize, size: usize, hash: &blake3::Hash) 
             hook.env
         );
     }
+    Ok(())
 }
 
 #[cfg(test)]

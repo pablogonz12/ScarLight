@@ -88,7 +88,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // The title hooks are made for its executable, not the DLLs beside it.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::hooks::apply_asked(loaded.base(), size, &prepared.original_hash) };
+        unsafe { crate::hooks::apply_asked(loaded.base(), size, &prepared.original_hash) }
+            .map_err(|e| anyhow::anyhow!("hook install failed at {:#x}: {:?}; refusing to execute image", e.at, e.outcome))?;
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),

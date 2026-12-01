@@ -171,7 +171,11 @@ pub enum Patched {
     Done,
     /// Its bytes are not the ones expected: left alone.
     Differs,
+    /// No bytes were modified at this site.
     Failed(&'static str),
+    /// The bytes were modified but the protection/cache finalization failed.
+    /// The caller must not execute the image.
+    Modified(&'static str),
 }
 
 /// Run the requested title-rate install, if any. A failed install must reach
@@ -229,10 +233,10 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Resu
             let restored = VirtualProtect(at as *const _, code.len(), old, &mut ignored);
             let flushed = FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
             if restored == 0 {
-                return Err(InstallError { at: site.at, outcome: Patched::Failed("Windows would not restore protection") });
+                return Err(InstallError { at: site.at, outcome: Patched::Modified("Windows would not restore protection") });
             }
             if flushed == 0 {
-                return Err(InstallError { at: site.at, outcome: Patched::Failed("Windows would not flush the instruction cache") });
+                return Err(InstallError { at: site.at, outcome: Patched::Modified("Windows would not flush the instruction cache") });
             }
         }
     }

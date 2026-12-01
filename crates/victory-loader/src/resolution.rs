@@ -39,6 +39,8 @@
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
 use crate::frame_rate::Patched;
+#[cfg(windows)]
+use crate::frame_rate::InstallError;
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
@@ -283,10 +285,21 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
             return Patched::Failed("Windows would not make it writable");
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
-        VirtualProtect(at as *const _, code.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+        let mut ignored = 0;
+        let restored = VirtualProtect(at as *const _, code.len(), old, &mut ignored);
+        let flushed = FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+        finish_write(restored != 0, flushed != 0)
     }
-    Patched::Done
+}
+
+#[cfg(any(windows, test))]
+fn finish_write(restored: bool, flushed: bool) -> Patched {
+    match (restored, flushed) {
+        (true, true) => Patched::Done,
+        (false, true) => Patched::Modified("Windows would not restore protection"),
+        (true, false) => Patched::Modified("Windows would not flush the instruction cache"),
+        (false, false) => Patched::Modified("Windows would not restore protection or flush the instruction cache"),
+    }
 }
 
 /// Applies what the switches ask for; a line each in the log and on
@@ -296,7 +309,7 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), InstallError> {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
@@ -321,14 +334,24 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
             Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes there are not the ones expected (another build?)"),
             Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
+            Patched::Modified(_) => return Err(InstallError { at: site.at, outcome: done }),
         }
         println!("resolution: {} ({value}) at title+{offset}: {done:?}", site.what);
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_write_failure_is_never_an_installed_patch() {
+        assert_eq!(finish_write(true, true), Patched::Done);
+        for (restore, flush) in [(false, true), (true, false), (false, false)] {
+            assert!(matches!(finish_write(restore, flush), Patched::Modified(_)));
+        }
+    }
 
     #[test]
     fn switches_parse() {

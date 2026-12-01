@@ -18,7 +18,8 @@ time.sleep(4)
 PY
 chmod +x "$CT/GE-Proton11-14/files/bin/wine"
 export HOME="$T/home" STEAM_COMPAT_DATA_PATH="$T/data"
-# Mock Wine never reads this synthetic provider; exercise the same launch preflight.
+# Isolate from real user settings; mock Wine never opens the synthetic provider.
+unset SCARLIGHT_BCPACK_DLL SCARLIGHT_BCPACK_DLL_BLAKE3
 export SCARLIGHT_BCPACK_TABLES="$T/generated-provider-fixture"
 export SCARLIGHT_BCPACK_BLAKE3="$(printf 'a%.0s' {1..64})"
 bash "$CT/Scarlight/scarlight" --print > "$T/print" 2>&1
@@ -31,7 +32,7 @@ sampler=$(pgrep -P "$wrapper" -f sys-sampler.py)
 wait "$wrapper"
 sleep 1
 if kill -0 "$sampler" 2>/dev/null; then echo 'sampler still alive' >&2; exit 1; fi
-python3 -I - "$T/data/scarlight.log" "$T/data/scarlight-sys.tsv" <<'PY'
+python3 -B -I - "$T/data/scarlight.log" "$T/data/scarlight-sys.tsv" <<'PY'
 import csv, sys
 log = open(sys.argv[1]).read().splitlines()
 with open(sys.argv[2]) as f:
@@ -59,7 +60,7 @@ grep -q 'exact gap times unknown' "$T/join.out"
 grep -q 'Present gap ending' "$T/join.out"
 grep -q 'mem_available_kib=12345' "$T/join.out"
 echo 'join OK'
-python3 -I - "$ROOT/tools/steam-compat/sys-sampler.py" "$T" <<'PY'
+python3 -B -I - "$ROOT/tools/steam-compat/sys-sampler.py" "$T" <<'PY'
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location('sampler', sys.argv[1])
 sampler = importlib.util.module_from_spec(spec)
