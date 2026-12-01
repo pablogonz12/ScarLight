@@ -115,6 +115,19 @@ mod tests {
     }
 
     #[test]
+    fn absent_optional_provider_reaches_startup_without_decoder() {
+        let called = Cell::new(false);
+        then(options(None, None, false), |selection| {
+            assert!(selection.tables.is_none());
+            #[cfg(windows)]
+            assert!(selection.dll.is_none());
+            called.set(true);
+            Ok(())
+        }).unwrap();
+        assert!(called.get());
+    }
+
+    #[test]
     fn provider_selection_fails_before_startup() {
         let called = Cell::new(false);
         let reject = |opts| {
