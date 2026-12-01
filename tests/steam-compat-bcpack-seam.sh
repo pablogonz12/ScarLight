@@ -67,11 +67,7 @@ c=json.load(open(sys.argv[1]))
 assert c['argv'][1:]==['run','Z:' + sys.argv[2].replace('/',chr(92))]+(['--execute'] if sys.argv[3]=='normal' else []), c
 assert c['env']['WINEDLLOVERRIDES']=='d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b'
 PYTEST
-    if [ "$mode" = normal ]; then
-      grep -q 'BCPack decoding unavailable' "$T/stderr"
-    else
-      ! grep -q 'BCPack decoding unavailable' "$T/stderr"
-    fi
+    ! grep -q 'BCPack decoding unavailable' "$T/stderr"
   done
 }
 bash -n "$TOOL/scarlight"

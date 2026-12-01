@@ -18,6 +18,7 @@ pub(crate) enum Rejection {
 pub(crate) fn dispatch<T, E>(
     options: u64,
     tables_available: bool,
+    bc2_available: bool,
     unsupported: impl FnOnce(Rejection) -> E,
     supported: impl FnOnce(bool, u8) -> Result<T, E>,
 ) -> Result<T, E> {
@@ -28,7 +29,7 @@ pub(crate) fn dispatch<T, E>(
     if bc != 0 && !tables_available {
         return Err(unsupported(Rejection::MissingTables));
     }
-    if bc == 2 || bc > 7 {
+    if (bc == 2 && !bc2_available) || bc > 7 {
         return Err(unsupported(Rejection::UnsupportedCodec));
     }
     supported(options & ZLIB != 0, bc)
@@ -55,6 +56,7 @@ mod tests {
                 let result: Result<(), Rejection> = dispatch(
                     (bc << 1) | flags,
                     false,
+                    false,
                     |reason| {
                         rejected.set(rejected.get() + 1);
                         reason
@@ -74,12 +76,12 @@ mod tests {
             }
         }
         let result: Result<(), Rejection> =
-            dispatch(1 << 7, true, |reason| reason, |_, _| panic!("payload access"));
+            dispatch(1 << 7, true, false, |reason| reason, |_, _| panic!("payload access"));
         assert_eq!(result, Err(Rejection::UnsupportedOptions));
         for tables in [false, true] {
             for bit in [1 << 5, 1 << 7] {
                 let result: Result<(), Rejection> = dispatch(
-                    (2 << 1) | bit, tables, |reason| reason, |_, _| panic!("payload access"),
+                    (2 << 1) | bit, tables, false, |reason| reason, |_, _| panic!("payload access"),
                 );
                 assert_eq!(result, Err(Rejection::UnsupportedOptions));
             }
@@ -99,6 +101,7 @@ mod tests {
                 let result: Result<bool, &str> = dispatch(
                     flags | if zlib { ZLIB } else { 0 },
                     false,
+                    false,
                     |_| panic!("supported request rejected"),
                     |route, bc| {
                         assert_eq!(bc, 0);
@@ -113,12 +116,25 @@ mod tests {
     }
 
     #[test]
+    fn built_in_provider_routes_all_seven_formats() {
+        for bc in 1..=15 {
+            for zlib in [false, true] {
+                let r: Result<(bool, u8), Rejection> = dispatch(
+                    (bc << 1) | u64::from(zlib), true, true, |reason| reason, |z, kind| Ok((z, kind)),
+                );
+                assert_eq!(r, if bc <= 7 { Ok((zlib, bc as u8)) } else { Err(Rejection::UnsupportedCodec) });
+            }
+        }
+    }
+
+    #[test]
     fn installed_provider_routes_only_supported_bc_kinds_and_preserves_flags() {
         for bc in 1..=15 {
             for zlib in [false, true] {
                 let result: Result<(bool, u8), Rejection> = dispatch(
                     (bc << 1) | if zlib { ZLIB } else { 0 },
                     true,
+                    false,
                     |reason| reason,
                     |z, kind| Ok((z, kind)),
                 );

@@ -54,12 +54,19 @@ pub trait BcpackDecoder: Send + Sync {
 }
 
 enum BcpackProvider {
+    Builtin,
     Tables(Box<Tables>),
     Decoder(Box<dyn BcpackDecoder>),
 }
 
 // The first request freezes the provider, including its absence.
 static BCPACK_PROVIDER: OnceLock<Option<BcpackProvider>> = OnceLock::new();
+
+/// Select the source-built decoder for ordinary launches.
+pub fn install_builtin_bcpack() -> Result<(), &'static str> {
+    BCPACK_PROVIDER.set(Some(BcpackProvider::Builtin))
+        .map_err(|_| "BCPack provider already installed or frozen")
+}
 
 /// Install explicitly supplied, parsed tables before any storage request.
 /// Returns an error if a provider was already installed or frozen.
@@ -1890,6 +1897,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     route::dispatch(
         options,
         provider.is_some(),
+        matches!(provider, Some(BcpackProvider::Builtin)),
         |reason| {
             static WARNED_TABLES: AtomicBool = AtomicBool::new(false);
             static WARNED_OPTIONS: AtomicBool = AtomicBool::new(false);
@@ -1949,12 +1957,15 @@ fn execute_supported(request: &Request, zlib: bool, bc: u8, provider: Option<&Bc
     } else {
         source
     };
-    if let Some(BcpackProvider::Decoder(decoder)) = provider.filter(|_| bc != 0) {
+    if let Some(p @ (BcpackProvider::Builtin | BcpackProvider::Decoder(_))) = provider.filter(|_| bc != 0) {
         let mut decoded = Vec::new();
         decoded.try_reserve_exact(size).map_err(|_| fail(E_OUTOFMEMORY, "allocating decoded output"))?;
         decoded.resize(size, 0);
-        stage(3, || decoder.decode(bc, &source, &mut decoded))
-            .map_err(|_| fail(INVALID_DATA, "BCPack decoder"))?;
+        stage(3, || match p {
+            BcpackProvider::Builtin => victory_formats::bcpack_builtin::decode(bc, &source, &mut decoded).map_err(|_| BcpackDecodeError),
+            BcpackProvider::Decoder(decoder) => decoder.decode(bc, &source, &mut decoded),
+            BcpackProvider::Tables(_) => unreachable!(),
+        }).map_err(|_| fail(INVALID_DATA, "BCPack decoder"))?;
         into_destination(request, size, |out| {
             out.copy_from_slice(&decoded);
             Ok(out.len())
@@ -1964,7 +1975,7 @@ fn execute_supported(request: &Request, zlib: bool, bc: u8, provider: Option<&Bc
             Some(BcpackProvider::Tables(tables)) => stage(3, || bcpack::decode(bc, &source, out, tables))
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-            Some(BcpackProvider::Decoder(_)) => unreachable!(),
+            Some(BcpackProvider::Builtin | BcpackProvider::Decoder(_)) => unreachable!(),
             None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
         })?;
     }
@@ -3084,6 +3095,49 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    #[test]
+    fn builtin_provider_decodes_without_external_configuration() {
+        // The application selects the built-in provider before the first
+        // request. Run this test in a fresh process because that choice is
+        // deliberately process-global and frozen by the first request.
+        const CHILD: &str = "VICTORY_TEST_BUILTIN_BCPACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::dstorage::tests::builtin_provider_decodes_without_external_configuration", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed; 0 failed"), "{out}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        mod synthetic {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-formats/src/bcpack_builtin_fixtures.rs"));
+            pub(super) fn fixtures() -> &'static [(u8, usize, &'static [u8], &'static [u8])] { FIXTURES }
+        }
+        assert!(install_builtin_bcpack().is_ok());
+        for &(kind, _, packed, expected) in synthetic::fixtures() {
+            for zlib in [false, true] {
+                let input = if zlib { compress_zlib(packed) } else { packed.to_vec() };
+                let mut output = vec![0xa5; expected.len()];
+                let mut r = request(MEMORY_SOURCE | (kind as u64) << 1 | u64::from(zlib),
+                    output.as_mut_ptr().cast(), output.len(), input.as_ptr().cast(), 0, input.len());
+                r.intermediate_size = packed.len() as u32;
+                assert_eq!(execute(&r), Ok(()), "kind {kind}, zlib {zlib}");
+                assert_eq!(output, expected, "kind {kind}, zlib {zlib}");
+                // A malformed stream cannot publish even partial decoded bytes.
+                output.fill(0xa5);
+                let mut invalid = packed.to_vec();
+                invalid.push(0xff);
+                let input = if zlib { compress_zlib(&invalid) } else { invalid.clone() };
+                let mut r = request(MEMORY_SOURCE | (kind as u64) << 1 | u64::from(zlib),
+                    output.as_mut_ptr().cast(), output.len(), input.as_ptr().cast(), 0, input.len());
+                r.intermediate_size = invalid.len() as u32;
+                assert_eq!(execute(&r), Err(INVALID_DATA));
+                assert!(output.iter().all(|&v| v == 0xa5));
+            }
+        }
+        assert!(install_builtin_bcpack().is_err());
     }
 
     #[test]

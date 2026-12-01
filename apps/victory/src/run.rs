@@ -53,6 +53,11 @@ pub fn run(
     bcpack: bcpack_preflight::Options,
 ) -> Result<()> {
     bcpack_preflight::then(bcpack, |provider| {
+        if provider.tables.is_none() && provider.dll.is_none() {
+            victory_hle::modules::dstorage::install_builtin_bcpack()
+                .map_err(anyhow::Error::msg)?;
+            println!("BCPack: built-in decoder selected");
+        }
         if let Some(tables) = provider.tables {
             victory_hle::modules::dstorage::install_bcpack_tables(tables)
                 .map_err(anyhow::Error::msg)?;

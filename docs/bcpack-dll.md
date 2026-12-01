@@ -40,11 +40,10 @@ remains the alternative. Environment variables also work when actually passed
 to the wrapper, but a shell's environment is not necessarily Steam's.
 Do not use `EXTRA_ENV` for the path: it is split on whitespace.
 
-This wrapper can start without a provider. Bind-only runs and titles that use
-only raw or zlib data do not require one. Without a provider, requests that
-actually use BCPack are rejected with E_NOTIMPL: this is not support for those
-titles. When configuring a provider, choose exactly one complete path/digest
-pair, regardless of the package version. The wrapper converts the Unix absolute
+The source-built candidate uses its built-in BCPack decoder by default.
+A local provider is an optional override, not an installation requirement.
+If configuring an override, choose exactly one complete path/digest pair,
+regardless of the package version. The wrapper converts the Unix absolute
 path to Wine's `Z:` path without splitting spaces. The DLL basename must consist of ASCII letters, digits,
 underscores or hyphens followed by `.dll`; graphics DLL names are disallowed.
 Only in DLL mode it preserves compatible inherited and `EXTRA_ENV`

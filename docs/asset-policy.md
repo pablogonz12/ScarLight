@@ -35,14 +35,19 @@ limit and the forbidden-signature list still apply, and nothing else in the tree
 gets this exemption. A recording is of our own interface, never of a title:
 no frames, no shaders, no game assets.
 
-## BCPack tables
+## BCPack decoder
 
-No BCPack tables are bundled. DirectStorage rejects BCPack requests, including
-requests combined with zlib, with `E_NOTIMPL` before reading the payload. Raw
-copy and zlib-only requests remain supported. The decoder remains available
-for callers that supply tables independently. The format's tables are not our
-work and are not covered by this repository's licence. This local
-developer/testing base is knowingly incompatible wherever BCPack is used.
+The old unverified binary table and third-party SDK decoder libraries are
+not bundled. The source-built standalone candidate uses licensed public
+codec code and documented synthetic format reconstruction, with the original
+notices retained. See the standalone decoder vendor README for provenance.
+This private candidate is not a clearance decision or permission to bundle
+title data. Explicit local providers remain optional overrides; their files
+stay outside the repository and the operator must have permission to use them.
+
+The built-in path supports all seven BC block formats and rejects malformed
+requests without publishing partial output. The legacy explicit providers
+retain their original supported-format limits.
 
 ## Where data lives
 

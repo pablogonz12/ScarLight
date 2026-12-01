@@ -47,6 +47,13 @@ const UNVERIFIED_TABLE: &str = "crates/victory-formats/src/bcpack-tables.bin";
 /// Files whose type is not on the allowlist but which still get every other
 /// check (size, forbidden signatures, NUL bytes, encoded-data runs).
 const EXTENSION_EXCEPTIONS: &[(&str, &str)] = &[
+    ("crates/victory-formats/vendor/standalone-bcpack/avx2.cpp", "pinned or independently generated standalone codec text; all other policy checks apply"),
+    ("crates/victory-formats/vendor/standalone-bcpack/bcpack_blocks_extra.inl", "pinned or independently generated standalone codec text; all other policy checks apply"),
+    ("crates/victory-formats/vendor/standalone-bcpack/bcpack_decoder.h", "pinned or independently generated standalone codec text; all other policy checks apply"),
+    ("crates/victory-formats/vendor/standalone-bcpack/bcpack_tables.h", "pinned or independently generated standalone codec text; all other policy checks apply"),
+    ("crates/victory-formats/vendor/standalone-bcpack/bcpack_tables_bcn.inl", "pinned or independently generated standalone codec text; all other policy checks apply"),
+    ("crates/victory-formats/vendor/standalone-bcpack/bcpack_tables_extra.inl", "pinned or independently generated standalone codec text; all other policy checks apply"),
+    ("crates/victory-formats/vendor/standalone-bcpack/scalar.cpp", "pinned or independently generated standalone codec text; all other policy checks apply"),
     (
         "docs/brand/logo.svg",
         "the project logo: a hand-written vector drawing of our own, text only",

@@ -541,3 +541,7 @@ The following authors appear in the source history relative to the Scarlight bas
 - tedin7 <tommasoderosa94@gmail.com>
 - victory-local <local@victory.invalid>
 - warmooff-ops <warmo.off@gmail.com>
+
+## Standalone BCPack candidate
+
+Decoder implementation adapted from [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows/pull/3293), including Ahmet Dedeler's [bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs), Microsoft [silicon-rans](https://github.com/microsoft/silicon-rans) and [DirectXTex](https://github.com/microsoft/DirectXTex). The candidate replaces the older disputed predictor data through synthetic API observations; original licenses and attribution remain in the vendor notices.
