@@ -10,7 +10,8 @@
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
 //! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
 //! the upstream trace; `0`: none), a list in which shaders write one copies it
-//! into a read-back buffer of ours when it closes, and once the list has run
+//! into a read-back buffer of ours when it closes, only for the union of
+//! mip and array-slice ranges exposed by its bound UAVs. Once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
 //!
@@ -19,6 +20,7 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -108,28 +110,62 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    subresources: BTreeSet<u32>,
 }
 
 impl Target {
-    pub(crate) fn new(resource: This) -> Option<Self> {
+    pub(crate) fn new(resource: This, view: Option<&[u32; 10]>) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let subresources = covered(view, layout.desc.mips, layout.desc.depth);
+        if subresources.is_empty() {
+            return None;
+        }
         let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        Some(Self { copy, layout, ticket, subresources: subresources.into_iter().collect() })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+
+    pub(crate) fn include(&mut self, view: Option<&[u32; 10]>) {
+        self.subresources.extend(covered(view, self.layout.desc.mips, self.layout.desc.depth));
+    }
+}
+
+/// D3D12 default 2D UAVs expose mip zero of every array slice.
+/// Explicit views expose exactly one mip and their specified slices.
+/// Reject invalid ranges and other dimensions rather than copying unrelated data.
+/// See ID3D12Device::CreateUnorderedAccessView and D3D12_TEX2D_ARRAY_UAV.
+fn covered(words: Option<&[u32; 10]>, mips: u32, slices: u32) -> Vec<u32> {
+    if mips == 0 || slices == 0 || mips.checked_mul(slices).is_none() {
+        return Vec::new();
+    }
+    let (mip, first, count, plane) = match words {
+        None => (0, 0, slices, 0),
+        Some(w) if w[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 => (w[2], 0, 1, w[3]),
+        Some(w) if w[1] == D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32 => (w[2], w[3], w[4], w[5]),
+        Some(_) => return Vec::new(),
+    };
+    let end = if count == u32::MAX { Some(slices) } else { first.checked_add(count) };
+    match end.filter(|&end| plane == 0 && mip < mips && first < end && end <= slices) {
+        Some(end) => (first..end).map(|slice| slice * mips + mip).collect(),
+        None => Vec::new(),
+    }
+}
+
+struct Subresource {
+    index: u32,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
 }
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    mips: u32,
+    subresources: Vec<Subresource>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
@@ -149,52 +185,55 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
-    let n = subresources as usize;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
+    // A shortened host mip chain cannot be indexed like the title's full
+    // chain. The supported readback kinds are full, single-plane 2D copies.
+    if target.copy.base != 0
+        || u32::from(desc.MipLevels) != target.layout.desc.mips
+        || u32::from(desc.DepthOrArraySize) != target.layout.desc.depth
+        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+    {
+        return None;
+    }
+    let mut subresources = Vec::with_capacity(target.subresources.len());
     let mut total = 0u64;
-    // SAFETY: out arrays of `n` entries.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &desc,
-            0,
-            subresources,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        )
-    };
-    // The last footprint's advertised extent can omit row-end padding.
-    // The tiler reads a pitched slice, so the mapped buffer must include it.
-    for (footprint, &rows) in footprints.iter().zip(&rows) {
-        let format = footprint.Footprint;
-        let pitched = u64::from(format.RowPitch)
-            .checked_mul(u64::from(rows))?
-            .checked_mul(u64::from(format.Depth))?;
-        total = total.max(footprint.Offset.checked_add(pitched)?);
+    for index in target.subresources {
+        let offset = total.checked_next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))?;
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0;
+        // SAFETY: the selected index is within the full 2D mip/slice chain.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &desc, index, 1, offset, Some(&mut footprint), Some(&mut rows), None, None,
+            );
+        }
+        let f = footprint.Footprint;
+        if f.RowPitch == 0 || rows == 0 || f.Depth != 1 {
+            return None;
+        }
+        // Include row-end padding, which the tiler reads as part of a pitch.
+        let pitched = u64::from(f.RowPitch).checked_mul(u64::from(rows))?;
+        total = footprint.Offset.checked_add(pitched)?;
+        subresources.push(Subresource { index, footprint, rows });
     }
     let buffer = host.read_back_buffer(total)?;
-    for (i, footprint) in footprints.iter().enumerate() {
+    for sub in &subresources {
         let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
+            // SAFETY: borrowed pointer, the location never releases it.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: sub.footprint },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub.index },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, subresources, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -223,8 +262,9 @@ pub(crate) fn land(back: &Back) {
             return;
         }
     }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+    let mips = back.layout.desc.mips;
+    for &Subresource { index, footprint, rows } in &back.subresources {
+        let (mip, slice) = (index % mips, index / mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * rows as usize * f.Depth as usize;
@@ -275,6 +315,24 @@ fn commit_written_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_selection_covers_only_valid_uav_subresources() {
+        let view = |mip, first, count, plane| [41, D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32,
+            mip, first, count, plane, 0, 0, 0, 0];
+        let single = [41, D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32, 1, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(covered(None, 3, 4), vec![0, 3, 6, 9]);
+        assert_eq!(covered(Some(&single), 3, 4), vec![1]);
+        assert_eq!(covered(Some(&view(2, 2, u32::MAX, 0)), 3, 4), vec![8, 11]);
+        assert_eq!(covered(Some(&view(0, 1, 2, 0)), 3, 4), vec![3, 6]);
+        for invalid in [view(3, 0, 1, 0), view(0, 4, 1, 0), view(0, 3, 2, 0),
+            view(0, 0, 0, 0), view(0, 0, 1, 1), view(0, u32::MAX, 2, 0)] {
+            assert!(covered(Some(&invalid), 3, 4).is_empty());
+        }
+        let buffer = [41, D3D12_UAV_DIMENSION_BUFFER.0 as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(covered(Some(&buffer), 3, 4).is_empty());
+        assert!(covered(None, u32::MAX, 2).is_empty());
+    }
 
     #[test]
     fn readback_preserves_cpu_stores_outside_written_texels() {

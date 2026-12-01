@@ -4455,11 +4455,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, desc), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
-            list.texture_written(*resource as This);
+            list.texture_written(*resource as This, desc.as_ref());
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
@@ -4709,6 +4709,88 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// Drive actual list recording, submission and copy-back from bound
+    /// UAV descriptions. The host contains stale data in the unbound
+    /// subresources; CPU stores there must survive the readback.
+    #[cfg(windows)]
+    #[test]
+    fn readback_preserves_unexposed_mips_and_array_slices() {
+        use super::{readable, View, ResourceType};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows_sys::Win32::System::Memory::*;
+        let host = crate::host::host().expect("D3D12 host required");
+        // A generated two-slice, three-mip 2D UAV, explicitly non-XOR tiled.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x3_0002, 41, 1, 0, 0x105, 4, 0];
+        let size = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: synthetic memory, retained for this process because
+        // the placed-resource registry retains its address.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            base.write_bytes(0x37, size);
+            let resource = crate::resource::texture_at(base as u64, &desc).expect("synthetic texture");
+            let copy = crate::resource::host_copy(resource).expect("host copy");
+            let (layout, at, len) = crate::resource::title_texture(resource).unwrap();
+            assert_eq!(at, base as usize);
+            assert_eq!((layout.desc.mips, layout.desc.depth), (3, 2));
+            assert!(layout.addressable());
+            let d = copy.texture.GetDesc();
+            let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 6];
+            let mut rows = [0u32; 6];
+            let mut total = 0;
+            host.device.GetCopyableFootprints(&d, 0, 6, 0, Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()), None, Some(&mut total));
+            for (f, &r) in footprints.iter().zip(&rows) {
+                total = total.max(f.Offset + u64::from(f.Footprint.RowPitch) * u64::from(r));
+            }
+            let (upload, data) = host.upload_buffer(total).expect("upload");
+            data.write_bytes(0, total as usize);
+            let list = host.new_list().unwrap();
+            crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            for (i, f) in footprints.iter().enumerate() {
+                let n = f.Footprint.RowPitch as usize * rows[i] as usize;
+                data.add(f.Offset as usize).write_bytes(0x11 + i as u8, n);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&copy.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                };
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.keep(&upload);
+            // Two different views and a duplicate binding, not the whole texture.
+            for (mip, slice) in [(1, 0), (2, 1), (1, 0)] {
+                let words = [41, D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32,
+                    mip, slice, 1, 0, 0, 0, 0, 0];
+                readable(&list, ResourceType::Uav, &View::Unordered(resource as usize, 0, Some(words)));
+            }
+            list.close();
+            // CPU stores after recording, including bytes not touched by either UAV.
+            base.write_bytes(0xa5, size);
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().expect("device remained live");
+            let mut expected = vec![0xa5; len];
+            for (mip, slice) in [(1, 0), (2, 1)] {
+                let m = layout.mips[mip as usize];
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let off = layout.offset(mip, x, y, slice).unwrap() as usize;
+                        expected[off..off+4].fill(0x11 + (slice*3 + mip) as u8);
+                    }
+                }
+            }
+            let actual = std::slice::from_raw_parts(base, len);
+            let wrong = actual.iter().zip(&expected).filter(|(a,b)| a != b).count();
+            assert_eq!(wrong, 0, "CPU stores in unexposed subresources or padding were overwritten");
+            eprintln!("selected UAV readback matched every allocation byte");
+        }
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
