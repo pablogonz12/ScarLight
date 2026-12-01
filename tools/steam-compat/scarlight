@@ -210,12 +210,12 @@ case "$verb" in
     ;;
 esac
 
-# The .18 provider-aware executable must never start without exactly one pair.
-# The application opens and validates the selected file. Other versions and
-# non-launch verbs retain their existing behavior.
+# This wrapper ships with a provider-aware executable and requires exactly one
+# configured local provider on launch, regardless of the package revision.
+# Non-launch verbs have already returned. The executable validates the file.
 BCPACK_ARGS=()
 BCPACK_DLL_NAME=
-if [ "$VERSION" = 11.14.18 ]; then
+configure_bcpack_provider() {
   TABLE_PATH="${SCARLIGHT_BCPACK_TABLES:-}"
   TABLE_HASH="${SCARLIGHT_BCPACK_BLAKE3:-}"
   DLL_PATH="${SCARLIGHT_BCPACK_DLL:-}"
@@ -225,13 +225,13 @@ if [ "$VERSION" = 11.14.18 ]; then
   elif [[ -n "$DLL_PATH$DLL_HASH" && -z "$TABLE_PATH$TABLE_HASH" ]]; then
     BCPACK_PATH="$DLL_PATH"; BCPACK_HASH="$DLL_HASH"; BCPACK_KIND=dll
   else
-    echo "scarlight: .18 requires an absolute local BCPack path and a 64-digit BLAKE3 digest for exactly one provider" >&2
+    echo "scarlight: this build requires an absolute local BCPack path and a 64-digit BLAKE3 digest for exactly one provider" >&2
     exit 1
   fi
   if [[ "$BCPACK_PATH" != /* || "$BCPACK_PATH" == *\\* ||
         "$BCPACK_PATH" == *:* || "$BCPACK_PATH" == *$'\n'* ||
         "$BCPACK_PATH" == *$'\r'* || ! "$BCPACK_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
-    echo "scarlight: .18 requires an absolute local BCPack path and a 64-digit BLAKE3 digest" >&2
+    echo "scarlight: this build requires an absolute local BCPack path and a 64-digit BLAKE3 digest" >&2
     exit 1
   fi
   if [ "$BCPACK_KIND" = tables ]; then
@@ -289,7 +289,8 @@ if [ "$VERSION" = 11.14.18 ]; then
       exit 1
     fi
   fi
-fi
+}
+configure_bcpack_provider
 
 GAME="${1:-}"
 shift || true

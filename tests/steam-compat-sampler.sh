@@ -18,6 +18,9 @@ time.sleep(4)
 PY
 chmod +x "$CT/GE-Proton11-14/files/bin/wine"
 export HOME="$T/home" STEAM_COMPAT_DATA_PATH="$T/data"
+# Mock Wine never reads this synthetic provider; exercise the same launch preflight.
+export SCARLIGHT_BCPACK_TABLES="$T/generated-provider-fixture"
+export SCARLIGHT_BCPACK_BLAKE3="$(printf 'a%.0s' {1..64})"
 bash "$CT/Scarlight/scarlight" --print > "$T/print" 2>&1
 grep -q '^proton=' "$T/print"
 bash "$CT/Scarlight/scarlight" run "$T/title.exe" > "$T/out" 2>&1 &
