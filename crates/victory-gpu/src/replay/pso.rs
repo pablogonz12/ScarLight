@@ -230,6 +230,38 @@ pub(super) unsafe fn stream(
     parts
 }
 
+/// Validate serialized descriptions before any capture-controlled data reaches
+/// the native pipeline API. Pointer-bearing state is reconstructed only from
+/// owned Root, Code and Layout parts, never from arbitrary Plain bytes.
+fn validate_parts(parts: &[Part]) -> Result<(), String> {
+    for part in parts {
+        match part {
+            Part::Plain { kind, data } => match holds(*kind) {
+                Some(Holds::Plain(size)) if data.0.len() == size => {}
+                Some(Holds::Plain(size)) => {
+                    return Err(format!(
+                        "pipeline subobject {kind} has {} bytes, expected {size}", data.0.len()
+                    ));
+                }
+                _ => return Err(format!("pipeline subobject {kind} is not pointer-free state")),
+            },
+            Part::Code { kind, .. } if !matches!(holds(*kind), Some(Holds::Code)) => {
+                return Err(format!("pipeline subobject {kind} is not shader bytecode"));
+            }
+            Part::Layout { elements } => {
+                if u32::try_from(elements.len()).is_err() {
+                    return Err("input layout has too many elements".into());
+                }
+                if elements.iter().any(|(name, _)| name.as_bytes().contains(&0)) {
+                    return Err("input layout semantic contains an embedded NUL".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A pipeline made again.
 pub(super) fn make(
     device: &ID3D12Device2,
@@ -237,6 +269,7 @@ pub(super) fn make(
     root: impl Fn(u32) -> Option<ID3D12RootSignature>,
     code: impl Fn(u32) -> Option<Vec<u8>>,
 ) -> Result<ID3D12PipelineState, String> {
+    validate_parts(parts)?;
     // Everything the stream points at, kept until the pipeline is made.
     let mut codes: Vec<Vec<u8>> = Vec::new();
     let mut names: Vec<CString> = Vec::new();
@@ -316,6 +349,43 @@ pub(super) fn make(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_capture_parts_require_known_pointer_free_exact_layouts() {
+        for kind in -1..=30 {
+            match holds(kind) {
+                Some(Holds::Plain(size)) => {
+                    assert!(validate_parts(&[Part::Plain { kind, data: Blob(vec![0; size]) }]).is_ok());
+                    for invalid in [0, size - 1, size + 1, size + 8] {
+                        assert!(validate_parts(&[Part::Plain { kind, data: Blob(vec![0; invalid]) }]).is_err(),
+                                "kind={kind} invalid size={invalid}");
+                    }
+                }
+                _ => {
+                    for size in [0, 4, 8, 16, 32] {
+                        assert!(validate_parts(&[Part::Plain { kind, data: Blob(vec![0; size]) }]).is_err(),
+                                "pointer-bearing or unknown kind={kind}");
+                    }
+                }
+            }
+        }
+        assert!(validate_parts(&[Part::Plain { kind: i32::MAX, data: Blob(vec![]) }]).is_err());
+    }
+
+    #[test]
+    fn code_capture_parts_cannot_inject_another_subobject_kind() {
+        for kind in -1..=30 {
+            assert_eq!(validate_parts(&[Part::Code { kind, blob: 1 }]).is_ok(),
+                       matches!(holds(kind), Some(Holds::Code)), "kind={kind}");
+        }
+        assert!(validate_parts(&[Part::Root { root: 0 }, Part::Code { kind: 6, blob: 1 }]).is_ok());
+    }
+
+    #[test]
+    fn layout_capture_parts_reject_embedded_nul_names() {
+        assert!(validate_parts(&[Part::Layout { elements: vec![("POSITION".into(), [0; 6])] }]).is_ok());
+        assert!(validate_parts(&[Part::Layout { elements: vec![("POSITION\0OTHER".into(), [0; 6])] }]).is_err());
+    }
 
     #[derive(Default)]
     struct Kept {
