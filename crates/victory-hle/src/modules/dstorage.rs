@@ -2182,7 +2182,7 @@ fn into_destination_inner(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(list, &mut pages, offset, len, &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -2202,7 +2202,8 @@ fn into_destination_inner(
 
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
-    pages: &[usize],
+    list: *const usize,
+    pages: &mut Vec<usize>,
     offset: usize,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
@@ -2229,6 +2230,11 @@ fn into_pages(
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
+        // A late mapping may replace an unknown page number. Keep the
+        // decoded bytes and the retry budget, but refresh the destination
+        // snapshot. Publish the same page list that successfully receives
+        // those bytes, so the caller does not unnecessarily decode again.
+        *pages = read_list(list, offset, len);
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
@@ -2627,6 +2633,41 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         void(queue, 0x40);
         assert!(outs[..2].iter().all(|out| out[..] == pattern(64)[8..24]));
+    }
+
+    #[test]
+    fn a_failed_physical_write_retries_the_current_page_list_without_decoding_again() {
+        use crate::modules::xmem;
+        let mut page = 0usize;
+        let mut count = 1;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut count, &mut page), 1);
+        assert_ne!(page, 0);
+        let mut window = xmem::page_window(&[page], 0, PAGE).expect("test page");
+        window.bytes().fill(0x6d);
+        drop(window);
+
+        let mut list = [0usize];
+        assert!(!xmem::pages_known(&list, 17, 64));
+        let at = list.as_mut_ptr();
+        let mut r = request(PAGE_DESTINATION, at.cast(), 64, std::ptr::null(), 0, 64);
+        r.page_offset = 17;
+        let expected = pattern(64);
+        let mut fills = 0;
+        let result = into_destination(&r, expected.len(), |out| {
+            fills += 1;
+            out.copy_from_slice(&expected);
+            // Model a late mapping after page_list has exhausted its wait.
+            // No other thread accesses this synthetic list.
+            unsafe { at.write_volatile(page) };
+            Ok(out.len())
+        });
+
+        assert_eq!(result, Ok(()), "retry must use the newly valid page");
+        assert_eq!(fills, 1, "retry must reuse the decoded bytes");
+        let mut window = xmem::page_window(&[page], 0, PAGE).expect("test page");
+        let bytes = window.bytes();
+        assert_eq!(&bytes[17..81], expected.as_slice());
+        assert!(bytes[..17].iter().chain(&bytes[81..]).all(|&b| b == 0x6d));
     }
 
     #[test]
