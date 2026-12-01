@@ -47,6 +47,12 @@ if [ -f "$HERE/scarlight.conf" ]; then . "$HERE/scarlight.conf"; fi
 BASE="$(sed -n '1{s/[[:space:]]*$//;p;}' "$HERE/BASE" 2>/dev/null || true)"
 [ -n "$BASE" ] || BASE=GE-Proton11-14
 VERSION="$(sed -n 's/^version=//p' "$HERE/VERSION" 2>/dev/null || true)"
+PACKAGE_COMMIT="$(sed -n 's/^commit=//p' "$HERE/VERSION" 2>/dev/null || true)"
+# This is package metadata, not an attestation of the installed executable.
+# Reject malformed labels rather than putting untrusted text in a run header.
+[[ "$PACKAGE_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]] || PACKAGE_COMMIT=unknown
+LOG_VERSION=$VERSION
+[[ "$LOG_VERSION" =~ ^[a-zA-Z0-9._+-]{1,80}$ ]] || LOG_VERSION=dev
 
 DATA="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/scarlight}"
 LOG="$DATA/scarlight.log"
@@ -306,7 +312,12 @@ configure_bcpack_provider
 GAME="${1:-}"
 shift || true
 
-RUN_HEADER="$(date +%T) ---- $verb build=$BUILD version=${VERSION:-dev} base=$BASE proton=$(basename "$PDIR") game=$GAME"
+# Keep the prefix understood by join-sampler.py. UTC date and process ID
+# distinguish runs across days or starts in the same second. Do not copy the
+# input path into the header (the local runtime log may still contain paths).
+RUN_MODE=runtime
+[ -z "${SCARLIGHT_DRY_RUN:-}" ] || RUN_MODE=bind
+RUN_HEADER="$(date +%T) ---- $verb build=$BUILD version=$LOG_VERSION package_commit=$PACKAGE_COMMIT mode=$RUN_MODE utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) session_pid=$$ base=$BASE proton=$(basename "$PDIR")"
 printf '%s\n' "$RUN_HEADER" >> "$LOG"
 if [ ! -x "$WINE" ]; then
   log "no Wine at $WINE; $BASE is the GE-Proton this release expects (set PROTON in scarlight.conf)"

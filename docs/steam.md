@@ -146,9 +146,14 @@ Everything goes to one file, in the game's own prefix:
 $STEAM_COMPAT_DATA_PATH/scarlight.log      # e.g. ~/.local/share/Steam/steamapps/compatdata/<appid>/scarlight.log
 ```
 
-The tool's own lines (verb, build, Proton, game, exit code) and the whole run's output are appended
+The tool's own lines (verb, build, version, package commit, UTC session time, bind/runtime mode, Proton, exit code) and the whole run's output are appended
 there; the Mesa shader cache sits beside it in `mesa_cache/`. For a bug report, the last ~50 lines of
 that file plus `vulkaninfo --summary` are what we need.
+
+The package commit is the label from the installed VERSION file, not a cryptographic
+attestation of the executable. Missing or malformed metadata is reported as unknown.
+The shared log/sampler header omits the input path; other local output may still contain
+private paths or content, so only share sanitized excerpts.
 
 `SCARLIGHT_DRY_RUN=1` runs the tool without `--execute`: it resolves and binds the title's imports and
 stops, without touching the GPU. That is the quickest way to check that a prefix, a Proton and the

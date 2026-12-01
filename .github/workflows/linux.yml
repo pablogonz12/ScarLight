@@ -55,7 +55,7 @@ jobs:
       # The launcher and the tooling are shell we ship; lint them where they run.
       - name: Shellcheck the shell under tools/
         run: |
-          mapfile -t scripts < <(git ls-files 'tools/*.sh' 'tools/**/*.sh' 'tools/scarlight-launcher/scarlight' 'tools/steam-compat/scarlight' 'tests/steam-compat-pick.sh')
+          mapfile -t scripts < <(git ls-files 'tools/*.sh' 'tools/**/*.sh' 'tools/scarlight-launcher/scarlight' 'tools/steam-compat/scarlight' 'tests/steam-compat-pick.sh' 'tests/steam-compat-log-identity.sh')
           printf 'shellcheck %s\n' "${scripts[*]}"
           shellcheck --version | head -2
           shellcheck -x -S warning "${scripts[@]}"
@@ -63,6 +63,8 @@ jobs:
       # on, against fake compatibilitytools.d folders (no Wine runs).
       - name: Steam tool Proton choice
         run: bash tests/steam-compat-pick.sh
+      - name: Steam tool package and run identity
+        run: bash tests/steam-compat-log-identity.sh
       - uses: actions/upload-artifact@v7
         with:
           name: victory-windows-x86_64
