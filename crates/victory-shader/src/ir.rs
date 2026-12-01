@@ -1476,7 +1476,12 @@ fn effects(
         }
         Fields::Sopp { .. } => match name {
             "s_cbranch_scc0" | "s_cbranch_scc1" => r.push(Reg::Scc),
-            "s_cbranch_vccz" | "s_cbranch_vccnz" => r.extend(mask(VCC)),
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                r.extend(mask(VCC));
+                // Analysis only: test the raw VCC bits, but prove whether
+                // they can be outside the current EXEC before splitting lanes.
+                r.extend(mask(EXEC));
+            }
             "s_cbranch_execz" | "s_cbranch_execnz" => r.extend(mask(EXEC)),
             "s_sendmsg" | "s_sendmsghalt" => r.push(Reg::S(M0)),
             "s_endpgm"

@@ -4848,6 +4848,19 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
+        if self.x.st.raw_vcc.contains(&b) {
+            // In contrast to EXEC-masked votes, an absent lane may hold the
+            // decisive raw VCC bit. Widen enclosing lane branches or refuse.
+            if !all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false)) {
+                need(b);
+                return Err(WHY);
+            }
+            // Exchange uses group barriers. Several independently branching
+            // console waves must never wait for each other at those barriers.
+            if self.exchange.is_some() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 64) {
+                return Err("a raw VCC branch exchanged across several console waves");
+            }
+        }
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but

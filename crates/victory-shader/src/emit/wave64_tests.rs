@@ -504,6 +504,60 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
     }
 }
 
+/// A raw VCC bit in a lane whose EXEC was cleared still decides VCCZ/NZ.
+/// Cover a native wave32 and a console wave64 split into two host waves.
+#[test]
+fn raw_vcc_branch_uses_inactive_lane_vote_on_card() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    for wave64 in [false, true] {
+        let threads = if wave64 { 64 } else { 32 };
+        for (opcode, nonzero) in [(0xBF86_0002, false), (0xBF87_0002, true)] {
+            let native = native_of(&[
+                0x7D84_0000, // v_cmp_eq_u32 vcc, s0, v0
+                0x7DA4_0001, // v_cmpx_eq_u32 exec, s1, v0
+                opcode,
+                0x7E0A_0281, // v_mov_b32 v5, 1
+                0xBF82_0001, // s_branch over the other arm
+                0x7E0A_0282, // v_mov_b32 v5, 2
+                0x38 << 26 | 0x1C << 18,
+                0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+            ], wave64, threads);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+            let (root, pso) = host.compute_pipeline(&shader).expect("raw VCC pipeline");
+            let mut cases = vec![(0, 1, true), (threads, 1, false), (1, 1, true)];
+            if wave64 {
+                // The voter and the lane that stores can be in opposite host waves.
+                cases.extend([(0, 33, true), (33, 1, true), (threads, 33, false)]);
+            }
+            for (voter, active, has_vcc) in cases {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    match (u.root, u.slot, u.dword) {
+                        (RootType::Constants, 0, 0) => ud[u.index as usize] = voter,
+                        (RootType::Constants, 0, 1) => ud[u.index as usize] = active,
+                        _ => {}
+                    }
+                }
+                let out = host.dispatch(&root, &pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                }).expect("raw VCC dispatch");
+                let expected = if has_vcc == nonzero { 2 } else { 1 };
+                assert_eq!(out[0][0], expected,
+                    "wave64={wave64} VCCNZ={nonzero} voter={voter} active={active}");
+            }
+        }
+    }
+    eprintln!("raw VCC readback: 18 dispatches matched");
+}
+
 #[test]
 fn a_wave_or_inside_a_lane_branch_needs_the_branch_wave_wide() {
     for (skip, name) in [(0xBF88_0000, "s_cbranch_execz"), (0xBF84_0000, "s_cbranch_scc0")] {

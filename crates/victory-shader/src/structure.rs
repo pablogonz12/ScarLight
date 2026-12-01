@@ -439,6 +439,9 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Raw VCC branches whose mask is not proven to be a subset of EXEC.
+    /// A lane elsewhere may still contribute: the whole wave must vote.
+    pub raw_vcc: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -550,6 +553,7 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    raw_vcc: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -644,6 +648,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            raw_vcc: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
             quad_sources,
@@ -715,7 +720,7 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                self.when[b] = Some(self.branch(b, last));
                 self.wave_any[b] = self.wave_kind(last);
             }
         }
@@ -890,6 +895,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            raw_vcc: self.raw_vcc,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -1376,7 +1382,7 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    fn branch(&mut self, block: usize, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => self.b.not(exec),
@@ -1386,11 +1392,18 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
+                // VCCZ/NZ test the raw mask, not VCC & EXEC. The usual
+                // compare under the current EXEC permits the lane shortcut.
+                // Otherwise a lane with EXEC clear can decide the branch
+                // for the entire wave; keep its vote and both guarded arms.
+                if !self.b.implies(vcc, exec) {
+                    self.wide.insert(block);
+                    self.raw_vcc.insert(block);
+                }
                 if n.ends_with("nz") {
-                    any
+                    vcc
                 } else {
-                    self.b.not(any)
+                    self.b.not(vcc)
                 }
             }
             n => {
@@ -1612,6 +1625,35 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+    }
+
+    #[test]
+    fn raw_vcc_branch_preserves_an_inactive_lanes_bit() {
+        for (opcode, any) in [(0xBF86_0002, false), (0xBF87_0002, true)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                    0x7DA4_0081, // v_cmpx_eq_u32 exec, 1, v0
+                    opcode,     // test raw VCC, not VCC & EXEC
+                    0x7E0A_0281, // v_mov_b32 v5, 1
+                    0xBF82_0001, // s_branch past the other arm
+                    0x7E0A_0282, // v_mov_b32 v5, 2
+                    0x7E0C_0305, // v_mov_b32 v6, v5
+                    S_ENDPGM,
+                ],
+                false,
+            );
+            let s = structure(&p).unwrap();
+            let b = p.blocks.iter().position(|b| b.insts.last().is_some_and(|i|
+                matches!(i.name(), "s_cbranch_vccz" | "s_cbranch_vccnz"))).unwrap();
+            let LaneExit::Branch { when, taken, not_taken } = s.exits[b] else { panic!("branch") };
+            assert_eq!(s.wave_any[b], Some(any));
+            assert!(s.wide.contains(&b), "the inactive lane's bit must choose for the wave");
+            let cmp = p.blocks[b].insts[0].write(Reg::S(VCC)).unwrap();
+            assert_eq!(s.bools.support(when), [Atom::Lane(cmp)]);
+            assert!(s.guards[taken][0].is_some());
+            assert!(s.guards[not_taken][0].is_some());
+        }
     }
 
     #[test]
