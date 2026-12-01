@@ -85,6 +85,102 @@ impl Swizzle {
     }
 }
 
+/// The GPU's pipe and packer counts (log2), from its address configuration
+/// (`GB_ADDR_CONFIG`): the addresses of the XOR modes depend on them, the
+/// others' do not. Pipe interleave is 256 bytes on every console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pipes {
+    pub pipes_log2: u32,
+    pub packers_log2: u32,
+}
+
+impl Pipes {
+    /// Xbox Series X: 32 pipes, 8 packers.
+    pub const SERIES_X: Pipes = Pipes {
+        pipes_log2: 5,
+        packers_log2: 3,
+    };
+    /// Xbox Series S: 8 pipes, 4 packers.
+    pub const SERIES_S: Pipes = Pipes {
+        pipes_log2: 3,
+        packers_log2: 2,
+    };
+}
+
+#[rustfmt::skip]
+mod patterns;
+
+#[cfg(test)]
+mod generate;
+
+/// A block's swizzle pattern (generated in `patterns.rs`): for each address
+/// bit inside the block, low to high, the element coordinate bits whose
+/// parity it takes ([`x`], [`y`] and [`z`] bits; 0 for the bytes inside an
+/// element). Coordinates above the block take part in the XOR modes.
+struct Pattern {
+    swizzle: Swizzle,
+    /// The 3D pattern of a thick block; else z is the array or depth slice.
+    thick: bool,
+    /// The configuration an XOR mode's pattern is for; `None` for the modes
+    /// without XOR, whose patterns hold for every one.
+    pipes: Option<Pipes>,
+    element_log2: u32,
+    bits: &'static [u64],
+}
+
+/// Coordinate bits of a pattern's address bit: x in bits 0-15, y 16-31, z
+/// 32-47.
+const fn x(bit: u32) -> u64 {
+    1 << bit
+}
+
+const fn y(bit: u32) -> u64 {
+    1 << (16 + bit)
+}
+
+const fn z(bit: u32) -> u64 {
+    1 << (32 + bit)
+}
+
+/// Bits of a coordinate: every extent is below 2^14 ([`MAX_EXTENT`]).
+const COORD_BITS: usize = 14;
+
+/// For each axis and coordinate bit, the address bits inside a block it
+/// flips: a pattern's address bits read the other way round.
+type Flips = [[u32; COORD_BITS]; 3];
+
+/// The pattern of a mode, if this module has it: all GFX10 modes but
+/// `4KB_R_X` (addrlib has no pattern for it), single-sampled.
+fn xor_flips(swizzle: Swizzle, thick: bool, element_log2: u32, pipes: Pipes) -> Option<&'static Flips> {
+    let index = patterns::PATTERNS.iter().position(|p| {
+        p.swizzle == swizzle && p.thick == thick
+            && p.element_log2 == element_log2 && p.pipes == Some(pipes)
+    })?;
+    static FLIPS: OnceLock<Vec<Flips>> = OnceLock::new();
+    let all = FLIPS.get_or_init(|| patterns::PATTERNS.iter().map(|p| {
+        let mut flips = [[0; COORD_BITS]; 3];
+        for (bit, &coords) in p.bits.iter().enumerate() {
+            for (axis, f) in flips.iter_mut().enumerate() {
+                let mask = (coords >> (16 * axis)) & 0xffff;
+                for (c, f) in f.iter_mut().enumerate() {
+                    if mask >> c & 1 != 0 { *f |= 1 << bit; }
+                }
+            }
+        }
+        flips
+    }).collect());
+    Some(&all[index])
+}
+
+/// The XOR of the address bits a coordinate's set bits flip.
+fn flip(flips: &[u32; COORD_BITS], c: u32) -> u32 {
+    flips
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| c >> bit & 1 != 0)
+        .fold(0, |acc, (_, &f)| acc ^ f)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dimension {
     Tex1d,
@@ -179,6 +275,11 @@ pub struct Layout {
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
+    /// Address configuration and base swizzle for the XOR modes.
+    pub pipes: Pipes,
+    pub pipe_bank_xor: u32,
+    xor_flips: Option<&'static Flips>,
+    xor: u32,
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -279,7 +380,13 @@ const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4],
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
 
 impl Layout {
+    /// Default console configuration, with base swizzle zero.
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        Self::for_gpu(desc, Pipes::SERIES_X, 0)
+    }
+
+    /// Explicit pipe configuration and base pipe/bank swizzle.
+    pub fn for_gpu(desc: &Desc, pipes: Pipes, pipe_bank_xor: u32) -> Result<Layout, Error> {
         let d = *desc;
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
@@ -300,15 +407,15 @@ impl Layout {
             return Err(Error::Invalid);
         }
         if block_log2 == 0 {
-            Ok(Layout::linear(d))
+            Ok(Layout::linear(d, pipes))
         } else {
-            Ok(Layout::tiled(d, block_log2))
+            Ok(Layout::tiled(d, block_log2, pipes, pipe_bank_xor))
         }
     }
 
     /// `HwlComputeSurfaceInfoLinear`: rows aligned to 256 bytes, mips packed
     /// smallest first, a 3D texture's depth slices each hold the chain.
-    fn linear(d: Desc) -> Layout {
+    fn linear(d: Desc, pipes: Pipes) -> Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
@@ -341,10 +448,14 @@ impl Layout {
             first_tail_mip: d.mips,
             mips,
             pattern: &EMPTY_PATTERN,
+            pipes,
+            pipe_bank_xor: 0,
+            xor_flips: None,
+            xor: 0,
         }
     }
 
-    fn tiled(d: Desc, block_log2: u32) -> Layout {
+    fn tiled(d: Desc, block_log2: u32, pipes: Pipes, pipe_bank_xor: u32) -> Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
@@ -512,6 +623,21 @@ impl Layout {
         } else {
             &EMPTY_PATTERN
         };
+        // Restore the previous Mesa-derived equation only for supported
+        // single-sampled XOR modes and known pipe configurations.
+        let xor_flips = if d.swizzle.xor() && d.samples == 1 && xor_addressing() {
+            xor_flips(d.swizzle, thick, element_log2, pipes)
+        } else {
+            None
+        };
+        let xor = if xor_flips.is_some() {
+            let p = pipes.pipes_log2;
+            let banks = block_log2.saturating_sub(8 + p + 2).min(4);
+            let mask = ((1 << p) - 1) | (((1 << banks) - 1) << (p + 2));
+            ((pipe_bank_xor & mask) << 8) & ((1 << block_log2) - 1)
+        } else {
+            0
+        };
         Layout {
             desc: d,
             block,
@@ -523,18 +649,18 @@ impl Layout {
             first_tail_mip,
             mips,
             pattern,
+            pipes,
+            pipe_bank_xor: if d.swizzle.xor() { pipe_bank_xor } else { 0 },
+            xor_flips,
+            xor,
         }
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
-    /// linear and the modes without pipe or bank XOR, single-sampled.
-    ///
-    /// shortcut: no addressing for the XOR modes (`_X`, `_T`) and MSAA;
-    /// they need the GPU's pipe and bank configuration (Series X and S
-    /// differ). Titles use them for render targets and depth, which the
-    /// host renders; add them when a title copies into or out of one.
+    /// linear and supported single-sampled GFX10 swizzles, including XOR
+    /// with a known pipe configuration. MSAA and 4KB_R_X remain unsupported.
     pub fn addressable(&self) -> bool {
-        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
+        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.xor_flips.is_some()
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
@@ -570,7 +696,28 @@ impl Layout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
+        if let Some(f) = self.xor_flips {
+            let (row, xor) = self.xor_row(m, y, z, f);
+            return Ok(base + row + (self.xor_column(m, x, f) ^ u64::from(xor)));
+        }
         Ok(base + self.row(m, y, z) + self.column(m, x))
+    }
+
+    // Whole block indices are added; the low address bits from each
+    // coordinate are XORed, including coordinates above the block size.
+    // Keep the existing slice/slab placement and previous base-swizzle
+    // convention (the inner depth coordinate is passed here).
+    fn xor_row(&self, m: &Mip, y: u32, z: u32, f: &Flips) -> (u64, u32) {
+        let [bw, bh, _] = self.block;
+        let y = y + m.tail.map_or(0, |t| t.y);
+        let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
+        (blocks << self.alignment.trailing_zeros(), flip(&f[1], y) ^ flip(&f[2], z) ^ self.xor)
+    }
+
+    fn xor_column(&self, m: &Mip, x: u32, f: &Flips) -> u64 {
+        let x = x + m.tail.map_or(0, |t| t.x);
+        (u64::from(x / self.block[0]) << self.alignment.trailing_zeros())
+            | u64::from(flip(&f[0], x))
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -725,6 +872,39 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        if let Some(f) = self.xor_flips {
+            // Unlike the non-XOR path, the row changes the low address bits.
+            // Cache columns once, and coalesce only consecutive addresses
+            // in this particular row; the recorded ranges follow the bytes.
+            let columns: Vec<_> = (0..m.width).map(|x| self.xor_column(m, x, f) as usize).collect();
+            for z in 0..depth {
+                let (s, inner) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let (row, xor) = self.xor_row(m, y, inner, f);
+                    let tiled_row = (base + row) as usize;
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let mut start = 0;
+                    let mut offset = columns[0] ^ xor as usize;
+                    for (i, &col) in columns.iter().enumerate().skip(1) {
+                        let next = col ^ xor as usize;
+                        if next != offset + (i - start) * n {
+                            let at = tiled_row + offset;
+                            let len = (i - start) * n;
+                            copy_run::<DETILE>(src, dst, at, linear_row + start * n, len);
+                            if TRACK_WRITES { written.push(at..at + len); }
+                            start = i;
+                            offset = next;
+                        }
+                    }
+                    let at = tiled_row + offset;
+                    let len = (columns.len() - start) * n;
+                    copy_run::<DETILE>(src, dst, at, linear_row + start * n, len);
+                    if TRACK_WRITES { written.push(at..at + len); }
+                }
+            }
+            return Ok(());
+        }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
@@ -787,6 +967,12 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+/// Preserve the previous diagnostic fallback for unsupported/incorrect XOR layouts.
+fn xor_addressing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_XOR").is_none_or(|v| v != "0"))
 }
 
 fn copy_run<const DETILE: bool>(
@@ -911,6 +1097,10 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
+        Self::for_gpu(desc, Pipes::SERIES_X, 0)
+    }
+
+    pub fn for_gpu(desc: &TextureDesc, pipes: Pipes, pipe_bank_xor: u32) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
         let depth3d = if desc.dimension == Dimension::Tex3d {
             desc.depth_or_array
@@ -935,10 +1125,10 @@ impl Texture {
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new(&plane(f.bytes))?,
+            layout: Layout::for_gpu(&plane(f.bytes), pipes, pipe_bank_xor)?,
         }];
         if f.stencil {
-            let layout = Layout::new(&plane(1))?;
+            let layout = Layout::for_gpu(&plane(1), pipes, pipe_bank_xor)?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,
@@ -992,6 +1182,8 @@ mod tests {
             })
             .unwrap();
             assert_eq!(tiled.size, single.size * u64::from(samples));
+            assert!(!tiled.addressable());
+            assert_eq!(tiled.offset(0, 0, 0, 0), Err(Error::Unsupported));
         }
     }
 
@@ -1104,6 +1296,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn xor_default_address_and_written_ranges_regression() {
+        let l = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_S_X)).unwrap();
+        assert!(l.addressable(), "previously supported XOR mode must remain addressable");
+        // From the Series X RB+ pattern: x7 contributes bit 8 as well
+        // as selecting the next block; y7 contributes bit 9.
+        assert_eq!(l.offset(0, 128, 0, 0), Ok(65536 + 256));
+        assert_eq!(l.offset(0, 0, 128, 0), Ok(131072 + 512));
+        assert_eq!(l.offset(0, 64, 0, 0), Ok((1 << 15) | (1 << 10)));
+        let row = 256 * 4 + 13;
+        let plane = row * 256;
+        let linear: Vec<_> = (0..plane).map(|i| (i * 17 + i / 257) as u8).collect();
+        let mut tiled = vec![0xa5; l.size as usize];
+        let mut ranges = Vec::new();
+        l.tile_with_written_ranges(&mut tiled, 0, 0, &linear, row, plane, &mut ranges).unwrap();
+        let at = 65536 + 256;
+        assert_eq!(&tiled[at..at + 4], &linear[128 * 4..128 * 4 + 4]);
+        let mut back = vec![0xa5; plane];
+        l.detile(&tiled, 0, 0, &mut back, row, plane).unwrap();
+        for y in 0..256 {
+            assert_eq!(&back[y*row..y*row+1024], &linear[y*row..y*row+1024]);
+            assert!(back[y*row+1024..(y+1)*row].iter().all(|&b| b == 0xa5));
+        }
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), 256*256*4);
+    }
+
+    /// Compare the optimized copy and address path with the original
+    /// generated address-bit equations, directly evaluating their parity
+    /// rather than using the per-coordinate flip cache.
+    #[test]
+    fn xor_layouts_match_equations_and_preserve_unwritten_bytes() {
+        let mut checked = 0;
+        for p in patterns::PATTERNS.iter().filter(|p| p.pipes.is_some()) {
+            let pipes = p.pipes.unwrap();
+            let n = 1usize << p.element_log2;
+            for base_xor in [0, 0x15] {
+                for block in [1, 4] {
+                    let d = Desc {
+                        dimension: if p.thick { Dimension::Tex3d } else { Dimension::Tex2d },
+                        width: 137,
+                        height: 71,
+                        depth: if p.thick { 5 } else { 2 },
+                        mips: 7,
+                        element_bytes: n as u32,
+                        block,
+                        samples: 1,
+                        swizzle: p.swizzle,
+                    };
+                    let l = Layout::for_gpu(&d, pipes, base_xor).unwrap();
+                    assert!(l.addressable(), "{d:?} {pipes:?}");
+                    assert_eq!(l.thick, p.thick);
+                    let bl = l.alignment.trailing_zeros();
+                    let pipe_bits = pipes.pipes_log2;
+                    let banks = bl.saturating_sub(8 + pipe_bits + 2).min(4);
+                    let mask = ((1 << pipe_bits) - 1) | (((1 << banks) - 1) << (pipe_bits + 2));
+                    let base_swizzle = ((base_xor & mask) << 8) & ((1 << bl) - 1);
+                    let mut tiled = vec![0xa5; l.size as usize];
+                    let mut expected = tiled.clone();
+                    let mut seen = vec![false; tiled.len()];
+                    for slice in 0..if p.thick { 1 } else { d.depth } {
+                        for (mip, m) in l.mips.iter().enumerate() {
+                            let row = m.width as usize * n + 13;
+                            let plane = row * m.height as usize + 7;
+                            let linear: Vec<_> = (0..plane*m.depth as usize)
+                                .map(|i| (i * 19 + i / 251 + mip * 13 + slice as usize) as u8).collect();
+                            let mut ranges = Vec::new();
+                            l.tile_with_written_ranges(&mut tiled, mip as u32, slice, &linear, row, plane, &mut ranges).unwrap();
+                            let mut expected_ranges = vec![false; tiled.len()];
+                            for z in 0..m.depth {
+                                for y in 0..m.height {
+                                    for x in 0..m.width {
+                                        let (slab, inner) = if p.thick {
+                                            (z / l.block[2], z % l.block[2])
+                                        } else {
+                                            (slice, 0)
+                                        };
+                                        let tx = x + m.tail.map_or(0, |t| t.x);
+                                        let ty = y + m.tail.map_or(0, |t| t.y);
+                                        let coords = u64::from(tx) | (u64::from(ty) << 16) | (u64::from(inner) << 32);
+                                        let bits = p.bits.iter().enumerate().fold(0u32, |a, (bit, &c)| {
+                                            a | (((coords & c).count_ones() & 1) << bit)
+                                        });
+                                        let blocks = u64::from(ty / l.block[1]) * u64::from(m.pitch / l.block[0])
+                                            + u64::from(tx / l.block[0]);
+                                        let at = (u64::from(slab) * l.slice_size + m.offset
+                                            + blocks * l.alignment + u64::from(bits ^ base_swizzle)) as usize;
+                                        assert_eq!(l.offset(mip as u32, x, y, slice + z), Ok(at as u64));
+                                        assert!(at + n <= seen.len(), "{d:?} {pipes:?} mip {mip}");
+                                        assert!(seen[at..at+n].iter().all(|&v| !v), "overlap {d:?} {pipes:?} mip {mip}");
+                                        seen[at..at+n].fill(true);
+                                        expected_ranges[at..at+n].fill(true);
+                                        let from = z as usize * plane + y as usize * row + x as usize * n;
+                                        expected[at..at+n].copy_from_slice(&linear[from..from+n]);
+                                    }
+                                }
+                            }
+                            let mut reported = vec![false; tiled.len()];
+                            for range in ranges {
+                                assert!(reported[range.clone()].iter().all(|&v| !v));
+                                reported[range].fill(true);
+                            }
+                            assert_eq!(reported, expected_ranges);
+                            assert_eq!(tiled, expected, "{d:?} {pipes:?} mip {mip}");
+                            let mut back = vec![0xa5; linear.len()];
+                            l.detile(&tiled, mip as u32, slice, &mut back, row, plane).unwrap();
+                            let mut expected_linear = vec![0xa5; linear.len()];
+                            for z in 0..m.depth as usize {
+                                for y in 0..m.height as usize {
+                                    let at = z * plane + y * row;
+                                    let bytes = m.width as usize * n;
+                                    expected_linear[at..at+bytes].copy_from_slice(&linear[at..at+bytes]);
+                                }
+                            }
+                            assert_eq!(back, expected_linear);
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 480);
+    }
+
+    #[test]
+    fn unsupported_xor_configurations_still_reject_addressing() {
+        let d = desc(64, 64, 1, 4, Swizzle::SW_4KB_R_X);
+        let l = Layout::new(&d).unwrap();
+        assert!(!l.addressable());
+        assert_eq!(l.offset(0, 0, 0, 0), Err(Error::Unsupported));
+        let l = Layout::for_gpu(&Desc { swizzle: Swizzle::SW_64KB_S_X, ..d },
+            Pipes { pipes_log2: 99, packers_log2: 99 }, u32::MAX).unwrap();
+        assert!(!l.addressable());
+        assert_eq!(l.offset(0, 0, 0, 0), Err(Error::Unsupported));
+        let mut tiled = vec![0xa5; l.size as usize];
+        let mut ranges = Vec::new();
+        assert_eq!(l.tile_with_written_ranges(&mut tiled, 0, 0, &[0; 4], 4, 4, &mut ranges), Err(Error::Unsupported));
+        assert!(tiled.iter().all(|&b| b == 0xa5));
+        assert!(ranges.is_empty());
     }
 
     #[test]
@@ -1455,7 +1787,11 @@ mod tests {
         assert_eq!(t.planes[0].layout.size, 1920 * 1152 * 4);
         assert_eq!(t.planes[1].offset, t.planes[0].layout.size);
         assert_eq!(t.planes[1].layout.size, 2048 * 1280);
-        assert!(!t.planes[0].layout.addressable());
+        for plane in &t.planes {
+            assert!(plane.layout.addressable());
+            let n = u64::from(plane.layout.desc.element_bytes);
+            assert!(plane.layout.offset(0, 1919, 1079, 0).unwrap() + n <= plane.layout.size);
+        }
     }
 
     #[test]

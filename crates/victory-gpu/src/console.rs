@@ -26,6 +26,14 @@ impl Console {
         }
     }
 
+    /// Pipe configuration for the guest's texture address equations.
+    pub const fn pipes(self) -> victory_formats::texture::Pipes {
+        match self {
+            Console::SeriesX => victory_formats::texture::Pipes::SERIES_X,
+            Console::SeriesS => victory_formats::texture::Pipes::SERIES_S,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Console::SeriesX => "Xbox Series X",

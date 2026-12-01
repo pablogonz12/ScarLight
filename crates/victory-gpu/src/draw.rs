@@ -4716,12 +4716,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn readback_preserves_unexposed_mips_and_array_slices() {
+        check_uav_readback(0x105);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn xor_readback_preserves_unexposed_mips_and_array_slices() {
+        check_uav_readback(0x119); // SW_64KB_S_X
+    }
+
+    #[cfg(windows)]
+    fn check_uav_readback(swizzle: u32) {
         use super::{readable, View, ResourceType};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows_sys::Win32::System::Memory::*;
         let host = crate::host::host().expect("D3D12 host required");
-        // A generated two-slice, three-mip 2D UAV, explicitly non-XOR tiled.
-        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x3_0002, 41, 1, 0, 0x105, 4, 0];
+        // A generated two-slice, three-mip 2D UAV.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x3_0002, 41, 1, 0, swizzle, 4, 0];
+        let pixel = |index: usize, x: u32, y: u32| -> [u8; 4] {
+            (0x3f00_0000u32 | (((index as u32 + 1) << 17) ^ (y << 9) ^ (x * 7))).to_le_bytes()
+        };
         let size = crate::resource::placed_bytes(&desc).unwrap() as usize;
         // SAFETY: synthetic memory, retained for this process because
         // the placed-resource registry retains its address.
@@ -4749,8 +4763,14 @@ mod tests {
             let list = host.new_list().unwrap();
             crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
             for (i, f) in footprints.iter().enumerate() {
-                let n = f.Footprint.RowPitch as usize * rows[i] as usize;
-                data.add(f.Offset as usize).write_bytes(0x11 + i as u8, n);
+                // Finite, nonuniform R32_FLOAT bits make an incorrect
+                // spatial address fail too, not just a missing subresource.
+                for y in 0..rows[i] {
+                    for x in 0..f.Footprint.Width {
+                        let at = f.Offset as usize + y as usize * f.Footprint.RowPitch as usize + x as usize * 4;
+                        std::ptr::copy_nonoverlapping(pixel(i, x, y).as_ptr(), data.add(at), 4);
+                    }
+                }
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&upload),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -4781,14 +4801,14 @@ mod tests {
                 for y in 0..m.height {
                     for x in 0..m.width {
                         let off = layout.offset(mip, x, y, slice).unwrap() as usize;
-                        expected[off..off+4].fill(0x11 + (slice*3 + mip) as u8);
+                        expected[off..off+4].copy_from_slice(&pixel((slice*3 + mip) as usize, x, y));
                     }
                 }
             }
             let actual = std::slice::from_raw_parts(base, len);
             let wrong = actual.iter().zip(&expected).filter(|(a,b)| a != b).count();
             assert_eq!(wrong, 0, "CPU stores in unexposed subresources or padding were overwritten");
-            eprintln!("selected UAV readback matched every allocation byte");
+            eprintln!("selected UAV readback matched every allocation byte, layout {swizzle:#x}");
         }
     }
 
