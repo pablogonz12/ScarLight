@@ -406,9 +406,17 @@ mod tests {
         // exactly at this thread's stack upper limit; raw VirtualProtect +
         // vectored handling shows a guard there can clear without delivery.
         // The leading page separates the tested pages from that boundary.
-        // SAFETY: fresh pages of our own, freed by the fixture.
-        let allocation = unsafe { VirtualAlloc(std::ptr::null(), 5 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(allocation, 0);
+        // Request an aligned address in the modeled 40-bit address space.
+        // A null address lets native Windows choose a higher address. An
+        // occupied hint fails allocation rather than replacing existing memory.
+        let allocation = (0..64usize).find_map(|slot| {
+            let hint = 0x20_0000_0000usize + slot * 0x1_0000;
+            // SAFETY: reserve and commit fresh pages, freed by the fixture.
+            let at = unsafe {
+                VirtualAlloc(hint as _, 5 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            } as usize;
+            (at != 0).then_some(at)
+        }).expect("free aligned fixture address inside the census range");
         let mut fixture = Fixture { allocation, handler: std::ptr::null_mut() };
         let base = allocation + PAGE;
         assert!(base / PAGE + 4 <= PAGES, "fixture must lie inside the census range");

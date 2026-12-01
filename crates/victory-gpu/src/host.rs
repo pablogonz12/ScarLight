@@ -1588,6 +1588,26 @@ mod tests {
 
     #[test]
     fn mapped_resident_thread_stress() {
+        // Mapping epochs, the retained queue and counters are process-wide.
+        // Exercise the actual concurrent mapping path in a clean process for
+        // each mode; a suite may have used mapped() before this test starts.
+        if std::env::var_os("VICTORY_TEST_MAPPED_CHILD").is_none() {
+            for shared in ["1", "0"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "host::tests::mapped_resident_thread_stress", "--nocapture"])
+                    .env("VICTORY_TEST_MAPPED_CHILD", "1")
+                    .env("VICTORY_MAPPED_SHARED", shared)
+                    .env("VICTORY_WAIT_RESIDENT", "1")
+                    .output()
+                    .expect("run isolated mapping stress fixture");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success() && stdout.contains("1 passed; 0 failed"),
+                        "mapping stress mode {shared}: {}\n{stdout}\n{stderr}", out.status);
+                println!("{stdout}");
+            }
+            return;
+        }
         use super::*;
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 8;
