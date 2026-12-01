@@ -760,8 +760,16 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    for part in &RETIRED {
+    bury_completed(&RETIRED, finished, bury_lag());
+}
+
+fn bury_completed(parts: &[Mutex<std::collections::VecDeque<(u64, Retired)>>], finished: u64, lag: u64) {
+    // Before the full lag has elapsed there is no eligible serial, not
+    // even serial zero. A cutoff of zero is valid only at completion == lag.
+    let Some(finished) = finished.checked_sub(lag) else {
+        return;
+    };
+    for part in parts {
         bury_shard(part, finished);
     }
 }
@@ -911,7 +919,7 @@ mod retirement_lag_tests {
     }
     fn complete(shard: &Shard, finished: &AtomicU64, serial: u64) {
         finished.store(serial, Ordering::Release);
-        bury_shard(shard, serial.saturating_sub(16));
+        bury_completed(std::slice::from_ref(shard), serial, 16);
     }
     fn events(events: &Mutex<Vec<(usize, bool)>>) -> Vec<(usize, bool)> {
         events.lock().unwrap().clone()
@@ -1022,6 +1030,49 @@ mod retirement_lag_tests {
         let cutoff = finished.load(Ordering::Acquire) - 64;
         let n = pending.iter().take_while(|(serial, _)| *serial <= cutoff).count();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn serial_zero_drain_waits_for_full_lag() {
+        for lag in [1, 16, 64] {
+            let shard = Arc::new(Mutex::new(VecDeque::new()));
+            let finished = AtomicU64::new(0);
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            for serial in [0, 1] {
+                let object = Lifetime { id: serial as usize, shard: shard.clone(), events: drops.clone() };
+                assert!(enqueue_retirement(shard.lock().unwrap(), &finished, serial, lag, object, |value| {
+                    Retired::Any(Box::new(value))
+                }).is_ok());
+            }
+            let complete = |serial| {
+                finished.store(serial, Ordering::Release);
+                bury_completed(std::slice::from_ref(shard.as_ref()), serial, lag);
+            };
+            for serial in 0..lag {
+                complete(serial);
+                assert!(events(&drops).is_empty(), "serial zero dropped at completion {serial} with lag {lag}");
+                assert_eq!(shard.lock().unwrap().len(), 2);
+            }
+            complete(lag);
+            assert_eq!(events(&drops), [(0, true)]);
+            assert_eq!(shard.lock().unwrap().len(), 1);
+            complete(lag + 1);
+            assert_eq!(events(&drops), [(0, true), (1, true)]);
+            assert!(shard.lock().unwrap().is_empty());
+        }
+
+        // Zero lag must still drain at the exact completed serial.
+        let shard = Arc::new(Mutex::new(VecDeque::new()));
+        let finished = AtomicU64::new(0);
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let object = Lifetime { id: 1, shard: shard.clone(), events: drops.clone() };
+        assert!(enqueue_retirement(shard.lock().unwrap(), &finished, 1, 0, object, |value| {
+            Retired::Any(Box::new(value))
+        }).is_ok());
+        bury_completed(std::slice::from_ref(shard.as_ref()), 0, 0);
+        assert!(events(&drops).is_empty());
+        bury_completed(std::slice::from_ref(shard.as_ref()), 1, 0);
+        assert_eq!(events(&drops), [(1, true)]);
     }
 
     #[test]
