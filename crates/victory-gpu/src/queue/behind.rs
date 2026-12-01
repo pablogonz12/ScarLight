@@ -451,8 +451,8 @@ enum Job {
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
+    /// begin in the order. A queue signal always ends a joined submission.
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>),
     /// A signal of the queue's.
     Signal(crate::fence::FenceRef, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -472,6 +472,63 @@ enum Ask {
     Wait(crate::fence::FenceRef, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
+}
+
+impl Job {
+    fn take_along_with_limits(&mut self, next: Job, (most, most_lists): (usize, usize)) -> Result<bool, Job> {
+        if most < 2 {
+            return Err(next);
+        }
+        // Join only across waits we already know are met. Queue signals
+        // must be processed at their original completion boundary.
+        let (count, lists) = match self {
+            Job::Run(_, lists, order) => (1, (&*lists, &*order)),
+            Job::Joined(_, lists, order, parts) => (1 + parts.len(), (&*lists, &*order)),
+            _ => return Err(next),
+        };
+        let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        match &next {
+            Job::Value(wait) => {
+                let met = wait.met()
+                    || crate::host::late_met_known(wait) == Some(true)
+                    || hosts().any(|list| crate::host::will_meet(list, wait));
+                if !met {
+                    return Err(next);
+                }
+            }
+            Job::Wait(fence, value) => {
+                if crate::fence::completed(fence.this()) < *value {
+                    return Err(next);
+                }
+            }
+            Job::Signal(..) => return Err(next),
+            Job::Run(_, more, order) => {
+                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
+                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                    return Err(next);
+                }
+            }
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+        }
+        let taken = std::mem::replace(self, Job::Run(0, Vec::new(), Vec::new()));
+        let (queue, mut lists, mut order, mut parts) = match taken {
+            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new()),
+            Job::Joined(queue, lists, order, parts) => (queue, lists, order, parts),
+            other => {
+                *self = other;
+                return Err(next);
+            }
+        };
+        let run = matches!(next, Job::Run(..));
+        if let Job::Run(_, more, then) = next {
+            parts.push(order.len());
+            order.extend(then.into_iter().map(|i| i + lists.len()));
+            lists.extend(more);
+            STATS[JOINED].fetch_add(1, Relaxed);
+        }
+        *self = Job::Joined(queue, lists, order, parts);
+        Ok(run)
+    }
 }
 
 impl Work for Job {
@@ -552,63 +609,7 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
-        let (most, most_lists) = crate::host::joins();
-        if most < 2 {
-            return Err(next);
-        }
-        // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
-            _ => return Err(next),
-        };
-        let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
-        match &next {
-            Job::Value(wait) => {
-                let met = wait.met()
-                    || crate::host::late_met_known(wait) == Some(true)
-                    || hosts().any(|list| crate::host::will_meet(list, wait));
-                if !met {
-                    return Err(next);
-                }
-            }
-            Job::Wait(fence, value) => {
-                if crate::fence::completed(fence.this()) < *value
-                    && !signals.iter().any(|(f, v)| f.this() == fence.this() && *v >= *value) {
-                    return Err(next);
-                }
-            }
-            Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
-                    return Err(next);
-                }
-            }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
-        }
-        let taken = std::mem::replace(self, Job::Run(0, Vec::new(), Vec::new()));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
-            other => {
-                *self = other;
-                return Err(next);
-            }
-        };
-        let run = matches!(next, Job::Run(..));
-        match next {
-            Job::Run(_, more, then) => {
-                parts.push(order.len());
-                order.extend(then.into_iter().map(|i| i + lists.len()));
-                lists.extend(more);
-                STATS[JOINED].fetch_add(1, Relaxed);
-            }
-            Job::Signal(fence, value) => signals.push((fence, value)),
-            _ => {}
-        }
-        *self = Job::Joined(queue, lists, order, parts, signals);
-        Ok(run)
+        self.take_along_with_limits(next, crate::host::joins())
     }
 
     fn go(self, forced: bool) {
@@ -640,7 +641,7 @@ impl Work for Job {
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -652,11 +653,6 @@ impl Work for Job {
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
-                for (fence, value) in signals {
-                    if !crate::host::late_signal(fence.this() as usize, value) {
-                        crate::fence::set(fence.this(), value);
-                    }
-                }
             }
             Job::Signal(fence, value) => {
                 if !crate::host::late_signal(fence.this() as usize, value) {
@@ -964,8 +960,8 @@ mod tests {
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
         Present(&'static str, Log),
-        /// Takes others of its kind, waits that are met, and signals along.
-        Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// Takes others of its kind and waits that are met, never signals.
+        Group(Vec<&'static str>, Log),
     }
 
     impl Work for T {
@@ -986,7 +982,7 @@ mod tests {
             matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
-            let T::Group(names, _, signals) = self else {
+            let T::Group(names, _) = self else {
                 return Err(next);
             };
             match next {
@@ -994,11 +990,7 @@ mod tests {
                     names.extend(more);
                     Ok(true)
                 }
-                T::Wait(f, v) if crate::fence::completed(f as This) >= v || signals.contains(&(f, v)) => Ok(false),
-                T::Signal(f, v, _) => {
-                    signals.push((f, v));
-                    Ok(false)
-                }
+                T::Wait(f, v) if crate::fence::completed(f as This) >= v => Ok(false),
                 other => Err(other),
             }
         }
@@ -1021,11 +1013,8 @@ mod tests {
                     log.lock().unwrap().push(format!("signal {value}"));
                     crate::fence::set(fence as This, value);
                 }
-                T::Group(names, log, signals) => {
+                T::Group(names, log) => {
                     log.lock().unwrap().push(names.join("+"));
-                    for (fence, value) in signals {
-                        crate::fence::set(fence as This, value);
-                    }
                 }
             }
         }
@@ -1084,7 +1073,7 @@ mod tests {
         look(&lane);
         assert_eq!(MARKS.take(), [("c".to_string(), 7), ("d".to_string(), 9)]);
         // Taken along: a met wait between two parts raises them both.
-        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        let part = |name| T::Group(vec![name], log.clone());
         NOW.set(10);
         LATER.set(12);
         lane.push(3, [part("x"), T::Wait(f, 1), part("y")]);
@@ -1095,6 +1084,29 @@ mod tests {
         look(&lane);
         assert!(MARKS.take().is_empty());
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    // Exercise production join admission with explicit limits so the
+    // regression does not depend on process-global environment switches.
+    #[test]
+    fn production_join_keeps_queue_signal_at_its_submission_boundary() {
+        let f = fence() as This;
+        let signal = Job::Signal(crate::fence::FenceRef::new(f), 7);
+        let waiting = Job::Wait(crate::fence::FenceRef::new(f), 7);
+        let done = Job::Wait(crate::fence::FenceRef::new(f), 0);
+        let release: extern "system" fn(This) -> u32 = crate::object::slot(f, 2 * std::mem::size_of::<usize>());
+        release(f);
+        let run = || Job::Run(1, Vec::new(), Vec::new());
+        let limits = (8, 48);
+        let mut a = run();
+        assert!(matches!(a.take_along_with_limits(done, limits), Ok(false)));
+        assert!(matches!(a.take_along_with_limits(run(), limits), Ok(true)),
+            "adjacent submissions without a signal must still join");
+        assert!(matches!(a.take_along_with_limits(waiting, limits), Err(Job::Wait(..))),
+            "an unmet fence must hold the following work");
+        let boundary = a.take_along_with_limits(signal, limits);
+        assert!(matches!(boundary, Err(Job::Signal(_, 7))),
+            "a queue signal must stay outside the joined submissions");
     }
 
     fn fence() -> usize {
@@ -1141,7 +1153,7 @@ mod tests {
         let lane = Lane::new();
         let log: Log = Default::default();
         let f = fence();
-        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        let part = |name| T::Group(vec![name], log.clone());
         lane.push(1, [part("a"), T::Wait(f, 0), part("b")]);
         lane.push(2, [part("other queue"), T::Wait(f, 1), part("behind a's signal")]);
         lane.push(1, [T::Signal(f, 1, log.clone()), T::Wait(f, 1), part("c"), part("d")]);
@@ -1152,7 +1164,7 @@ mod tests {
         lane.look(limit);
         assert_eq!(
             *log.lock().unwrap(),
-            ["a+b+c", "other queue+behind a's signal", "d", "held", "present", "next frame"],
+            ["a+b", "other queue", "signal 1", "behind a's signal", "c+d", "held", "present", "next frame"],
             "{:?}",
             lane.lock().items.len()
         );
