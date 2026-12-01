@@ -213,10 +213,9 @@ pub(crate) fn land(back: &Back) {
     let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
-    }
+    // Stage only GPU-produced texels. Never snapshot unrelated title bytes
+    // and write that snapshot back over CPU stores made in the meantime.
+    let mut written = Vec::new();
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -231,7 +230,9 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = back.layout.tile_with_written_ranges(
+            &mut tiled, mip, slice, linear, pitch, pitch * rows as usize, &mut written,
+        ) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
@@ -241,17 +242,84 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    let bytes = commit_written_ranges(&tiled, written, |offset, data| {
+        crate::host::copy_mapped((at + offset) as *mut u8, data.as_ptr(), data.len(), true);
+    });
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        tracing::info!(copied, bytes, "texture readback landed");
     }
 }
 
+/// Coalesce only touching/overlapping written byte ranges, never gaps.
+/// Invoke the same copy path for a synthetic destination in regression tests.
+fn commit_written_ranges(
+    tiled: &[u8],
+    mut written: Vec<std::ops::Range<usize>>,
+    mut copy: impl FnMut(usize, &[u8]),
+) -> usize {
+    written.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut ranges = written.into_iter().peekable();
+    let mut bytes = 0;
+    while let Some(mut range) = ranges.next() {
+        while ranges.peek().is_some_and(|next| next.start <= range.end) {
+            range.end = range.end.max(ranges.next().unwrap().end);
+        }
+        let data = &tiled[range.clone()];
+        copy(range.start, data);
+        bytes += data.len();
+    }
+    bytes
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_preserves_cpu_stores_outside_written_texels() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D] {
+            let d = Desc {
+                dimension: Dimension::Tex2d, width: 73, height: 39, depth: 2,
+                mips: 6, element_bytes: 4, block: 1, samples: 1, swizzle,
+            };
+            let layout = Layout::new(&d).unwrap();
+            let mut staging = vec![0; layout.size as usize];
+            let mut written = Vec::new();
+            // Two disjoint subresources, with padding, including a mip tail.
+            let mut expected_mask = vec![false; staging.len()];
+            for (mip, slice) in [(0, 1), (5, 0)] {
+                let m = layout.mips[mip as usize];
+                let row = m.width as usize * 4 + 13;
+                let plane = row * m.height as usize;
+                let linear = vec![0x91; plane];
+                layout.tile_with_written_ranges(
+                    &mut staging, mip, slice, &linear, row, plane, &mut written,
+                ).unwrap();
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let at = layout.offset(mip, x, y, slice).unwrap() as usize;
+                        expected_mask[at..at + 4].fill(true);
+                    }
+                }
+            }
+            // Model stores arriving after tiling but before the commit.
+            let mut title = vec![0x5a; staging.len()];
+            for (i, b) in title.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+            }
+            let mut expected = title.clone();
+            for (i, &covered) in expected_mask.iter().enumerate() {
+                if covered { expected[i] = 0x91; }
+            }
+            let count = commit_written_ranges(&staging, written, |offset, data| {
+                title[offset..offset + data.len()].copy_from_slice(data);
+            });
+            assert_eq!(count, expected_mask.iter().filter(|&&v| v).count());
+            assert_eq!(title, expected, "{swizzle:?}");
+        }
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

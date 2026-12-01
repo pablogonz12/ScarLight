@@ -639,7 +639,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true, false>(tiled, linear, mip, slice, row_pitch, depth_pitch, &mut Vec::new())
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -652,12 +652,29 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false, false>(linear, tiled, mip, slice, row_pitch, depth_pitch, &mut Vec::new())
+    }
+
+    /// Tile one subresource and record the exact destination byte ranges written.
+    /// Padding, unselected mips and other slices are not included. Callers can
+    /// defer committing the recorded ranges until every subresource succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tile_with_written_ranges(
+        &self,
+        tiled: &mut [u8],
+        mip: u32,
+        slice: u32,
+        linear: &[u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+        written: &mut Vec<std::ops::Range<usize>>,
+    ) -> Result<(), Error> {
+        self.walk::<false, true>(linear, tiled, mip, slice, row_pitch, depth_pitch, written)
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
-    fn walk<const DETILE: bool>(
+    fn walk<const DETILE: bool, const TRACK_WRITES: bool>(
         &self,
         src: &[u8],
         dst: &mut [u8],
@@ -665,6 +682,7 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        written: &mut Vec<std::ops::Range<usize>>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -740,6 +758,9 @@ impl Layout {
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                    if TRACK_WRITES {
+                        written.push(tiled_row as usize..tiled_row as usize + bytes);
+                    }
                 } else {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
                     match chunk_size {
@@ -755,6 +776,12 @@ impl Layout {
                         _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                     }
                     copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    if TRACK_WRITES {
+                        for &(offset, _, len) in &runs {
+                            let start = tiled_row + offset;
+                            written.push(start..start + len);
+                        }
+                    }
                 }
             }
         }
@@ -1074,6 +1101,55 @@ mod tests {
                         }
                         assert!(back[base + plane - 11..base + plane].iter().all(|&b| b == 0xcc));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_written_ranges_match_elements_without_padding() {
+        let cases = [
+            desc(30, 20, 5, 4, Swizzle::LINEAR),
+            desc(100, 60, 7, 4, Swizzle::SW_64KB_D),
+            Desc { depth: 3, ..desc(73, 39, 6, 16, Swizzle::SW_4KB_S) },
+            Desc { block: 4, ..desc(109, 71, 6, 16, Swizzle::SW_256B_D) },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 8,
+                ..desc(32, 17, 4, 4, Swizzle::SW_4KB_S)
+            },
+        ];
+        for d in cases {
+            let layout = Layout::new(&d).unwrap();
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            for slice in 0..slices {
+                for mip in 0..d.mips {
+                    let m = layout.mips[mip as usize];
+                    let n = d.element_bytes as usize;
+                    let row = m.width as usize * n + 13;
+                    let plane = row * m.height as usize + 11;
+                    let linear = vec![0u8; plane * m.depth as usize];
+                    let mut tiled = vec![0u8; layout.size as usize];
+                    let mut ranges = Vec::new();
+                    layout.tile_with_written_ranges(
+                        &mut tiled, mip, slice, &linear, row, plane, &mut ranges,
+                    ).unwrap();
+                    let mut expected = vec![false; tiled.len()];
+                    for z in 0..m.depth {
+                        for y in 0..m.height {
+                            for x in 0..m.width {
+                                let at = layout.offset(mip, x, y, slice + z).unwrap() as usize;
+                                expected[at..at + n].fill(true);
+                            }
+                        }
+                    }
+                    let mut actual = vec![false; tiled.len()];
+                    for range in ranges {
+                        assert!(!range.is_empty());
+                        assert!(actual[range.clone()].iter().all(|&v| !v));
+                        actual[range].fill(true);
+                    }
+                    assert_eq!(actual, expected, "{d:?}, mip {mip}, slice {slice}");
                 }
             }
         }
