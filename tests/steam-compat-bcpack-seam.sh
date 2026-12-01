@@ -131,19 +131,28 @@ PY
 printf "SCARLIGHT_BCPACK_DLL='%s'\nSCARLIGHT_BCPACK_DLL_BLAKE3='%s'\nEXTRA_ENV='WINEDLLOVERRIDES=decoder=b'\n" "$DLL" "$HASH" > "$TOOL/scarlight.conf"
 refuse
 rm -f "$TOOL/scarlight.conf"
-for v in 11.14.17 untagged; do
+# The same provider-aware wrapper must not silently drop options after renumbering.
+for v in 11.14.12 11.14.17 11.14.18 11.14.19 untagged; do
   if [ "$v" = untagged ]; then rm -f "$TOOL/VERSION"; else version "$v"; fi
-  invoke "SCARLIGHT_BCPACK_DLL=$DLL" "WINEDLLOVERRIDES=decoder=b" bash "$TOOL/scarlight" run "$T/generated executable" --execute
-  python3 - "$T/call.json" <<'PY'
+  refuse
+  refuse "SCARLIGHT_BCPACK_DLL=$DLL"
+  refuse "SCARLIGHT_BCPACK_DLL=$DLL" "SCARLIGHT_BCPACK_DLL_BLAKE3=$HASH" "WINEDLLOVERRIDES=decoder=b"
+  invoke "SCARLIGHT_BCPACK_DLL=$DLL" "SCARLIGHT_BCPACK_DLL_BLAKE3=$HASH" bash "$TOOL/scarlight" run "$T/generated executable" --execute
+  python3 - "$T/call.json" "$DLL" "$HASH" <<'PYTEST'
 import json,sys
-a=json.load(open(sys.argv[1]))['argv']
-assert a[1]=='run' and a[3:]==['--execute', '--', '--execute'], a
-PY
-  python3 - "$T/call.json" <<'PY'
+c=json.load(open(sys.argv[1]))
+assert c['argv'][1]=='run'
+assert c['argv'][3:]==['--execute','--require-bcpack-provider','--bcpack-dll','Z:' + sys.argv[2].replace('/', chr(92)),'--bcpack-dll-blake3',sys.argv[3],'--','--execute']
+assert c['env']['WINEDLLOVERRIDES'].endswith(';decoder=n')
+PYTEST
+  invoke SCARLIGHT_DRY_RUN=1 "SCARLIGHT_BCPACK_TABLES=$TABLE" "SCARLIGHT_BCPACK_BLAKE3=$HASH" bash "$TOOL/scarlight" run "$T/generated executable"
+  python3 - "$T/call.json" "$TABLE" "$HASH" <<'PYTEST'
 import json,sys
-assert json.load(open(sys.argv[1]))['env']['WINEDLLOVERRIDES'] == 'd3d12,d3d12core,dxgi,d3d11,d3d10core=n,b'
-PY
+c=json.load(open(sys.argv[1]))
+assert c['argv'][3:]==['--require-bcpack-tables','--bcpack-tables','Z:' + sys.argv[2].replace('/',chr(92)),'--bcpack-tables-blake3',sys.argv[3]]
+PYTEST
 done
+
 version 11.14.18
 invoke "SCARLIGHT_BCPACK_DLL=$DLL" "SCARLIGHT_BCPACK_TABLES=$TABLE" bash "$TOOL/scarlight" --print
 grep -q '^proton=' "$T/stdout"

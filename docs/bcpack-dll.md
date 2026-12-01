@@ -24,7 +24,7 @@ before title access. A verified dry run is not a decode or compatibility test.
 
 ## Private Steam compatibility tool configuration
 
-For the `.18` wrapper only, put shell assignments in the installed tool's
+For a build with the provider-aware Steam wrapper, put shell assignments in the installed tool's
 private `scarlight.conf` alongside `scarlight` (it is sourced by the wrapper).
 For example, replace both placeholders locally, keeping the quotes:
 
@@ -40,7 +40,8 @@ remains the alternative. Environment variables also work when actually passed
 to the wrapper, but a shell's environment is not necessarily Steam's.
 Do not use `EXTRA_ENV` for the path: it is split on whitespace.
 
-The wrapper converts the Unix absolute path to Wine's `Z:` path without
+This wrapper requires exactly one configured provider on launch, irrespective
+of the package version label. The wrapper converts the Unix absolute path to Wine's `Z:` path without
 splitting spaces. The DLL basename must consist of ASCII letters, digits,
 underscores or hyphens followed by `.dll`; graphics DLL names are disallowed.
 Only in DLL mode it preserves compatible inherited and `EXTRA_ENV`
