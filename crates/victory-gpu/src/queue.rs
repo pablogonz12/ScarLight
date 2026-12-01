@@ -48,19 +48,41 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 #[cfg(windows)]
 enum Held {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Serializes releases of legacy held work, including fence-progress requests.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A queue taken from WAITING under its lock. Final Release unpublishes
+/// before destruction, and a retiring queue cannot be resurrected.
+#[cfg(windows)]
+struct WaitingQueue(usize);
+
+#[cfg(windows)]
+impl Drop for WaitingQueue {
+    fn drop(&mut self) { release(self.0 as This); }
+}
+
+#[cfg(windows)]
+fn waiting_queues() -> Vec<WaitingQueue> {
+    lock(&WAITING).iter().copied()
+        .filter(|&q| object::try_retain_live(q as This))
+        .map(WaitingQueue)
+        .collect()
+}
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -316,24 +338,25 @@ pub(crate) fn release_held(all: bool) {
         return;
     }
     // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
     loop {
-        let queues = lock(&WAITING).clone();
+        let queues = waiting_queues();
         let mut moved = false;
-        for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
-            let held = unsafe { &(*(q as *const Queue)).held };
+        for owned in queues {
+            let q = owned.0;
+            // SAFETY: owned retains this queue until after the held lock
+            // and every reference to its state have been released.
+            let held = &queue(q as This).held;
             let mut held = lock(held);
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -415,8 +438,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.this() as usize, value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -555,12 +578,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-    }
-    left
+    { object::release_boxed_with::<Queue>(this, |retiring| {
+        lock(&WAITING).retain(|&q| q != retiring as usize);
+    }) }
+    #[cfg(not(windows))]
+    { object::release_boxed::<Queue>(this) }
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -737,7 +760,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -781,7 +804,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::new(fence), value));
             }
             behind
         };
@@ -1335,6 +1358,149 @@ mod tests {
             7
         );
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+    }
+
+    // The synthetic legacy fixtures share a process-wide queue registry.
+    #[cfg(windows)]
+    static FENCE_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    fn fence_fixture() -> (This, This, This) {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut gate = null;
+        let mut done = null;
+        for out in [&mut gate, &mut done] {
+            assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], out), S_OK);
+        }
+        (q, gate, done)
+    }
+
+    #[cfg(windows)]
+    fn wait_null(f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, u64, *mut std::ffi::c_void) -> HRESULT>(f, 0x48)(
+            f, value, std::ptr::null_mut())
+    }
+
+    #[cfg(windows)]
+    fn release_fixture(f: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(f, 0x10)(f)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn null_wait_does_not_block_on_stalled_held_work() {
+        let _fixture = lock(&FENCE_FIXTURES);
+        use std::time::{Duration, Instant};
+        assert!(!behind::on() && waits(), "legacy held-work fixture");
+        let (q, gate, done) = fence_fixture();
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(signal(q, done, 9), S_OK);
+        assert_eq!(crate::fence::completed(done), 0);
+        let (ready, received) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let stalled = std::thread::spawn(move || {
+            let _one = lock(&RELEASING);
+            ready.send(()).unwrap();
+            // A broken implementation fails the deadline assertion, not
+            // a permanent deadlock in the test harness.
+            let _ = blocked.recv_timeout(Duration::from_secs(3));
+        });
+        received.recv().unwrap();
+        crate::fence::set(gate, 1); // no synchronous release on this thread
+        let began = Instant::now();
+        let result = wait_null(done, 9);
+        let elapsed = began.elapsed();
+        let during = crate::fence::completed(done);
+        let _ = resume.send(());
+        stalled.join().unwrap();
+        assert_eq!(result, object::E_NOTIMPL);
+        assert_eq!(during, 0, "never claim a signal before the queued work runs");
+        let budget = std::env::var("VICTORY_FENCE_BLOCK_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(250);
+        assert!(elapsed < Duration::from_millis(budget.saturating_add(600)), "wait blocked for {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(budget.saturating_sub(30)), "returned before deadline");
+        assert_eq!(wait_null(done, 9), S_OK, "timed-out work must still be serviced");
+        // Let the worker leave its release loop and drop its queue pin.
+        release_held(false);
+        let _finished = lock(&RELEASING);
+        assert_eq!(release(q), 0);
+        assert_eq!(release_fixture(gate), 0);
+        assert_eq!(release_fixture(done), 0);
+        eprintln!("stalled queue returned in {} ms; later signal preserved", elapsed.as_millis());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_work_owns_its_fences_and_queue_lookup_pins_the_queue() {
+        let _fixture = lock(&FENCE_FIXTURES);
+        assert!(!behind::on() && waits(), "legacy held-work fixture");
+        let (q, gate, done) = fence_fixture();
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(signal(q, done, 9), S_OK);
+        let pins = waiting_queues();
+        assert!(pins.iter().any(|p| p.0 == q as usize));
+        // Both original fence owners can leave; the queue's held entries
+        // retain them. The scan's pin likewise keeps the queue alive.
+        assert_eq!(release_fixture(gate), 1);
+        assert_eq!(release_fixture(done), 1);
+        assert_eq!(release(q), 1);
+        assert_eq!(crate::fence::completed(gate), 0);
+        assert_eq!(crate::fence::completed(done), 0);
+        drop(pins);
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn null_wait_services_held_gpu_copy_before_signaling() {
+        let _fixture = lock(&FENCE_FIXTURES);
+        let host = crate::host::host().expect("real D3D12 device");
+        let (q, gate, done) = fence_fixture();
+        let null = std::ptr::null();
+        let mut allocator = null;
+        let mut list = null;
+        assert_eq!(crate::list::create_allocator(null, 0, &object::IUNKNOWN, &mut allocator), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &object::IUNKNOWN, &mut list), S_OK);
+        let recording = crate::list::host_list(list).unwrap();
+        let (upload, data) = host.upload_buffer(64).unwrap();
+        let back = host.read_back_buffer(64).unwrap();
+        let expected: Vec<u8> = (0..64).map(|i| (i * 13 + 17) as u8).collect();
+        let mut actual = [0xa5u8; 64];
+        // SAFETY: the upload mapping and live buffers belong to this fixture.
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), data, 64);
+            recording.list.CopyBufferRegion(&back, 0, &upload, 0, 64);
+        }
+        recording.keep(&upload);
+        recording.defer_read_back(back, actual.as_mut_ptr(), [64, 1, 64]);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        assert_eq!(wait(q, gate, 1), S_OK);
+        execute(q, 1, &list);
+        assert_eq!(signal(q, done, 9), S_OK);
+        assert_eq!(crate::fence::completed(done), 0);
+        assert_eq!(actual, [0xa5; 64], "held copy must not run before its wait");
+        // The title's original list/allocator ownership ends before the
+        // queue can proceed; the detached work retains its GPU resources.
+        assert_eq!(release_fixture(list), 0);
+        assert_eq!(release_fixture(allocator), 0);
+        crate::fence::set(gate, 1);
+        assert_eq!(wait_null(done, 9), S_OK);
+        assert_eq!(&actual[..], expected.as_slice());
+        // SAFETY: live host device.
+        unsafe { host.device.GetDeviceRemovedReason().unwrap(); }
+        // Finish the worker's scan and late landing before expecting
+        // the last references; the value alone may be visible a little
+        // before the owning signal entry has been dropped.
+        before_sync();
+        release_held(false);
+        drop(lock(&RELEASING));
+        crate::host::settle_for_fence();
+        assert_eq!(release(q), 0);
+        assert_eq!(release_fixture(gate), 0);
+        assert_eq!(release_fixture(done), 0);
+        eprintln!("held GPU copy landed all 64 bytes before the fence signal");
     }
 
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.

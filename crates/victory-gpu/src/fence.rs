@@ -94,38 +94,130 @@ extern "system" fn completed_called(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
+    // Null-event waits do not register a handle or hold the event list's
+    // mutex while waiting. In particular, never submit or settle GPU work
+    // on this thread: either operation can outlast the guest's deadline.
+    if event.is_null() {
+        if fence.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
+        #[cfg(windows)]
+        {
+            let budget = std::time::Duration::from_millis(block_ms());
+            if wait_for_value(fence, value, budget, request_progress) {
+                return S_OK;
+            }
+        }
+        tracing::warn!(value, "a blocking fence wait gave up");
+        return E_NOTIMPL;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
-        if !event.is_null() {
-            set_event(event as usize);
-        }
+        set_event(event as usize);
         return S_OK;
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
-    if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            crate::queue::before_sync();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
-    }
     waiters.push((value, event as usize));
     S_OK
 }
+
+/// The title's bounded null-event wait. Zero preserves the fail-fast
+/// option; no deadline addition can overflow for a large setting.
+#[cfg(windows)]
+fn block_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_FENCE_BLOCK_MS").ok()
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(250))
+}
+
+#[cfg(windows)]
+fn wait_for_value(fence: &Fence, wanted: u64, budget: std::time::Duration, mut progress: impl FnMut()) -> bool {
+    let began = std::time::Instant::now();
+    loop {
+        let current = fence.value.load(Ordering::Acquire);
+        if current >= wanted {
+            return true;
+        }
+        let left = budget.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        // Nonblocking request, coalesced by a single progress worker.
+        progress();
+        let left = budget.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return fence.value.load(Ordering::Acquire) >= wanted;
+        }
+        // Some GPU bottom-of-pipe writes do not call Fence::set, so poll
+        // in short slices as well as accepting WakeByAddressAll.
+        let ms = left.as_millis().clamp(1, 10) as u32;
+        // SAFETY: the caller retains this fence for the whole method.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                (&raw const fence.value).cast(), (&raw const current).cast(),
+                size_of::<u64>(), ms);
+        }
+    }
+}
+
+/// One worker for all null-event waiters, not a thread per timeout.
+/// Only a unit request crosses to it; no pointer to a waiting fence or
+/// its stack is retained. The existing scheduler/host locks still own the
+/// order and lifetime of work, including work that outlasts a timeout.
+#[cfg(windows)]
+fn request_progress() {
+    use std::sync::{OnceLock, mpsc::{sync_channel, SyncSender}};
+    static WORKER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, receive) = sync_channel(1);
+        match std::thread::Builder::new().name("victory-fence-progress".into()).spawn(move || {
+            while receive.recv().is_ok() {
+                crate::queue::release_held(false);
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+            }
+        }) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!(error = %e, "no worker for blocking fence progress");
+                None
+            }
+        }
+    });
+    if let Some(worker) = worker {
+        // Full means progress is already queued. Never block on a GPU
+        // wait or grow an unbounded queue when a device is stuck.
+        let _ = worker.try_send(());
+    }
+}
+
+/// A queued wait/signal owns the fence, not just its numeric address.
+/// Acquisition requires a live reference; cloning is only from one.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn new(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn this(&self) -> This { self.0 as This }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self { Self::new(self.this()) }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) { release(self.this()); }
+}
+
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
@@ -140,6 +232,12 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    drop(waiters);
+    #[cfg(windows)]
+    // SAFETY: the caller owns the fence whose value is being changed.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -177,6 +275,24 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Null-event completion must wait for a real later signal, rather
+    /// than returning E_NOTIMPL before the signaling thread runs.
+    #[cfg(windows)]
+    #[test]
+    fn null_event_wait_accepts_a_later_signal() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = f as usize;
+        let signaler = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            set(at as This, 7);
+        });
+        let result = set_event_on_completion(f, 7, std::ptr::null_mut());
+        signaler.join().unwrap();
+        assert_eq!(release(f), 0);
+        assert_eq!(result, S_OK, "null-event wait must accept a later signal");
+    }
 
     #[cfg(windows)]
     #[test]
