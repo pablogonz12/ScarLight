@@ -199,6 +199,13 @@ WINE="$PDIR/files/bin/wine"
 WSRV="$PDIR/files/bin/wineserver"
 export WINEPREFIX="$DATA/pfx"
 
+# We invoke Proton's Wine directly instead of Proton's Python entry point.
+# Mirror its library search setup for both an existing and a new prefix.
+# These files come from the selected local Proton installation, not our tarball.
+export WINESERVER="$WSRV"
+export WINEDLLPATH="$PDIR/files/lib/vkd3d:$PDIR/files/lib/wine${WINEDLLPATH:+:$WINEDLLPATH}"
+export LD_LIBRARY_PATH="$PDIR/files/lib/x86_64-linux-gnu:$PDIR/files/lib/i386-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 case "$verb" in
   getcompatpath) "$WINE" winepath -w "$1" 2>/dev/null; exit ;;
   getnativepath) "$WINE" winepath -u "$1" 2>/dev/null; exit ;;

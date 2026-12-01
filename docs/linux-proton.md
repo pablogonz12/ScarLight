@@ -8,4 +8,4 @@ Both launcher paths set `VICTORY_NO_WATCHDOG=1`, `VICTORY_RT_FALLBACK_NO_BVH=1`,
 
 The paired Proton revision adds synchronous guard handling when supported by Wine; `VICTORY_SYNC_GUARDS=0` disables it. Unsupported Wine versions retain the existing behavior. The standalone launcher defaults to the paired build.
 
-BCPack is decoded by the source-built standalone candidate by default, without any extra user configuration. Optional local providers are described in [bcpack-dll.md](bcpack-dll.md). Full gameplay and performance validation remains pending.
+BCPack is decoded by the source-built standalone decoder by default, without any extra user configuration. Optional local providers are described in [bcpack-dll.md](bcpack-dll.md). Full gameplay and performance validation remains pending.

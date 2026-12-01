@@ -38,10 +38,10 @@ no frames, no shaders, no game assets.
 ## BCPack decoder
 
 The old unverified binary table and third-party SDK decoder libraries are
-not bundled. The source-built standalone candidate uses licensed public
+not bundled. The source-built standalone decoder uses licensed public
 codec code and documented synthetic format reconstruction, with the original
 notices retained. See the standalone decoder vendor README for provenance.
-This private candidate is not a clearance decision or permission to bundle
+This implementation is not a legal opinion or permission to bundle
 title data. Explicit local providers remain optional overrides; their files
 stay outside the repository and the operator must have permission to use them.
 
