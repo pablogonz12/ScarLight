@@ -801,13 +801,20 @@ fn parse_unwind_info(bytes: &[u8]) -> Option<UnwindInfo> {
     let mut saves_xmm = false;
     let mut sets_frame = false;
     let mut previous_offset = prolog;
+    // Version 2 starts with epilog descriptors, not descending prolog offsets.
+    let mut epilogs = version_flags & 7 == 2;
     while !codes.is_empty() {
         let offset = codes[0];
+        let (op, info) = (codes[1] & 15, codes[1] >> 4);
+        if epilogs && op == 6 {
+            codes = &codes[2..];
+            continue;
+        }
+        epilogs = false;
         if offset > previous_offset {
             return None;
         }
         previous_offset = offset;
-        let (op, info) = (codes[1] & 15, codes[1] >> 4);
         codes = &codes[2..];
         let (extra, growth) = match op {
             // Chained records can add saves but cannot move RSP.
@@ -1118,6 +1125,15 @@ mod tests {
     /// A frame we expect [`unwind`] to report: the helper it is in, and the
     /// helper's name for the message.
     type Expected = (&'static str, fn() -> Captured);
+
+    #[test]
+    fn accepts_v2_epilog_descriptors_before_prolog_codes() {
+        // Epilog length, function-end offset, padding, then an allocation.
+        let info = parse_unwind_info(&[2, 3, 4, 0, 20, 0x16, 0x80, 0x26, 0, 6, 3, 0x32]).unwrap();
+        assert_eq!(info.stack_bytes, 32);
+        // An epilog descriptor cannot appear among prolog operations.
+        assert!(parse_unwind_info(&[2, 3, 2, 0, 3, 0x32, 1, 6]).is_none());
+    }
 
     #[test]
     fn bounds_unwind_allocations_and_saves() {

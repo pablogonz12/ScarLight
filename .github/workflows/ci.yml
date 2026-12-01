@@ -33,3 +33,6 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      - name: GPU failure diagnostics
+        if: failure()
+        run: cargo test -p victory-gpu --lib --locked -- --test-threads=1 --nocapture

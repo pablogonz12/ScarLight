@@ -689,11 +689,13 @@ fn lane_uniform(
                     continue;
                 }
                 // Implicit VGPR inputs include accumulators and the other side of a swap.
-                let implicit_alike = !(name == "v_swap_b32" || name.contains("mac_"))
-                    || inst
-                        .reads
-                        .iter()
-                        .all(|(reg, value)| !matches!(reg, Reg::V(_)) || known(&next, value));
+                let implicit_alike = inst.reads.iter().all(|(reg, value)| {
+                    !matches!(reg, Reg::V(_))
+                        || (all.get(b) == Some(&true)
+                            && st.guards[b][i].is_none()
+                            && inst.preserved.contains(reg))
+                        || known(&next, value)
+                });
                 let mask_alike = name != "v_cndmask_b32"
                     || matches!(ops.get(2), Some(Operand::Scalar { code, .. })
                         if inst.read(Reg::S(*code))
@@ -1591,7 +1593,7 @@ thread_local! {
     pub(super) static THREAD_MAX_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 
 /// Override the detected wave width for the current translation worker.
@@ -4695,35 +4697,6 @@ impl<'a> Lower<'a> {
             Atom::Opaque(_) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err(CONSTANT_MASK),
         }
-    }
-
-    /// A console wave64 program in host waves of 32: the first console thread of this host wave
-    /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
-    fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
-        if let Some(v) = self.wave_base {
-            return Some(v);
-        }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lds = self.s.lds();
-        let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
-        let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        self.group_sync(e);
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let first = self.s.m.cmp(e, pred::EQ, lane, zero);
-        let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
-        self.s.flags |= flags::WAVE_OPS;
-        self.wave_base = Some(base);
-        Some(base)
     }
 
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
@@ -8266,23 +8239,36 @@ impl<'a> Lower<'a> {
     /// from the heap, and with `tables` views in its descriptor tables (the
     /// host writes the word for the slots tables use too).
     fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table);
-        if !heap {
+        if !tables && !matches!(src, Source::Loaded { .. }) {
             return Ok(None);
         }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
+        let is_heap = |s: &Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = s else {
+                return false;
+            };
+            self.scalar.get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table)
+        };
+        let leaves = src.leaves();
+        if !leaves.iter().any(|s| is_heap(s)) {
+            return Ok(None);
+        }
+        if !leaves.iter().all(|s| is_heap(s)) {
+            return Err("a descriptor choosing between heap and non-heap views");
+        }
+        let key = match src {
+            Source::Loaded { load, first } => Some((self.cur, *load, *first)),
+            _ => None,
+        };
+        if let Some(v) = key.and_then(|key| self.strides.get(&key).copied()) {
             return Ok(Some(v));
         }
+        let slot = match src {
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            _ => self.lane_heap_index(src, false)?,
+        };
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -8305,7 +8291,9 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
-        self.strides.insert(key, v);
+        if let Some(key) = key {
+            self.strides.insert(key, v);
+        }
         Ok(Some(v))
     }
 
@@ -13508,6 +13496,49 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    mod heap_d16;
+    mod wave_schedule;
+
+    #[test]
+    fn uniform_overwrite_requires_all_lanes_and_ignores_only_preservation() {
+        let code: Vec<u8> = [0x7e02_0200u32, 0xbf81_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut program = crate::ir::build(&code, false, 4).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let output = program.blocks[0].insts[0].write(crate::ir::Reg::V(1)).unwrap();
+        assert!(super::lane_uniform(&program, &structured, &[true], None).contains(&output));
+        assert!(!super::lane_uniform(&program, &structured, &[false], None).contains(&output));
+        // The same destination read, when semantic rather than preservation, blocks proof.
+        program.blocks[0].insts[0].preserved.clear();
+        assert!(!super::lane_uniform(&program, &structured, &[true], None).contains(&output));
+    }
+
+    #[test]
+    fn mac_accumulators_are_semantic_reads_not_preservation() {
+        for (opcode, name) in [
+            (0x06, "v_mac_legacy_f32"),
+            (0x1f, "v_mac_f32"),
+            (0x2b, "v_fmac_f32"),
+            (0x36, "v_fmac_f16"),
+            (0x3c, "v_pk_fmac_f16"),
+        ] {
+            // v_mov_b32 v0, 0; MAC v2, 0, v0; s_endpgm.
+            let words = [0x7e00_0280u32, (opcode << 25) | (2 << 17) | 128, 0xbf81_0000];
+            let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let program = crate::ir::build(&code, false, 4).unwrap();
+            let structured = crate::structure::structure(&program).unwrap();
+            let inst = &program.blocks[0].insts[1];
+            assert_eq!(inst.name(), name);
+            assert!(inst.read(crate::ir::Reg::V(2)).is_some(), "{name}");
+            assert!(!inst.preserved.contains(&crate::ir::Reg::V(2)), "{name}");
+            let output = inst.write(crate::ir::Reg::V(2)).unwrap();
+            assert!(!super::lane_uniform(&program, &structured, &[true], None).contains(&output), "{name}");
+        }
+    }
+
+
     #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
         use crate::ir::Reg;
@@ -14199,3 +14230,5 @@ mod tests {
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
 }
+
+mod wave_base;

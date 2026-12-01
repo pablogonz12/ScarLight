@@ -5193,6 +5193,22 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_typed_buffer_views_are_marked_in_stride_table() {
+        use super::{View, view_kind, view_stride};
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+
+        let uav = |format, stride, flags| {
+            View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]))
+        };
+        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER);
+        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED);
+        assert_eq!(view_kind(&uav(10, 0, 0)), 0);
+        assert_eq!(view_kind(&uav(58, 0, 0)), 0);
+        assert_eq!(view_kind(&uav(39, 0, 1)), 0);
+        assert_eq!(view_kind(&uav(0, 16, 0)), 0);
+        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
     use super::*;
 
     /// Exercise the actual null and neutral descriptors on the GPU. This
