@@ -1504,7 +1504,40 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) struct AliasSource(This);
+
+#[cfg(windows)]
+impl AliasSource {
+    pub(crate) fn this(&self) -> This { self.0 }
+}
+
+#[cfg(windows)]
+impl Drop for AliasSource {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Own a title resource reference from lookup through command recording.
+#[cfg(windows)]
+pub(crate) fn alias_of(this: This) -> Option<AliasSource> {
+    alias_candidate(this, |other| {
+        object::try_retain_live(other).then(|| AliasSource(other))
+    })
+}
+
+/// Presence-only query for callers already holding a host-copy mutex.
+/// Do not acquire and drop a reference here: its last Release could take
+/// the texture sweep's registry lock while the sweep waits on that mutex.
+#[cfg(windows)]
+pub(crate) fn has_alias(this: This) -> bool {
+    alias_candidate(this, |_| Some(())).is_some()
+}
+
+/// Invoke `found` under TARGETS_AT's lock, before any final destructor
+/// can begin. Only the owning result may leave the lock with a pointer.
+#[cfg(windows)]
+fn alias_candidate<T>(this: This, found: impl FnOnce(This) -> Option<T>) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1530,6 +1563,9 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
+    if !object::has_refs(other) {
+        return None;
+    }
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1565,7 +1601,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    if same { found(other) } else { None }
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1714,7 +1750,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // pick by index among them.
         let mut base = 0;
         let mut prefill = None;
-        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2823,7 +2859,15 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
-    let resource = Box::new(Resource {
+    // A query-only or rejected creation must not publish a transient
+    // resource, invalidate tickets, or replace a live alias registry entry.
+    if !object::is(iid, &RESOURCE_IIDS) {
+        return object::answer(RESOURCE, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
+    let boxed = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
         heap,
@@ -2844,10 +2888,19 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
         },
     });
+    // Establish the initial reference before publishing in the registries;
+    // the caller does not receive it until registration is complete.
+    let mut this = std::ptr::null();
+    let hr = object::hand_out(RESOURCE, boxed, iid, &RESOURCE_IIDS, &mut this);
+    if hr != S_OK {
+        return hr;
+    }
+    #[cfg(windows)]
+    let resource = resource(this);
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
-        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        let at = this as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
@@ -2862,30 +2915,38 @@ fn hand_out_resource(
     }
     #[cfg(windows)]
     if desc.dimension == BUFFER {
-        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::shadow::register(this as usize, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    // SAFETY: the caller supplied a non-null output pointer.
+    unsafe { out.write(this) };
+    S_OK
+}
+
+/// Called on the zero-reference transition, before Drop takes an exclusive
+/// borrow of the object. Every lookup under either registry lock then
+/// finishes before the object's storage can be freed.
+#[cfg(windows)]
+fn unpublish_resource(this: This) {
+    let r = resource(this);
+    if r.desc.dimension != BUFFER {
+        crate::texback::released(this as usize);
+        crate::texlate::gone(this as usize);
+        textures().remove(&(this as usize));
+        if !fills(&r.desc) {
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let at = r.data() as u64;
+            if targets.get(&at) == Some(&(this as usize)) {
+                targets.remove(&at);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: the sweep looks at the ones
-        // in it, under its lock.
-        if self.desc.dimension != BUFFER {
-            let address = std::ptr::from_ref::<Resource>(self) as usize;
-            crate::texback::released(address);
-            crate::texlate::gone(address);
-            textures().remove(&address);
-            if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                }
-            }
-        }
+        // Already unpublished and readback tickets invalidated by the
+        // last Release, before Drop begins.
         let made = self
             .host
             .made
@@ -3297,7 +3358,10 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    #[cfg(windows)]
+    { object::release_boxed_with::<Resource>(this, unpublish_resource) }
+    #[cfg(not(windows))]
+    { object::release_boxed::<Resource>(this) }
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -3536,6 +3600,175 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// The resource returned by alias lookup must outlive the lock and
+    /// the original owner's final Release, without resurrecting a dead
+    /// object. The baseline returns only a raw pointer and fails before
+    /// any such pointer is dereferenced.
+    #[cfg(windows)]
+    #[test]
+    fn alias_source_survives_original_owners_release() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let null = std::ptr::null();
+        let memory = vec![0u8; 65536];
+        let at = memory.as_ptr() as u64;
+        let d = texture(16, 16, 41, 1);
+        let source_desc = ResourceDesc { flags: 4, ..d };
+        let mut source = null;
+        let mut placed = null;
+        assert_eq!(create_at_address(null, at, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+        assert_eq!(create_at_address(null, at, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut placed), S_OK);
+        resource(placed).host.placed.store(true, Relaxed);
+        let alias = alias_of(placed).expect("compatible alias");
+        assert_eq!(alias.this(), source);
+        assert_eq!(resource_release(source), 1, "alias lookup must own a reference before dropping the registry lock");
+        assert_eq!(resource(alias.this()).data() as u64, at);
+        assert!(has_alias(placed));
+        drop(alias);
+        assert!(!has_alias(placed));
+        assert!(alias_of(placed).is_none());
+        assert_eq!(resource_release(placed), 0);
+        drop(memory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_lookup_cannot_revive_a_retiring_resource() {
+        use std::time::{Duration, Instant};
+        let null = std::ptr::null();
+        let memory = vec![0u8; 65536];
+        let at = memory.as_ptr() as u64;
+        let d = ResourceDesc { flags: 4, ..texture(16, 16, 41, 1) };
+        let mut source = null;
+        assert_eq!(create_at_address(null, at, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+        let source_addr = source as usize;
+        let guard = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.get(&at), Some(&source_addr));
+        let worker = std::thread::spawn(move || resource_release(source_addr as This));
+        // Final release must wait for this registry lock before freeing.
+        // A zero count is already visible but cannot be revived.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while object::has_refs(source) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let reached_zero = !object::has_refs(source);
+        let revived = reached_zero && object::try_retain_live(source);
+        drop(guard);
+        let released = worker.join().unwrap();
+        assert!(reached_zero, "final Release must unpublish before destruction");
+        assert!(!revived);
+        assert_eq!(released, 0);
+        assert!(!TARGETS_AT.lock().unwrap().contains_key(&at));
+        drop(memory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_copy_outlives_the_source_owner_through_gpu_submission() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("real D3D12 device");
+        let null = std::ptr::null();
+        let memory = vec![0u8; 65536];
+        let at = memory.as_ptr() as u64;
+        let d = texture(16, 16, 41, 1);
+        let source_desc = ResourceDesc { flags: 4, ..d };
+        let mut source = null;
+        let mut placed = null;
+        assert_eq!(create_at_address(null, at, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+        assert_eq!(create_at_address(null, at, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut placed), S_OK);
+        resource(placed).host.placed.store(true, Relaxed);
+        let alias = alias_of(placed).expect("compatible alias");
+        assert_eq!(resource_release(source), 1);
+        let src = host_copy(alias.this()).expect("source kept alive");
+        let dst = host_copy(placed).expect("destination");
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0;
+        let mut size = 0;
+        // SAFETY: live textures and one footprint/row output.
+        unsafe {
+            host.device.GetCopyableFootprints(&src.texture.GetDesc(), 0, 1, 0,
+                Some(&mut footprint), Some(&mut rows), None, Some(&mut size));
+        }
+        assert_eq!(rows, 16);
+        let pitch = footprint.Footprint.RowPitch as usize;
+        size = size.max(footprint.Offset + pitch as u64 * u64::from(rows));
+        let expected: Vec<u8> = (0..size as usize).map(|i| (i * 17 + i / 256) as u8).collect();
+        let (upload, data) = host.upload_buffer(size).unwrap();
+        let back = host.read_back_buffer(size).unwrap();
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, alias.this(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+        let buffer = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed interface, kept alive by its owner.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let image = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: mapped upload, live resources, open list, valid footprints.
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), data, expected.len());
+            list.list.CopyTextureRegion(&image(&src.texture), 0, 0, 0, &buffer(&upload), None);
+        }
+        list.keep(&upload);
+        assert!(crate::texture::alias(&list, placed, alias));
+        // The alias consumed the last source reference. Only the list's
+        // state tracker (and our temporary Arc until dropped) holds its copy.
+        assert!(!has_alias(placed));
+        drop(src);
+        crate::list::ensure_state(&list, placed, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        // SAFETY: source in copy state and readback buffer in COPY_DEST.
+        unsafe { list.list.CopyTextureRegion(&buffer(&back), 0, 0, 0, &image(&dst.texture), None) };
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: submission waited; back holds size bytes.
+        unsafe {
+            host.device.GetDeviceRemovedReason().expect("device remained live");
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            assert!(!mapped.is_null());
+            let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), size as usize);
+            for y in 0..rows as usize {
+                let start = footprint.Offset as usize + y * pitch;
+                assert_eq!(&actual[start..start+64], &expected[start..start+64], "row {y}");
+            }
+            back.Unmap(0, None);
+        }
+        assert_eq!(resource_release(placed), 0);
+        eprintln!("alias owner released before recording; GPU readback matched all 256 texels");
+        drop(memory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejected_resource_creation_does_not_replace_live_alias() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let null = std::ptr::null();
+        let memory = vec![0u8; 65536];
+        let at = memory.as_ptr() as u64;
+        let d = texture(16, 16, 41, 1);
+        let target = ResourceDesc { flags: 4, ..d };
+        let mut source = null;
+        let mut placed = null;
+        assert_eq!(create_at_address(null, at, &target, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+        assert_eq!(create_at_address(null, at, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut placed), S_OK);
+        resource(placed).host.placed.store(true, Relaxed);
+        assert_eq!(create_at_address(null, at, &target, 0, null.cast(), &RESOURCE_IIDS[0], std::ptr::null_mut()), object::S_FALSE);
+        let mut rejected = source;
+        assert_eq!(create_at_address(null, at, &target, 0, null.cast(), &[0xff;16], &mut rejected), object::E_NOINTERFACE);
+        assert!(rejected.is_null());
+        let alias = alias_of(placed).expect("query and rejected creation must not replace the existing target");
+        assert_eq!(alias.this(), source);
+        drop(alias);
+        assert_eq!(resource_release(source), 0);
+        assert_eq!(resource_release(placed), 0);
+        drop(memory);
     }
 
     #[cfg(windows)]

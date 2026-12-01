@@ -71,6 +71,24 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Check an object whose allocation is pinned by a registry lock.
+#[cfg(windows)]
+pub(crate) fn has_refs(this: This) -> bool {
+    // SAFETY: caller holds the registry lock until the query returns.
+    unsafe { &*this }.refs.load(Ordering::Acquire) != 0
+}
+
+/// Acquire a live reference while a registry lock protects the allocation.
+/// Unlike AddRef, this never resurrects an object that reached zero.
+#[cfg(any(windows, test))]
+pub(crate) fn try_retain_live(this: This) -> bool {
+    // SAFETY: caller owns a reference or pins the allocation with the
+    // registry lock; final release unpublishes before destroying it.
+    unsafe { &*this }.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n == 0 { None } else { n.checked_add(1) }
+    }).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -132,10 +150,18 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_with::<T>(this, |_| {})
+}
+
+/// Last release unpublishes registry entries before constructing a Box
+/// or starting a destructor. Readers holding those registry locks can
+/// safely check the zero count, but cannot acquire a new reference.
+pub(crate) fn release_boxed_with<T>(this: This, unpublish: impl FnOnce(This)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            unpublish(this);
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -407,6 +433,20 @@ mod tests {
             S_OK
         );
         this
+    }
+
+    #[test]
+    fn retaining_is_only_allowed_for_live_objects() {
+        let this = new_test_object();
+        assert!(try_retain_live(this));
+        assert_eq!(release_boxed::<Object>(this), 1);
+        let mut unpublished = false;
+        assert_eq!(release_boxed_with::<Object>(this, |retiring| {
+            assert_eq!(retiring, this);
+            assert!(!try_retain_live(retiring));
+            unpublished = true;
+        }), 0);
+        assert!(unpublished);
     }
 
     #[test]
