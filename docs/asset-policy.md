@@ -37,12 +37,17 @@ no frames, no shaders, no game assets.
 
 ## BCPack tables
 
-No BCPack tables are bundled. DirectStorage rejects BCPack requests, including
-requests combined with zlib, with `E_NOTIMPL` before reading the payload. Raw
-copy and zlib-only requests remain supported. The decoder remains available
-for callers that supply tables independently. The format's tables are not our
-work and are not covered by this repository's licence. This local
-developer/testing base is knowingly incompatible wherever BCPack is used.
+No BCPack tables or third-party decoder DLLs are bundled. A caller may explicitly
+select a local table or decoder DLL with the matching digest; the two provider
+modes cannot be combined. The wrapper verifies the selected identity before
+execution. Those caller-supplied files are outside this repository and are not
+covered by its licence; the caller must have permission to use them.
+
+Without an installed provider, DirectStorage rejects BCPack requests before
+reading the payload. Unsupported combined compression modes are rejected even
+when a provider is selected. Raw copy and zlib-only requests remain supported.
+A successful provider identity check is not a claim of format compatibility or
+performance: those require separate verification of that exact provider.
 
 ## Where data lives
 
