@@ -270,6 +270,21 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+// Fault injection exists only in test builds; production keeps the same host call.
+fn link_kept_blob(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = tests::LINK_FAILURE.with(|state| {
+        let (kind, calls) = state.get();
+        if kind.is_some() {
+            state.set((kind, calls + 1));
+        }
+        kind
+    }) {
+        return Err(std::io::Error::from(kind));
+    }
+    std::fs::hard_link(from, to)
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -294,7 +309,7 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                link_kept_blob(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
             }
         }
         step();
@@ -990,6 +1005,25 @@ mod tests {
         }
     }
 
+    std::thread_local! {
+        pub(super) static LINK_FAILURE: std::cell::Cell<(Option<std::io::ErrorKind>, usize)> = const { std::cell::Cell::new((None, 0)) };
+    }
+
+    struct LinkFailureGuard((Option<std::io::ErrorKind>, usize));
+    impl LinkFailureGuard {
+        fn new(kind: std::io::ErrorKind) -> Self {
+            Self(LINK_FAILURE.with(|state| state.replace((Some(kind), 0))))
+        }
+        fn calls(&self) -> usize {
+            LINK_FAILURE.with(|state| state.get().1)
+        }
+    }
+    impl Drop for LinkFailureGuard {
+        fn drop(&mut self) {
+            LINK_FAILURE.with(|state| state.set(self.0));
+        }
+    }
+
     static STEPS: AtomicU32 = AtomicU32::new(0);
 
     /// In a child process of the crash test, stops for good at the step
@@ -1107,35 +1141,62 @@ mod tests {
         }
     }
 
-    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
-    /// file) is copied into the new version with its exact bytes.
-    #[cfg(windows)]
+    /// A hard-link failure must copy a kept blob, independent of the host
+    /// filesystem's link limit. The full update and read-back paths stay real.
     #[test]
     fn a_kept_blob_past_the_link_limit_is_copied() {
-        let dir = tempfile::tempdir().unwrap();
-        let links = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
-        let old_b = container_dir(root, "Slot").join("v1").join("1");
-        for i in 0..1023 {
-            std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
+        for kind in [
+            std::io::ErrorKind::TooManyLinks,
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            assert_eq!(
+                update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+                S_OK
+            );
+            let old_b = container_dir(root, "Slot").join("v1").join("1");
+            assert_eq!(std::fs::read(&old_b).unwrap(), b"old b");
+            let failure = LinkFailureGuard::new(kind);
+            assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+            assert_eq!(
+                failure.calls(),
+                1,
+                "the real update must try linking the kept blob"
+            );
+            drop(failure);
+            assert_eq!(
+                state(root),
+                Some((
+                    "two".into(),
+                    vec![("a".into(), "new a".into()), ("b".into(), "old b".into())]
+                ))
+            );
+            assert!(!old_b.exists());
+            assert_eq!(LINK_FAILURE.with(|state| state.get()), (None, 0));
         }
-        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
-        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
+    }
 
-        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
-
-        let new = (
-            "two".into(),
-            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
-        );
-        assert_eq!(state(root), Some(new));
-        assert!(!old_b.exists());
-        assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
+    #[test]
+    fn link_failure_injection_is_thread_local_and_restored() {
+        assert_eq!(LINK_FAILURE.with(|state| state.get()), (None, 0));
+        {
+            let outer = LinkFailureGuard::new(std::io::ErrorKind::TooManyLinks);
+            {
+                let inner = LinkFailureGuard::new(std::io::ErrorKind::PermissionDenied);
+                assert_eq!(inner.calls(), 0);
+            }
+            assert_eq!(
+                LINK_FAILURE.with(|state| state.get().0),
+                Some(std::io::ErrorKind::TooManyLinks)
+            );
+            std::thread::spawn(|| assert_eq!(LINK_FAILURE.with(|state| state.get()), (None, 0)))
+                .join()
+                .unwrap();
+            assert_eq!(outer.calls(), 0);
+        }
+        assert_eq!(LINK_FAILURE.with(|state| state.get()), (None, 0));
     }
 
     #[test]
