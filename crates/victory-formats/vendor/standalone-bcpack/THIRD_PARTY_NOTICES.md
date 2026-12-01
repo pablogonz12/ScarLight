@@ -72,7 +72,7 @@ The `BC6_WIRE` descriptors in `src/startup_stubs/bcpack_tables_extra.inl` adapt
 the BC6H bit layout in `DirectXTex/BC6HBC7.cpp` at revision
 [`a8e5dbf42909aeeb9fcf9c2ae399ae3c06737379`](https://github.com/microsoft/DirectXTex/tree/a8e5dbf42909aeeb9fcf9c2ae399ae3c06737379).
 The BCPack-specific bit ordering is described in
-[the implementation notes](../../docs/experiments/bcpack-standalone.md).
+[the pinned implementation notes](https://github.com/R0Y00/Xbox2Windows/blob/d049001ab9a906588f47868277b77e9a00e27053/docs/experiments/bcpack-standalone.md). Those notes explicitly document ascending high base-endpoint bits in BCPack modes 13 and 14; the original synthetic oracle goldens use that ordering.
 
 ```text
 MIT License

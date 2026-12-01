@@ -1404,16 +1404,36 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Conservative admission charge for temporary payload buffers. Memory
+/// sources are borrowed, but decoding and scatter writes still need room.
+/// Charge BCPack's output staging and native symbol allocation for any
+/// provider selection (also bounds the legacy table decoder's records).
+/// An external provider's private allocations are not visible here.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let bc = ((request.options & BCPACK) >> 1) as u8;
+    let zlib = request.options & ZLIB != 0;
+    let source = u64::from(request.source_size);
+    let destination = u64::from(request.destination_size);
+    let compressed = zlib || bc != 0;
+    let mut bytes = 0;
+    if compressed && request.options & MEMORY_SOURCE == 0 {
+        bytes += source;
     }
+    if zlib && bc != 0 {
+        bytes += u64::from(request.intermediate_size);
+    }
+    if bc != 0 {
+        bytes += destination;
+        bytes += victory_formats::bcpack_builtin::symbol_bytes(bc, destination).unwrap_or(0);
+    }
+    // A page destination may require a separate scatter buffer even for
+    // a raw memory source, or while decoded BCPack output is still held.
+    if request.options & PAGE_DESTINATION != 0 {
+        bytes += if compressed { destination } else { source };
+    }
+    // All request sizes are u32, and the largest symbol charge is 4x
+    // destination size, so the sum and concurrent worker charges fit u64.
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1958,6 +1978,12 @@ fn execute_supported(request: &Request, zlib: bool, bc: u8, provider: Option<&Bc
         source
     };
     if let Some(p @ (BcpackProvider::Builtin | BcpackProvider::Decoder(_))) = provider.filter(|_| bc != 0) {
+        if matches!(p, BcpackProvider::Builtin)
+            && (!victory_formats::bcpack_builtin::minimum_input_bytes(bc).is_some_and(|n| source.len() >= n)
+                || victory_formats::bcpack_builtin::symbol_bytes(bc, size as u64).is_none())
+        {
+            return Err(fail(INVALID_DATA, "BCPack stream shape"));
+        }
         let mut decoded = Vec::new();
         decoded.try_reserve_exact(size).map_err(|_| fail(E_OUTOFMEMORY, "allocating decoded output"))?;
         decoded.resize(size, 0);
@@ -3044,6 +3070,51 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn staging_charges_decode_scratch_for_memory_and_file_requests() {
+        let mut l = lanes(320);
+        l.lanes.insert(0, Lane::new(0, 64));
+        // BC7 uses sixteen u16 lanes with output_size / 8 symbols per lane,
+        // in addition to the output staging allocation. A memory source is
+        // borrowed, but neither of those allocations is free.
+        read(&mut l, 0, MEMORY_SOURCE | (7 << 1), 64);
+        read(&mut l, 0, 7 << 1, 64);
+        l.submit(0, false);
+        let a = l.start().unwrap();
+        assert_eq!(a.staging, 320, "charge BC7 symbols and output");
+        assert!(l.start().is_none(), "another decode must wait for staging");
+        l.finish(&a, Ok(()));
+        let b = l.start().expect("oversized request runs alone");
+        assert_eq!(b.staging, 384);
+        l.finish(&b, Err(INVALID_DATA));
+        assert_eq!(l.staged, 0, "a failed decode releases its budget");
+    }
+
+    #[test]
+    fn staging_accounts_for_intermediate_and_scatter_buffers() {
+        let mut r = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        r.source_size = 64;
+        r.destination_size = 256;
+        r.intermediate_size = 128;
+        for (options, expected) in [
+            (0, 0),
+            (MEMORY_SOURCE, 0),
+            (PAGE_DESTINATION, 64),
+            (PAGE_DESTINATION | MEMORY_SOURCE, 64),
+            (ZLIB, 64),
+            (ZLIB | MEMORY_SOURCE, 0),
+            (ZLIB | PAGE_DESTINATION, 320),
+            (ZLIB | PAGE_DESTINATION | MEMORY_SOURCE, 256),
+            (1 << 1, 64 + 256 + 768),
+            (2 << 1, 64 + 256 + 960),
+            ((7 << 1) | ZLIB | PAGE_DESTINATION, 64 + 128 + 256 + 1024 + 256),
+            ((7 << 1) | ZLIB | PAGE_DESTINATION | MEMORY_SOURCE, 128 + 256 + 1024 + 256),
+        ] {
+            r.options = options;
+            assert_eq!(staging_bytes(&r), expected, "options {options:#x}");
+        }
     }
 
     #[test]

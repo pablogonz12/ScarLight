@@ -1,5 +1,5 @@
 // BCPack format constants reconstructed with synthetic lane streams.
-// No SDK binaries or title data are embedded. See docs/experiments/bcpack-standalone.md.
+// No SDK binaries or title data are embedded. See the vendor README.md and THIRD_PARTY_NOTICES.md.
 // BC6H wire descriptors adapt the MIT-licensed Microsoft DirectXTex BC6HBC7.cpp.
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // SPDX-License-Identifier: MIT

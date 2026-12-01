@@ -517,7 +517,12 @@ extern "system" fn tiling(
         }
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
+            let available = (standard * slices).saturating_sub(first);
+            if out.is_null() {
+                *n = available;
+                return S_OK;
+            }
+            let wanted = available.min(*n);
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
                 let m = &l.mips[mip as usize];
@@ -793,6 +798,20 @@ mod tests {
             ),
             E_FAIL
         );
+        assert_eq!(release(c), 0);
+    }
+
+    #[test]
+    fn tiling_count_only_returns_available_subresources() {
+        let c = create(&desc(256, 256, 0, 98, 0x10a));
+        for capacity in [0, 4, u32::MAX] {
+            for (first, available) in [(0, 1), (1, 0), (u32::MAX, 0)] {
+                let mut count = capacity;
+                assert_eq!(tiling(c, std::ptr::null_mut(), std::ptr::null_mut(),
+                    std::ptr::null_mut(), &mut count, first, std::ptr::null_mut()), S_OK);
+                assert_eq!(count, available, "count-only query is not limited by input capacity");
+            }
+        }
         assert_eq!(release(c), 0);
     }
 

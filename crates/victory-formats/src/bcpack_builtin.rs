@@ -17,12 +17,38 @@ fn avx2_available() -> bool {
     { false }
 }
 
+fn lanes(kind: u8) -> Option<u64> {
+    Some(match kind {
+        1 | 3..=5 => 12,
+        2 => 15,
+        6 | 7 => 16,
+        _ => return None,
+    })
+}
+
+/// Every lane must have at least its two-byte fragment header.
+pub fn minimum_input_bytes(kind: u8) -> Option<usize> {
+    lanes(kind).map(|n| n as usize * 2)
+}
+
+/// Size of the native decoder's lane-symbol allocation for whole blocks.
+/// The decoder allocates output_bytes / 8 u16 symbols per lane. Keep the
+/// arithmetic checked so callers can use it to admit work before decoding.
+pub fn symbol_bytes(kind: u8, output_bytes: u64) -> Option<u64> {
+    let lanes = lanes(kind)?;
+    let block = if matches!(kind, 1 | 4) { 8 } else { 16 };
+    if output_bytes == 0 || !output_bytes.is_multiple_of(block) {
+        return None;
+    }
+    (output_bytes / 8).checked_mul(lanes)?.checked_mul(2)
+}
+
 fn decode_on(kind: u8, input: &[u8], output: &mut [u8], avx2: bool) -> Result<(), DecodeError> {
-    if !(1..=7).contains(&kind) || input.is_empty() || output.is_empty() {
+    if !minimum_input_bytes(kind).is_some_and(|n| input.len() >= n)
+        || symbol_bytes(kind, output.len() as u64).is_none()
+    {
         return Err(DecodeError);
     }
-    let block = if matches!(kind, 1 | 4) { 8 } else { 16 };
-    if !output.len().is_multiple_of(block) { return Err(DecodeError); }
     // SAFETY: the disjoint slices remain valid for the duration of the call;
     // the C bridge catches C++ exceptions, and the AVX2 unit is CPU/OS gated.
     let ok = unsafe {
@@ -62,6 +88,25 @@ mod tests {
             decode(kind, input, &mut out).unwrap();
             assert_eq!(out, expected, "selected path format {kind}");
         }
+    }
+
+    #[test]
+    fn lane_headers_and_scratch_match_all_decoder_formats() {
+        let bytes = 256u64 << 20;
+        for (kind, lanes) in [(1, 12), (2, 15), (3, 12), (4, 12), (5, 12), (6, 16), (7, 16)] {
+            assert_eq!(minimum_input_bytes(kind), Some(lanes * 2));
+            assert_eq!(symbol_bytes(kind, bytes), Some(bytes / 8 * lanes as u64 * 2));
+            let mut output = [0xa5; 16];
+            for size in 0..lanes * 2 {
+                assert!(decode(kind, &[0; 32][..size], &mut output).is_err());
+                assert_eq!(output, [0xa5; 16]);
+            }
+        }
+        assert_eq!(symbol_bytes(7, bytes), Some(1 << 30));
+        assert_eq!(symbol_bytes(7, u64::MAX - 15), None);
+        assert_eq!(symbol_bytes(7, 17), None);
+        assert_eq!(minimum_input_bytes(0), None);
+        assert_eq!(symbol_bytes(8, 16), None);
     }
 
     #[test]

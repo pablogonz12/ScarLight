@@ -822,6 +822,12 @@ inline bool decode_lanes_on(int path, const uint8_t* input, size_t input_size,
                             const uint8_t* alphabet_bits, size_t num_lanes,
                             size_t target_symbols_per_lane,
                             std::vector<uint16_t>& symbols) {
+    // Every lane needs a header before it can emit symbols. Reject
+    // truncated inputs before any path reserves its lane-symbol buffer.
+    if (num_lanes == 0 || num_lanes > 16 ||
+        input_size < 2 * num_lanes ||
+        target_symbols_per_lane == 0 || target_symbols_per_lane > UINT32_MAX ||
+        target_symbols_per_lane > symbols.max_size() / num_lanes) return false;
     switch (path) {
     case LANE_PATH_REFERENCE:
         return decode_lanes_reference(input, input_size, alphabet_bits, num_lanes, target_symbols_per_lane, symbols);
