@@ -55,9 +55,28 @@ refuse() {
   [ ! -e "$T/call.json" ]
   grep -q 'scarlight: .*BCPack' "$T/stderr"
 }
+no_provider() {
+  for mode in dry normal; do
+    dry=()
+    [ "$mode" = dry ] && dry=(SCARLIGHT_DRY_RUN=1)
+    rm -f "$T/call.json"
+    invoke "${dry[@]}" bash "$TOOL/scarlight" run "$T/generated executable"
+    python3 - "$T/call.json" "$T/generated executable" "$mode" <<'PYTEST'
+import json,sys
+c=json.load(open(sys.argv[1]))
+assert c['argv'][1:]==['run','Z:' + sys.argv[2].replace('/',chr(92))]+(['--execute'] if sys.argv[3]=='normal' else []), c
+assert c['env']['WINEDLLOVERRIDES']=='d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b'
+PYTEST
+    if [ "$mode" = normal ]; then
+      grep -q 'BCPack decoding unavailable' "$T/stderr"
+    else
+      ! grep -q 'BCPack decoding unavailable' "$T/stderr"
+    fi
+  done
+}
 bash -n "$TOOL/scarlight"
 version 11.14.18
-refuse
+no_provider
 refuse "SCARLIGHT_BCPACK_TABLES=$TABLE"
 refuse "SCARLIGHT_BCPACK_BLAKE3=$HASH"
 refuse "SCARLIGHT_BCPACK_TABLES=relative" "SCARLIGHT_BCPACK_BLAKE3=$HASH"
@@ -134,7 +153,7 @@ rm -f "$TOOL/scarlight.conf"
 # The same provider-aware wrapper must not silently drop options after renumbering.
 for v in 11.14.12 11.14.17 11.14.18 11.14.19 untagged; do
   if [ "$v" = untagged ]; then rm -f "$TOOL/VERSION"; else version "$v"; fi
-  refuse
+  no_provider
   refuse "SCARLIGHT_BCPACK_DLL=$DLL"
   refuse "SCARLIGHT_BCPACK_DLL=$DLL" "SCARLIGHT_BCPACK_DLL_BLAKE3=$HASH" "WINEDLLOVERRIDES=decoder=b"
   invoke "SCARLIGHT_BCPACK_DLL=$DLL" "SCARLIGHT_BCPACK_DLL_BLAKE3=$HASH" bash "$TOOL/scarlight" run "$T/generated executable" --execute
