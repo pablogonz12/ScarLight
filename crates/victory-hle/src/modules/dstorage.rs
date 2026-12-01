@@ -1215,7 +1215,9 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        // A raw read into its destination consumes no staging, even while
+        // a single oversized decode holds more than the configured budget.
+        if staging != 0 && self.staged > 0 && self.staged + staging > self.staging {
             #[cfg(feature = "diagnostics")]
             if let Some((_, read)) = lane.reads.front_mut() {
                 read.note.staging_since.get_or_insert_with(std::time::Instant::now);
@@ -1246,7 +1248,9 @@ impl Lanes {
         #[cfg(feature = "diagnostics")]
         for lane in self.lanes.values_mut() {
             if let Some((_, read)) = lane.reads.front_mut()
-                && (self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging)
+                && (self.staged == 0
+                    || staging_bytes(&read.request) == 0
+                    || self.staged + staging_bytes(&read.request) <= self.staging)
                 && let Some(since) = read.note.staging_since.take()
             {
                 read.note.staging_ns += since.elapsed().as_nanos() as u64;
@@ -3115,6 +3119,30 @@ mod tests {
             r.options = options;
             assert_eq!(staging_bytes(&r), expected, "options {options:#x}");
         }
+    }
+
+    #[test]
+    fn zero_staging_read_runs_while_oversized_decode_holds_budget() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 500);
+        read(&mut l, 0, 0, 1000);
+        read(&mut l, 0, ZLIB, 60);
+        l.submit(0, false);
+
+        let oversized = l.start().expect("one oversized decode may start alone");
+        assert_eq!(oversized.staging, 500);
+        let raw = l.start().expect("zero-staging read needs no staging budget");
+        assert_eq!(raw.staging, 0);
+        assert_eq!(l.staged, 500);
+        assert!(l.start().is_none(), "positive staging still waits");
+        l.finish(&raw, Ok(()));
+        assert!(l.start().is_none(), "raw completion releases no staging");
+        l.finish(&oversized, Ok(()));
+        let next = l.start().expect("budget released");
+        assert_eq!(next.staging, 60);
+        l.finish(&next, Ok(()));
+        assert_eq!(l.staged, 0);
     }
 
     #[test]
