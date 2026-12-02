@@ -1,4 +1,4 @@
-    use super::switches::{OMOD_ZERO, SBUFFER_TERM, force as force_switch};
+    use super::switches::{OMOD_ZERO, SBUFFER_TERM, force as force_switch, forced};
     use super::{
         Lowered, Numeric, Parts, TEST_GROUP_SPLIT, USER_GROUP_BASE, buffer_format, half_shift, lower,
     };
@@ -8,6 +8,40 @@
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn with_switch<T>(name: &'static str, value: bool, f: impl FnOnce() -> T) -> T {
+        struct Restore(&'static str, Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                force_switch(self.0, self.1);
+            }
+        }
+        let _restore = Restore(name, forced(name));
+        force_switch(name, Some(value));
+        f()
+    }
+
+    #[test]
+    fn scoped_switch_restores_previous_override_on_unwind_and_stays_thread_local() {
+        for name in [OMOD_ZERO, SBUFFER_TERM] {
+            assert_eq!(forced(name), None);
+            for previous in [false, true] {
+                with_switch(name, previous, || {
+                    assert_eq!(forced(name), Some(previous));
+                    assert_eq!(std::thread::spawn(move || forced(name)).join().unwrap(), None);
+                    let result = std::panic::catch_unwind(|| {
+                        with_switch(name, !previous, || {
+                            assert_eq!(forced(name), Some(!previous));
+                            panic!("exercise restoration");
+                        });
+                    });
+                    assert!(result.is_err());
+                    assert_eq!(forced(name), Some(previous));
+                });
+            }
+            assert_eq!(forced(name), None);
+        }
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
@@ -187,26 +221,28 @@
     fn write_f_omod_flushes_neg_zero_with_fcmp_oeq() {
         // A plain add has no signed-zero flush; an omod compares against +0
         // because RDNA2 flushes -0.0 there and IEEE FMul keeps it.
-        let plain = lower_with(&v_add_f32_omod(0), vec![], vec![]).unwrap();
-        assert!(
-            !plain.has_fcmp_oeq,
-            "v_add_f32 without omod must not emit fcmp oeq"
-        );
-        for omod in 1..=3 {
-            let lowered = lower_with(&v_add_f32_omod(omod), vec![], vec![]).unwrap();
+        with_switch(OMOD_ZERO, true, || {
+            let plain = lower_with(&v_add_f32_omod(0), vec![], vec![]).unwrap();
             assert!(
-                lowered.has_fcmp_oeq,
-                "v_add_f32 omod={omod} must emit fcmp oeq to flush -0.0"
+                !plain.has_fcmp_oeq,
+                "v_add_f32 without omod must not emit fcmp oeq"
             );
-        }
+            for omod in 1..=3 {
+                let lowered = lower_with(&v_add_f32_omod(omod), vec![], vec![]).unwrap();
+                assert!(
+                    lowered.has_fcmp_oeq,
+                    "v_add_f32 omod={omod} must emit fcmp oeq to flush -0.0"
+                );
+            }
+        });
         // `VICTORY_SHADER_OMOD_ZERO=0` takes the flush away again.
-        force_switch(OMOD_ZERO, Some(false));
-        let off = lower_with(&v_add_f32_omod(1), vec![], vec![]).unwrap();
-        force_switch(OMOD_ZERO, None);
-        assert!(
-            !off.has_fcmp_oeq,
-            "VICTORY_SHADER_OMOD_ZERO=0 must drop the fcmp oeq"
-        );
+        with_switch(OMOD_ZERO, false, || {
+            let off = lower_with(&v_add_f32_omod(1), vec![], vec![]).unwrap();
+            assert!(
+                !off.has_fcmp_oeq,
+                "VICTORY_SHADER_OMOD_ZERO=0 must drop the fcmp oeq"
+            );
+        });
     }
 
     /// Lowers a compute program with the root parameters `layout` (in user
@@ -427,18 +463,18 @@
                 .unwrap()
                 .smem_buffer_bytes
         };
-        assert_eq!(bytes(3, 3), vec![0], "3+3 must not carry to byte 4");
-        assert_eq!(bytes(0, 0), vec![0]);
-        assert_eq!(bytes(4, 0), vec![4]);
-        assert_eq!(bytes(0, 4), vec![4]);
-        assert_eq!(bytes(5, 7), vec![8], "(5&~3)+(7&~3) = 8");
+        with_switch(SBUFFER_TERM, true, || {
+            assert_eq!(bytes(3, 3), vec![0], "3+3 must not carry to byte 4");
+            assert_eq!(bytes(0, 0), vec![0]);
+            assert_eq!(bytes(4, 0), vec![4]);
+            assert_eq!(bytes(0, 4), vec![4]);
+            assert_eq!(bytes(5, 7), vec![8], "(5&~3)+(7&~3) = 8");
+        });
         // `VICTORY_SHADER_SBUFFER_TERM=0` sums the terms untruncated.
-        force_switch(SBUFFER_TERM, Some(false));
-        let off = bytes(3, 3);
-        let also = bytes(5, 7);
-        force_switch(SBUFFER_TERM, None);
-        assert_eq!(off, vec![6], "3+3 untruncated");
-        assert_eq!(also, vec![12], "5+7 untruncated");
+        with_switch(SBUFFER_TERM, false, || {
+            assert_eq!(bytes(3, 3), vec![6], "3+3 untruncated");
+            assert_eq!(bytes(5, 7), vec![12], "5+7 untruncated");
+        });
     }
 
     #[test]

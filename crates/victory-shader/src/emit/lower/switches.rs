@@ -65,7 +65,7 @@ pub(crate) fn force(name: &'static str, value: Option<bool>) {
 
 /// The forced value of `name` on this thread, if any (see [`force`]).
 #[cfg(test)]
-fn forced(name: &'static str) -> Option<bool> {
+pub(crate) fn forced(name: &'static str) -> Option<bool> {
     FORCED.with(|f| f.borrow().iter().find(|&&(n, _)| n == name).map(|&(_, v)| v))
 }
 
