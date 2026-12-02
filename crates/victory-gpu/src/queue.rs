@@ -1467,27 +1467,27 @@ mod tests {
         let (upload, data) = host.upload_buffer(64).unwrap();
         let back = host.read_back_buffer(64).unwrap();
         let expected: Vec<u8> = (0..64).map(|i| (i * 13 + 17) as u8).collect();
-        let mut actual = [0xa5u8; 64];
+        let actual = std::sync::Arc::new(std::sync::Mutex::new([0xa5u8; 64]));
         // SAFETY: the upload mapping and live buffers belong to this fixture.
         unsafe {
             std::ptr::copy_nonoverlapping(expected.as_ptr(), data, 64);
             recording.list.CopyBufferRegion(&back, 0, &upload, 0, 64);
         }
         recording.keep(&upload);
-        recording.defer_read_back(back, actual.as_mut_ptr(), [64, 1, 64]);
+        recording.defer_test_read_back(back, actual.clone());
         assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
         assert_eq!(wait(q, gate, 1), S_OK);
         execute(q, 1, &list);
         assert_eq!(signal(q, done, 9), S_OK);
         assert_eq!(crate::fence::completed(done), 0);
-        assert_eq!(actual, [0xa5; 64], "held copy must not run before its wait");
+        assert_eq!(*actual.lock().unwrap(), [0xa5; 64], "held copy must not run before its wait");
         // The title's original list/allocator ownership ends before the
         // queue can proceed; the detached work retains its GPU resources.
         assert_eq!(release_fixture(list), 0);
         assert_eq!(release_fixture(allocator), 0);
         crate::fence::set(gate, 1);
         assert_eq!(wait_null(done, 9), S_OK);
-        assert_eq!(&actual[..], expected.as_slice());
+        assert_eq!(&actual.lock().unwrap()[..], expected.as_slice());
         // SAFETY: live host device.
         unsafe { host.device.GetDeviceRemovedReason().unwrap(); }
         // Finish the worker's scan and late landing before expecting

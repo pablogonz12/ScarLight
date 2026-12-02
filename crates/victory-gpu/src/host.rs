@@ -1561,6 +1561,20 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn deferred_readback_fixture_retains_destination_on_unwind() {
+        use std::sync::{Arc, Mutex};
+        let mut deferred = super::Deferred::default();
+        let owner = Arc::new(Mutex::new([0xa5u8; 64]));
+        let weak = Arc::downgrade(&owner);
+        let address = deferred.retain_test_backing(owner.clone());
+        assert_ne!(address, 0);
+        drop(owner); // The fixture unwound before its queued copy completed.
+        assert!(weak.upgrade().is_some(), "queued destination lost its owner");
+        drop(deferred);
+        assert!(weak.upgrade().is_none(), "retired recording leaked its backing");
+    }
+
+    #[test]
     fn mapped_epoch_never_completes_a_later_entry() {
         let mut epoch = super::ProbeEpoch::default();
         let first = 1;
@@ -2913,11 +2927,16 @@ enum Step {
     Placed(place::Placed),
 }
 
+#[cfg(test)]
+pub(crate) type TestReadback = std::sync::Arc<Mutex<[u8; 64]>>;
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    #[cfg(test)]
+    test_readback_owners: Vec<(usize, TestReadback)>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -2965,6 +2984,15 @@ struct Deferred {
 }
 
 impl Deferred {
+    // Keep the fixture's allocation with the detached recording, even if
+    // the test thread unwinds before the GPU copy lands.
+    #[cfg(test)]
+    fn retain_test_backing(&mut self, owner: TestReadback) -> usize {
+        let address = owner.lock().unwrap().as_mut_ptr() as usize;
+        self.test_readback_owners.push((address, owner));
+        address
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4664,7 +4692,18 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    let deferred = list.deferred();
+    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+        // The fixture may inspect its destination or unwind while a worker
+        // lands the copy. Hold its owner and synchronize both CPU accesses.
+        #[cfg(test)]
+        let mut test_destination = deferred.test_readback_owners.iter()
+            .find(|(address, _)| address == at)
+            .map(|(_, owner)| owner.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(test)]
+        let dst = test_destination.as_mut().map_or(*at as *mut u8, |bytes| bytes.as_mut_ptr());
+        #[cfg(not(test))]
+        let dst = *at as *mut u8;
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -4673,7 +4712,7 @@ fn read_backs(list: &HostList) {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), dst.add(line * pitch), *row);
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
@@ -7916,6 +7955,14 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// A test-owned destination, retained until the recording is retired.
+    #[cfg(test)]
+    pub(crate) fn defer_test_read_back(&self, buffer: ID3D12Resource, owner: TestReadback) {
+        let mut deferred = self.deferred();
+        let at = deferred.retain_test_backing(owner);
+        deferred.backs.push((buffer, at, [64, 1, 64]));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
