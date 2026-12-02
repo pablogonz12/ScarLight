@@ -1,0 +1,79 @@
+name: Windows isolated GPU diagnostics
+
+on:
+  push:
+    branches:
+      - ci/pr364-windows-repro
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - test: indirect::tests::verifier_mesh_grid_readback
+            kind: mesh
+          - test: lightprobe::tests::the_passes_build
+            kind: lightprobe
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 247f37436db422be714b1363e2d1b37d49f18888
+          persist-credentials: false
+      - name: Verify checkout and inventory adapters
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = '247f37436db422be714b1363e2d1b37d49f18888'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {
+            throw "Unexpected checkout: $actual"
+          }
+          $adapters = @(Get-CimInstance Win32_VideoController)
+          if ($adapters.Count -eq 0) { throw 'No adapter inventory; inconclusive' }
+          $adapters | Select-Object Name, AdapterCompatibility, DriverVersion, Status |
+            Format-List | Out-String | Write-Host
+          Write-Host 'WMI inventory does not identify the D3D12-selected adapter.'
+          Write-Host "Candidate source: $actual"
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Run exact test in its own job
+        shell: pwsh
+        env:
+          TEST_NAME: ${{ matrix.test }}
+          TEST_KIND: ${{ matrix.kind }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Remove-Item Env:VICTORY_D3D12_WARP -ErrorAction SilentlyContinue
+          $testName = $env:TEST_NAME
+          $listed = @(& cargo test -p victory-gpu --lib --locked -- --list 2>&1)
+          $listExit = $LASTEXITCODE
+          $listed | ForEach-Object { Write-Host "$_" }
+          if ($listExit -ne 0) { exit $listExit }
+          if (@($listed | Where-Object { "$_" -ceq "${testName}: test" }).Count -ne 1) {
+            Write-Host 'INCONCLUSIVE: exact test missing or duplicated.'
+            exit 2
+          }
+          & cargo test -p victory-gpu --lib --locked -- $testName --exact --nocapture --test-threads=1 2>&1 |
+            Tee-Object -Variable output | ForEach-Object { Write-Host "$_" }
+          $testExit = $LASTEXITCODE
+          Write-Host "Cargo test exit: $testExit"
+          if ($testExit -ne 0) { exit $testExit }
+          if ($env:TEST_KIND -eq 'lightprobe') {
+            Write-Host 'INCONCLUSIVE: a passing lightprobe test can return without a host device.'
+            exit 2
+          }
+          $text = $output -join "`n"
+          if ($text -notmatch 'stage: adapter vendor=0x[0-9a-f]+ flags=0x[0-9a-f]+' -or
+              $text -notmatch 'mesh path mode=2 ' -or
+              $text -notmatch 'mesh paths verified: normal/window/batch') {
+            Write-Host 'INCONCLUSIVE: required adapter or mesh execution evidence is absent.'
+            exit 2
+          }
+          Write-Host 'Mesh assertions passed; the logged adapter is not proof of RADV or AMD.'
