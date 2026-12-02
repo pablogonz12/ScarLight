@@ -276,22 +276,55 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    /// Null-event completion must wait for a real later signal, rather
-    /// than returning E_NOTIMPL before the signaling thread runs.
+    /// A real later signal must satisfy a positive wait budget. Keep
+    /// this fixture independent of the user's fail-fast environment.
     #[cfg(windows)]
     #[test]
     fn null_event_wait_accepts_a_later_signal() {
+        use std::time::Duration;
         let mut f = std::ptr::null();
         assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
         let at = f as usize;
+        let (start, ready) = std::sync::mpsc::channel();
         let signaler = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            set(at as This, 7);
+            // Do not signal until the actual wait requests progress.
+            if ready.recv().is_ok() {
+                set(at as This, 7);
+                true
+            } else {
+                false
+            }
         });
-        let result = set_event_on_completion(f, 7, std::ptr::null_mut());
-        signaler.join().unwrap();
+        let mut start = Some(start);
+        let result = wait_for_value(fence(f), 7, Duration::from_secs(2), || {
+            if let Some(start) = start.take() {
+                start.send(()).unwrap();
+            }
+        });
+        drop(start);
+        let signaled = signaler.join().unwrap();
+        assert_eq!(completed(f), 7);
         assert_eq!(release(f), 0);
-        assert_eq!(result, S_OK, "null-event wait must accept a later signal");
+        assert!(signaled && result, "positive null-event wait must accept a later signal");
+    }
+
+    /// Zero is a supported configuration, not a failed positive wait.
+    #[cfg(windows)]
+    #[test]
+    fn null_event_wait_zero_budget_is_fail_fast() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let zero = std::time::Duration::ZERO;
+        let unmet = wait_for_value(fence(f), 7, zero, || panic!("zero budget must not request progress"));
+        if block_ms() == 0 {
+            assert_eq!(set_event_on_completion(f, 7, std::ptr::null_mut()), E_NOTIMPL);
+        }
+        assert_eq!(completed(f), 0);
+        set(f, 7);
+        let met = wait_for_value(fence(f), 7, zero, || panic!("an already met wait needs no progress"));
+        assert_eq!(set_event_on_completion(f, 7, std::ptr::null_mut()), S_OK);
+        assert_eq!(release(f), 0);
+        assert!(!unmet && met);
     }
 
     #[cfg(windows)]
