@@ -93,7 +93,16 @@ else
     fi
   fi
   if [ -z "$PROTON" ]; then
-    PROTON="$(cd "$DEST" && { ls -d GE-Proton* Proton* 2>/dev/null || true; } | sort -V | tail -1)"
+    # Rank only usable installations; an incomplete upgrade must not hide
+    # an older Proton. Keep directory names intact, including whitespace.
+    PROTON="$(
+      cd "$DEST"
+      for name in GE-Proton* Proton*; do
+        if [ -f "$name/files/bin/wine" ] && [ -x "$name/files/bin/wine" ]; then
+          printf '%s\0' "$name"
+        fi
+      done | sort -zV | tail -z -n 1 | tr -d '\000'
+    )"
   fi
   [ -n "$PROTON" ] && [ -x "$DEST/$PROTON/files/bin/wine" ] || {
     echo "no Proton with Wine in $DEST; install GE-Proton or pass --proton" >&2

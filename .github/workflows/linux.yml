@@ -59,6 +59,8 @@ jobs:
           shellcheck -x -S warning "${scripts[@]}"
       - name: Steam tool package and run identity
         run: bash tests/steam-compat-log-identity.sh
+      - name: Source installer Proton discovery
+        run: bash tests/source-proton-discovery.sh
       - uses: actions/upload-artifact@v7
         with:
           name: victory-windows-x86_64
