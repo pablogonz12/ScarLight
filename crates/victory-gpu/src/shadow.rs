@@ -1546,10 +1546,9 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
 /// [`Shadow::differing`] cuts them) of its range whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
-/// work of about [`WIDE_JOB`] bytes that hold whole pieces. Of a range
-/// whose copy's snapshot outlives the submission only the pages its
-/// shaders wrote are looked at, and this look's page among the others
-/// (`crate::picked`); what is found there is learned for the looks after.
+/// work of about [`WIDE_JOB`] bytes that hold whole pieces. Every
+/// declared byte must be compared before completion releases pending
+/// protection, including pages with kept snapshots (`crate::picked`).
 fn find_pieces(scans: Vec<Scan>) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
@@ -1601,8 +1600,7 @@ fn find_pieces(scans: Vec<Scan>) -> Vec<Vec<(usize, usize)>> {
         // submission still walks every page (`crate::picked`).
         let turn = crate::picked::next_turn(scan.id);
         let (data, before, start) = (scan.data, scan.before, scan.start);
-        // The spans of the range this look examines (`crate::picked`), or
-        // the range whole.
+        // Completion requires full coverage even when a snapshot is kept.
         let mut place = 0;
         let ranges = crate::picked::spans_for_turn(turn, scan.id, start, scan.from, scan.to, scan.baseline.as_deref());
         for (from, to) in ranges {
@@ -1716,6 +1714,51 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+    }
+
+    // A completed range loses its pending-write protection in copy_back_done.
+    // Even a kept snapshot cannot justify omitting an unknown GPU write.
+    #[test]
+    fn completed_compare_covers_kept_snapshot_pages() {
+        let len = 66 * PIECE + 23;
+        let old = vec![0u8; len];
+        let mut now = old.clone();
+        for page in 0..66 {
+            if page != 12 {
+                now[page * PIECE + 17] = 0xa5;
+            }
+        }
+        for (id, start, from, to) in [
+            (u64::MAX - 269, 0, 0, len),
+            (u64::MAX - 270, 4096, 13, len - 5),
+        ] {
+            crate::picked::forget(id);
+            let first = (start + from) / PIECE;
+            let last = (start + to - 1) / PIECE;
+            let baseline = (first..=last)
+                .map(|page| page * PIECE >= start + from && (page + 1) * PIECE <= start + to)
+                .collect();
+            let mut expected = Vec::new();
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - (start + at) % PIECE).min(to - at);
+                if now[at..at + n] != old[at..at + n] {
+                    expected.push((at, n));
+                }
+                at += n;
+            }
+            let actual = find_pieces(vec![Scan {
+                data: now.as_ptr() as usize,
+                before: old.as_ptr() as usize,
+                start,
+                from,
+                to,
+                id,
+                baseline: Some(baseline),
+            }]);
+            crate::picked::forget(id);
+            assert_eq!(actual, vec![expected], "start={start}, range={from}..{to}");
+        }
     }
 
     /// The pieces found on several threads are the ones a walk piece by

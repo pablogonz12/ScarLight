@@ -1,30 +1,12 @@
-//! Of a declared range, only the 64 KiB pages the shaders wrote are
-//! compared (`VICTORY_PICKED_WRITES=1`; off by default).
+//! Experimental CPU-shadow compare selection (currently disabled).
 //!
-//! A submission declares the ranges its unordered-access views cover, and
-//! every byte of them is compared with the copy's bytes from before it
-//! (`crate::shadow::find_all`): a title buffer's views are declared whole,
-//! so a shader that sets a few words of a 24 MB buffer costs a compare of
-//! 24 MB. Most of a declared range was not written. Which pages were is
-//! learned from the compares themselves: a page that differed is looked at
-//! again every time, on the ground that a page written once is written
-//! again; of the others, one page in [`slice`] is looked at each time, in
-//! turn, so that every page of a range is looked at once in 64 submissions
-//! and nothing stays missed. The turn is the pass's, not a range's
-//! (`next_turn`): every page of every span of a submission is looked at on
-//! the same rule, so a copy with two spans in one submission covers both.
-//! Ranges of at most [`slice`] pages are compared whole: the rotation would
-//! find a change there late for no saving.
+//! A kept snapshot is not sufficient to omit a page: completion removes
+//! the range from the pending-write set, after which a title write can
+//! refresh the page and destroy an unexamined GPU write. Until omitted
+//! pages retain protection through refresh and eventual landing, the
+//! production compare must cover every declared byte.
 //!
-//! What is found late is not landed late, and nothing is lost, as long as
-//! the page's bytes and their reference stay as they are between looks:
-//! the compare reads the copy against its snapshot, and a page left out
-//! keeps both, so the difference is still there when its turn comes and is
-//! then put back into title memory as any other (`Shadow::copy_back`). That
-//! is why only pages whose snapshot piece is *kept* and current are left
-//! out (`Shadow::baseline_pages`: `VICTORY_KEEP_SNAPSHOTS=1`, a piece
-//! taken whole and not taken again since), and why unwatched memory, which
-//! a refresh copies whole, is never left out.
+//! The rotation planner remains available for its independent tests.
 //!
 //! The idea, the rotation and the numbers are
 //! avatarmanz/VIctory-7900XTX's (`VICTORY_PICKED_WRITES`, 69 -> 6 ms of
@@ -52,20 +34,17 @@ fn small() -> usize {
     slice().max(1)
 }
 
-/// Whether picked writes are on. Off unless `VICTORY_PICKED_WRITES=1`.
+/// CPU-shadow omission is disabled until unexamined writes can be retained
+/// across refresh. Recognize old configurations and explain the fallback.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_PICKED_WRITES").is_some_and(|v| v == "1") {
-            return false;
-        }
-        if !std::env::var_os("VICTORY_KEEP_SNAPSHOTS").is_some_and(|v| v == "1") {
+        if std::env::var_os("VICTORY_PICKED_WRITES").is_some_and(|v| v == "1") {
             tracing::warn!(
-                "VICTORY_PICKED_WRITES=1 needs VICTORY_KEEP_SNAPSHOTS=1 (a page left out is only found again if \
-                 its snapshot piece is kept and current); every declared range is compared whole"
+                "VICTORY_PICKED_WRITES=1: selective CPU-shadow comparison is disabled until skipped writes can be retained; every declared range is compared whole"
             );
         }
-        true
+        false
     })
 }
 
@@ -180,12 +159,14 @@ pub(crate) fn spans(
     out
 }
 
-/// Without a retained turn, comparing the whole range prevents starvation.
+/// The production completion scan must compare the entire range, even
+/// when a caller supplies kept-snapshot metadata. A completed range no
+/// longer protects skipped GPU writes against a later title refresh.
 pub(crate) fn spans_for_turn(
-    turn: Option<u64>, id: u64, start: usize, from: usize, to: usize, baseline: Option<&[bool]>,
+    turn: Option<u64>, id: u64, start: usize, from: usize, to: usize, _baseline: Option<&[bool]>,
 ) -> Vec<(usize, usize)> {
     match turn {
-        Some(turn) => spans(turn, id, start, from, to, baseline),
+        Some(turn) => spans(turn, id, start, from, to, None),
         None if from < to => vec![(from, to)],
         None => Vec::new(),
     }
