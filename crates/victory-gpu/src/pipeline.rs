@@ -952,6 +952,10 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
+    // These tests reset process-wide drop counters.
+    #[cfg(windows)]
+    static DROP_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
             .shaders
@@ -1009,6 +1013,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_refused_pipeline_counts_its_drops_apart_from_one_still_being_made() {
+        let _guard = DROP_COUNTER_TEST_LOCK.lock().unwrap();
         let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
         let none = || Bytecode {
             code: std::ptr::null(),
@@ -1060,6 +1065,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_skip_on_purpose_is_counted_apart_from_the_pipeline_gaps() {
+        let _guard = DROP_COUNTER_TEST_LOCK.lock().unwrap();
         let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
         let none = || Bytecode {
             code: std::ptr::null(),

@@ -1,5 +1,11 @@
 # Credits
 
+- **AscilCH [#561](https://github.com/fxceless/victory-fork/pull/561)**, GPL-3.0:
+  assign the partial tail of a split wave64 compute group a fixed thread-ID range.
+
+- **Marvis [da82e444](https://github.com/Marvisak/VIctory/commit/da82e444)**, GPL-3.0:
+  correctly rounded normalized buffer format conversion.
+
 - **GrapeJuice429 [#29](https://github.com/pablogonz12/Scarlight/pull/29)**, GPL-3.0:
   diagnostics for previewing a selected render target.
 - **Duff [c430b1de](https://github.com/Marvisak/VIctory/commit/c430b1de)**, GPL-3.0:
@@ -7,7 +13,7 @@
 - **Marvisak/VIctory [13091f6e](https://github.com/Marvisak/VIctory/commit/13091f6e)**, GPL-3.0:
   array level queries use spatial coordinates only.
 
-Scarlight is a port of **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
+ScarLight is a port of **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
 GPL-3.0. Its history, authorship and commit dates are kept.
 
 The lists below are every author with a commit in this tree on `main`, plus the contributors named
@@ -52,6 +58,8 @@ the design and the author are credited in the commit's `Co-authored-by:` and her
   runtime placeholder reservation's mapped runs come off the views the GPU side already keeps, so the guards note its
   holes absent instead of a failing `VirtualProtect` and a `VirtualQuery` a block, and the copies' committed-byte
   counts skip the kernel too (`crates/victory-gpu/src/inplace.rs`, `guards.rs`, `VICTORY_PLACEHOLDER_FAST=0` off).
+
+- **brainbudt [VIctory #2796](https://github.com/Marvisak/VIctory/pull/2796)**, GPL-3.0: GFX10 instruction-start bitmap decoder.
 
 ## Design notes
 
@@ -405,12 +413,20 @@ D
 - **Belobug**, [e70e031c](https://github.com/Belobug/VIctory-Belobug-AMD/commit/e70e031cf): accept native shader code stored without its wrapper.
 - **Manuel Pérez**, [VIctory #114](https://github.com/Marvisak/VIctory/pull/114): run failed asynchronous call cleanup outside the completion lock.
 - **Senchsus**, [VIctory #682](https://github.com/Marvisak/VIctory/pull/682): legacy multiply treats denormal operands as zero.
+- **Marvis**, [typed integer buffer access](https://github.com/Marvisak/VIctory/commit/4243a96a7): preserve 16-bit data through integer buffer views.
 - **Marvis**, [shader UAV flags](https://github.com/Marvisak/VIctory/commit/a1a2077a3d9ab6bf51d457c1a3f86db166554446): declare UAV usage outside pixel and compute stages.
 - **CaravelaLabs**, [shader decoder change](https://github.com/Belobug/VIctory-Belobug-AMD/commit/3d71ad1a6547836ac1dbd19bfab2d759c965d307): decode the ATC probe immediate, resource width, and cache flags.
+
+- **Luiz Otavio Mello de Campos**, [scalar quadmask lowering](https://github.com/Marvisak/VIctory/commit/c3a04e2e4164523f38ffceec23509a0ba4316856): scalar quad-mask instruction lowering and tests.
 - **SpaghettiMaster545**, [fxceless/victory-fork #907](https://github.com/fxceless/victory-fork/pull/907), GPL-3.0: preserve early depth and stencil testing for eligible pixel shaders.
 - **beamdotdev**, [fxceless/victory-fork #1146](https://github.com/fxceless/victory-fork/pull/1146), GPL-3.0: reset settled submission lists on an optional background thread.
 - **Key**, [fxceless/victory-fork #1044](https://github.com/fxceless/victory-fork/pull/1044), GPL-3.0: size DirectStorage workers to physical cores and allow an override.
 
 - **Rareuncommon**, [vector sum of absolute differences](https://github.com/Marvisak/VIctory/commit/5d6889e8b): lower vector SAD variants.
 - **AnoHunted**, [signed nibble conversion](https://github.com/Marvisak/VIctory/commit/78c12677e): lower `v_cvt_off_f32_i4` and test its conversion.
+- **Oğuz Akın**, Belobug/VIctory-Belobug-AMD `acbeb30b3`, GPL-3.0: validate stack and unwind metadata before walking sampled thread stacks.
+- **gomeaw**, Belobug/VIctory-Belobug-AMD commit 7348b80aa, GPL-3.0: include implicit lane inputs in wave uniformity proofs.
+- **loyodea**, Belobug/VIctory-Belobug-AMD `a31fa6cbf`, GPL-3.0: reject zero translation worker counts and test CLI validation.
+- **sawetco**, Belobug/VIctory-Belobug-AMD commit 4fd34fdd6, GPL-3.0: follow unchanged scalar joins when removing wave64 early-out skips.
+- **Venom**, [VIctory #3503](https://github.com/Marvisak/VIctory/pull/3503), GPL-3.0: reuse the matching shadow buffer entry during lookup.
 - **zhu1025960209-web**, Belobug/VIctory-Belobug-AMD `ad0e5d5f2`, `946067064`, `c485827b4`, GPL-3.0: optional keyboard and mouse mapping, cursor capture, and controller handoff.

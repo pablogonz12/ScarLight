@@ -39,7 +39,6 @@ if [ -f "$HERE/scarlight.conf" ]; then . "$HERE/scarlight.conf"; fi
 # The release's own version restarts at .1 on every new BASE - docs/RELEASES.md.
 BASE="$(sed -n '1{s/[[:space:]]*$//;p;}' "$HERE/BASE" 2>/dev/null || true)"
 [ -n "$BASE" ] || BASE=GE-Proton11-14
-VERSION="$(sed -n 's/^version=//p' "$HERE/VERSION" 2>/dev/null || true)"
 
 DATA="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/scarlight}"
 LOG="$DATA/scarlight.log"
@@ -124,7 +123,6 @@ esac
 GAME="${1:-}"
 shift || true
 
-log "---- $verb build=$BUILD version=${VERSION:-dev} base=$BASE proton=$(basename "$PDIR") game=$GAME"
 if [ ! -x "$WINE" ]; then
   log "no Wine at $WINE; $BASE is the GE-Proton this release expects (set PROTON in scarlight.conf)"
   echo "scarlight: no Wine at $WINE; install $BASE from $GE_URL" >&2
@@ -237,7 +235,17 @@ for kv in $EXTRA_ENV; do export "${kv?}"; done
 # and one called `--execute` could start the title during a dry run.
 TITLE_ARGS=()
 [ $# -gt 0 ] && TITLE_ARGS=(-- "$@")
-if [ -n "${SCARLIGHT_DRY_RUN:-}" ]; then
+RUN_MODE=runtime
+[ -z "${SCARLIGHT_DRY_RUN:-}" ] || RUN_MODE=bind
+# Package labels are not attestations. Keep malformed metadata out of the log.
+PACKAGE_COMMIT="$(sed -n 's/^commit=//p' "$HERE/VERSION" 2>/dev/null || true)"
+[[ "$PACKAGE_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]] || PACKAGE_COMMIT=unknown
+LOG_VERSION="$(sed -n 's/^version=//p' "$HERE/VERSION" 2>/dev/null || true)"
+[[ "$LOG_VERSION" =~ ^[a-zA-Z0-9._+-]{1,80}$ ]] || LOG_VERSION=dev
+# Record the mode actually selected after applying EXTRA_ENV. The header omits
+# the input path; other local diagnostic lines can still include private paths.
+log "---- $verb build=$BUILD version=$LOG_VERSION package_commit=$PACKAGE_COMMIT mode=$RUN_MODE utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) session_pid=$$ base=$BASE proton=$(basename "$PDIR")"
+if [ "$RUN_MODE" = bind ]; then
   log "start (dry run): $RUN/victory.exe run $WGAME (imports only, no --execute)"
   "$WINE" "$RUN/victory.exe" run "$WGAME" "${TITLE_ARGS[@]}" >> "$LOG" 2>&1
 else
