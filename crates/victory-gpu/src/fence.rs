@@ -302,10 +302,12 @@ mod tests {
             }
         });
         drop(start);
-        let signaled = signaler.join().unwrap();
-        assert_eq!(completed(f), 7);
-        assert_eq!(release(f), 0);
-        assert!(signaled && result, "positive null-event wait must accept a later signal");
+        let signaled = signaler.join();
+        let value = completed(f);
+        let remaining = release(f);
+        assert_eq!(remaining, 0);
+        assert_eq!(value, 7);
+        assert!(signaled.unwrap() && result, "positive null-event wait must accept a later signal");
     }
 
     /// Zero is a supported configuration, not a failed positive wait.
@@ -325,6 +327,102 @@ mod tests {
         assert_eq!(set_event_on_completion(f, 7, std::ptr::null_mut()), S_OK);
         assert_eq!(release(f), 0);
         assert!(!unmet && met);
+    }
+
+    // Each case must have its own block_ms OnceLock and queue registry.
+    #[cfg(windows)]
+    fn public_null_wait_child(case: &str, budget: Option<&str>) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "fence::tests::public_null_wait_child_entry", "--ignored", "--nocapture"])
+            .env("VICTORY_TEST_FENCE_CHILD", case)
+            .env("VICTORY_QUEUE_WAIT", "1")
+            .env("VICTORY_ASYNC_SUBMIT", "0")
+            .env("VICTORY_THIN", "0")
+            .env("VICTORY_LATE_WAIT", "0");
+        if let Some(budget) = budget {
+            command.env("VICTORY_FENCE_BLOCK_MS", budget);
+        } else {
+            command.env_remove("VICTORY_FENCE_BLOCK_MS");
+        }
+        let output = command.output().expect("start isolated fence test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "child {case} failed: {}\n{}",
+            stdout, String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "child {case} did not execute exactly one test: {stdout}");
+        println!("isolated child {case}: {stdout}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn public_null_wait_default_budget_requests_progress() {
+        public_null_wait_child("default", None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn public_null_wait_explicit_budget_requests_progress() {
+        public_null_wait_child("explicit", Some("2000"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn public_null_wait_zero_budget_and_already_met() {
+        public_null_wait_child("zero", Some("0"));
+    }
+
+    #[cfg(windows)]
+    struct OwnedTestObject(This);
+
+    #[cfg(windows)]
+    impl Drop for OwnedTestObject {
+        fn drop(&mut self) {
+            slot::<extern "system" fn(This) -> u32>(self.0, 0x10)(self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    fn test_fence() -> OwnedTestObject {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        OwnedTestObject(f)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run only in an isolated configuration child"]
+    fn public_null_wait_child_entry() {
+        let case = std::env::var("VICTORY_TEST_FENCE_CHILD").expect("child case");
+        let done = test_fence();
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(done.0, 0x48);
+        if case == "zero" {
+            assert_eq!(block_ms(), 0);
+            assert_eq!(wait(done.0, 7, std::ptr::null_mut()), E_NOTIMPL);
+            assert_eq!(completed(done.0), 0);
+            set(done.0, 7);
+            assert_eq!(wait(done.0, 7, std::ptr::null_mut()), S_OK);
+            return;
+        }
+        assert_eq!(block_ms(), if case == "default" { 250 } else { 2000 });
+
+        // A held queue signal is the handshake: it cannot complete until
+        // the real public wait requests the real progress worker.
+        let gate = test_fence();
+        // SAFETY: QueueDesc contains only integer fields and zero is a valid description.
+        let desc: crate::queue::QueueDesc = unsafe { std::mem::zeroed() };
+        let mut q = std::ptr::null();
+        assert_eq!(crate::queue::create(std::ptr::null(), &desc, &object::IUNKNOWN, &mut q), S_OK);
+        let queue = OwnedTestObject(q);
+        let shift = if crate::device::newer() { 0x10 } else { 0 };
+        let queue_wait = slot::<extern "system" fn(This, This, u64) -> HRESULT>(queue.0, 0x78 + shift);
+        let queue_signal = slot::<extern "system" fn(This, This, u64) -> HRESULT>(queue.0, 0x70 + shift);
+        assert_eq!(queue_wait(queue.0, gate.0, 1), S_OK);
+        assert_eq!(queue_signal(queue.0, done.0, 7), S_OK);
+        assert_eq!(completed(done.0), 0, "signal must remain held");
+        set(gate.0, 1); // Does not release the queue itself.
+        assert_eq!(completed(done.0), 0, "signal must await a progress request");
+        assert_eq!(wait(done.0, 7, std::ptr::null_mut()), S_OK);
+        assert_eq!(completed(done.0), 7);
     }
 
     #[cfg(windows)]
