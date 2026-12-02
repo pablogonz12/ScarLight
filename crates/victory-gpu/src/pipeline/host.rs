@@ -784,15 +784,15 @@ impl HostPipeline {
                 return None;
             }
         };
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        // The descriptors and cache keys borrow the same immutable translation.
+        let code_slice = |i: usize| {
+            stages
+                .get(i)
+                .and_then(|(s, _)| s.translated())
+                .map(|t| t.host.dxil.as_slice())
         };
+        let code = |i: usize| shader_bytecode(code_slice(i));
+        let name_code = |i: usize| code_slice(i).unwrap_or_default();
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -800,7 +800,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[name_code(0)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -892,7 +892,7 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[name_code(0), name_code(1)],
                 &state,
             );
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
@@ -987,13 +987,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[name_code(0), name_code(1), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[name_code(0), name_code(1)],
                 &state,
             ),
         };
@@ -1272,13 +1272,12 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+/// The descriptor borrows its translation; an absent stage uses a null pointer.
+fn shader_bytecode(code: Option<&[u8]>) -> D3D12_SHADER_BYTECODE {
+    code.map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: bytes.as_ptr().cast(),
+        BytecodeLength: bytes.len(),
+    })
 }
 
 /// The flags our programs ask the host for: heaps directly indexed (SM 6.6
@@ -1381,6 +1380,40 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn library_names_can_borrow_shader_bytes_unchanged() {
+        let vs = vec![0x57u8; (1 << 16) + 1];
+        let ps = [4u8, 5];
+        let gs = [6u8, 7, 8, 9];
+        let empty = [0u8; 0];
+        let present = shader_bytecode(Some(&vs));
+        assert_eq!(present.pShaderBytecode, vs.as_ptr().cast());
+        assert_eq!(present.BytecodeLength, (1 << 16) + 1);
+        let present_empty = shader_bytecode(Some(&empty));
+        assert_eq!(present_empty.pShaderBytecode, empty.as_ptr().cast());
+        assert_eq!(present_empty.BytecodeLength, 0);
+        let absent = shader_bytecode(None);
+        assert!(absent.pShaderBytecode.is_null());
+        assert_eq!(absent.BytecodeLength, 0);
+
+        let names = [
+            ("compute", vec![vs.as_slice()]),
+            ("mesh triangles", vec![vs.as_slice(), empty.as_slice()]),
+            ("graphics", vec![vs.as_slice(), ps.as_slice()]),
+            ("graphics rectangles", vec![vs.as_slice(), ps.as_slice(), gs.as_slice()]),
+        ];
+        for (kind, borrowed) in names {
+            let storage: Vec<Vec<u8>> = borrowed.iter().map(|bytes| bytes.to_vec()).collect();
+            let copied: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+            let root = b"synthetic root";
+            let state = if kind == "compute" { "" } else { "synthetic graphics state" };
+            assert_eq!(
+                super::super::library::name(kind, root, &borrowed, state),
+                super::super::library::name(kind, root, &copied, state),
+            );
+        }
+    }
 
     #[test]
     fn integer_target_bypasses_blending_and_preserves_mixed_target_masks() {
