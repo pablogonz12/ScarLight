@@ -580,11 +580,54 @@ fn new_list(
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
+    #[cfg(windows)]
+    {
+        let host = crate::host::host().map(|h| h.new_list()).transpose();
+        publish_direct_list(kind, pipeline, iid, out, host)
+    }
+    #[cfg(not(windows))]
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+}
+
+#[cfg(windows)]
+fn publish_direct_list(
+    kind: u32,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+    host: windows::core::Result<Option<crate::host::HostList>>,
+) -> HRESULT {
+    if !object::is(iid, &LIST_IIDS) {
+        return object::answer(LIST, iid, None, out);
+    }
+    let host = match host {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(error = %e, "no host command list");
+            if !out.is_null() {
+                // SAFETY: the caller passes room for the output pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return e.code().0;
+        }
+    };
+    object::hand_out(LIST, boxed_with_host(kind, pipeline, false, host), iid, &LIST_IIDS, out)
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    #[cfg(windows)]
+    let host = crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(error = %e, "no host command list");
+            None
+        }
+    });
+    boxed_with_host(kind, pipeline, thin, #[cfg(windows)] host)
+}
+
+fn boxed_with_host(kind: u32, pipeline: This, thin: bool, #[cfg(windows)] host: Option<crate::host::HostList>) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
     let list = Box::new(List {
@@ -607,13 +650,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -2396,6 +2433,37 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_list_creation_preserves_host_failure_and_clears_output() {
+        // A non-null sentinel proves failure clears the output without
+        // ever publishing a guest list that cannot record GPU commands.
+        for code in [0x8007000eu32, 0x887a0005u32] {
+            let null = std::ptr::null();
+            let mut out = std::ptr::dangling();
+            let result = publish_direct_list(0, null, &object::IUNKNOWN, &mut out,
+                Err(windows::core::Error::from_hresult(windows::core::HRESULT(code as i32))));
+            if result == S_OK {
+                list_release(out);
+            }
+            assert_eq!(result, code as i32);
+            assert!(out.is_null());
+            assert_eq!(publish_direct_list(0, null, &object::IUNKNOWN, std::ptr::null_mut(),
+                Err(windows::core::Error::from_hresult(windows::core::HRESULT(code as i32)))), code as i32);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_list_creation_without_host_retains_headless_contract() {
+        let mut out = std::ptr::null();
+        assert_eq!(publish_direct_list(0, std::ptr::null(), &object::IUNKNOWN, &mut out, Ok(None)), S_OK);
+        assert!(!out.is_null());
+        assert!(host_list(out).is_none());
+        assert_eq!(list_release(out), 0);
+        assert_eq!(publish_direct_list(0, std::ptr::null(), &object::IUNKNOWN, std::ptr::null_mut(), Ok(None)), object::S_FALSE);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

@@ -1456,14 +1456,19 @@ mod tests {
     #[test]
     fn null_wait_services_held_gpu_copy_before_signaling() {
         let _fixture = lock(&FENCE_FIXTURES);
+        eprintln!("held-copy fixture: initializing D3D12 host");
         let host = crate::host::host().expect("real D3D12 device");
+        eprintln!("held-copy fixture: host ready");
+        assert!(!crate::list::thin::on(), "held-copy fixture requires direct recording");
         let (q, gate, done) = fence_fixture();
         let null = std::ptr::null();
         let mut allocator = null;
         let mut list = null;
         assert_eq!(crate::list::create_allocator(null, 0, &object::IUNKNOWN, &mut allocator), S_OK);
-        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &object::IUNKNOWN, &mut list), S_OK);
-        let recording = crate::list::host_list(list).unwrap();
+        let hr = crate::list::create_list(null, 0, 0, allocator, null, &object::IUNKNOWN, &mut list);
+        assert_eq!(hr, S_OK, "host command-list creation returned {hr:#010x}");
+        let recording = crate::list::host_list(list).expect("successful direct creation on a live host must supply a recording");
+        eprintln!("held-copy fixture: recording ready");
         let (upload, data) = host.upload_buffer(64).unwrap();
         let back = host.read_back_buffer(64).unwrap();
         let expected: Vec<u8> = (0..64).map(|i| (i * 13 + 17) as u8).collect();
