@@ -1,0 +1,106 @@
+name: PR 365 artifact smoke (nonpublishing)
+
+# Matches the actions, artifact names, and extraction paths in PR #365
+# at 87c7630658e3b6bd82dd290e0117aec0bcc652ba. No repository checkout,
+# Pages deployment, release, tag, or release asset is used.
+on:
+  push:
+    branches: [ci/pr365-artifact-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  upload-exe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate the synthetic executable
+        shell: bash
+        run: |
+          mkdir -p target/x86_64-pc-windows-msvc/release
+          printf 'synthetic executable fixture\n' > target/x86_64-pc-windows-msvc/release/victory.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: victory-exe
+          path: target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  upload-dlls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate the synthetic DLL and source-archive fixtures
+        shell: bash
+        run: |
+          mkdir -p dlls-vkd3d
+          printf 'synthetic d3d12 fixture\n' > dlls-vkd3d/d3d12.dll
+          printf 'synthetic d3d12core fixture\n' > dlls-vkd3d/d3d12core.dll
+          printf 'synthetic source archive fixture\n' > vkd3d-proton-source.tar.gz
+          printf 'synthetic submodule manifest\n' > vkd3d-submodules.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vkd3d-dlls
+          path: |
+            dlls-vkd3d/*.dll
+            vkd3d-proton-source.tar.gz
+            vkd3d-submodules.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  upload-pages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate the synthetic Pages directory
+        shell: bash
+        run: |
+          mkdir -p docs/sub
+          printf '<!doctype html><title>synthetic</title>\n' > docs/index.html
+          printf 'synthetic nested page\n' > docs/sub/page.txt
+          printf 'excluded hidden fixture\n' > docs/.hidden
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs
+          retention-days: 1
+
+  verify-artifacts:
+    needs: [upload-exe, upload-dlls, upload-pages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: victory-exe
+          path: exe
+      - uses: actions/download-artifact@v8
+        with:
+          name: vkd3d-dlls
+          path: dlls
+      - uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+          path: pages-artifact
+
+      - name: Verify names, extraction paths and fixture digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check <<'DIGESTS'
+          6d47598988a1491038d888ad45d97705cb33574ab02d6092eacd7ab6d2d6dfe9  exe/victory.exe
+          a05165e3fb4f1f9a463c5977703ae79a9da9eef39a4f3036f423c525ae50bb50  dlls/dlls-vkd3d/d3d12.dll
+          45ce82cef577a86193e506f6180ae2620c182d7db47ec4a0214b4bb15d55db02  dlls/dlls-vkd3d/d3d12core.dll
+          c126d562809bd9480177cf638bb8d4b9f50a3d03045bbb9776e4a463b7dc9e00  dlls/vkd3d-proton-source.tar.gz
+          3c18382e1a649234eec8cfa0783461f0ef76e8565046d420032537782f3a1f4d  dlls/vkd3d-submodules.txt
+          DIGESTS
+          printf '%s\n' exe/victory.exe | diff -u - <(find exe -type f | LC_ALL=C sort)
+          printf '%s\n' dlls/dlls-vkd3d/d3d12.dll dlls/dlls-vkd3d/d3d12core.dll dlls/vkd3d-proton-source.tar.gz dlls/vkd3d-submodules.txt | diff -u - <(find dlls -type f | LC_ALL=C sort)
+          printf '%s\n' pages-artifact/artifact.tar | diff -u - <(find pages-artifact -type f | LC_ALL=C sort)
+          mkdir pages-unpacked
+          tar -xf pages-artifact/artifact.tar -C pages-unpacked
+          sha256sum --check <<'DIGESTS'
+          bffa0ac1f68a9961088a607823ff3ddafc0242f9ec3b2cd9fdc1d86c5d918901  pages-unpacked/index.html
+          972f02c297298cba657c49f83234e25af5d15c27fa13064ddfcddcffb561e3b3  pages-unpacked/sub/page.txt
+          DIGESTS
+          printf '%s\n' pages-unpacked/index.html pages-unpacked/sub/page.txt | diff -u - <(find pages-unpacked -type f | LC_ALL=C sort)
