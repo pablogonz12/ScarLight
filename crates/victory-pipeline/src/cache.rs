@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -28,6 +30,29 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    active_misses: Arc<Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>>,
+}
+
+/// A caller keeps the per-key lock alive until publication or failure.
+struct CacheMiss<'a> {
+    cache: &'a Cache,
+    key: CacheKey,
+    turn: Arc<Mutex<()>>,
+}
+
+impl Drop for CacheMiss<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .cache
+            .active_misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // One reference is the map's; one is this ticket. A queued caller
+        // holds another reference, so it must continue using the same lock.
+        if Arc::strong_count(&self.turn) == 2 {
+            active.remove(&self.key);
+        }
+    }
 }
 
 impl Cache {
@@ -36,12 +61,25 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            active_misses: Arc::default(),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    fn begin_miss(&self, key: CacheKey) -> CacheMiss<'_> {
+        let mut active = self.active_misses.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = Arc::clone(active.entry(key).or_default());
+        CacheMiss {
+            cache: self,
+            key,
+            turn,
+        }
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -50,6 +88,11 @@ impl Cache {
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            return Ok(path);
+        }
+        let miss = self.begin_miss(key);
+        let _turn = miss.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if path.is_file() {
             return Ok(path);
         }
         let output = converter
@@ -120,6 +163,90 @@ mod tests {
     }
 
     #[test]
+    fn cloned_caches_share_a_miss_without_blocking_other_keys() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Controlled {
+            conversions: AtomicUsize,
+            entered: mpsc::Sender<()>,
+            finish: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Converter for Controlled {
+            fn id(&self) -> &'static str {
+                "test.controlled"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                if input == b"same" && self.conversions.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.entered.send(())?;
+                    self.finish
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))?;
+                }
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let clone = cache.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let converter = Controlled {
+            conversions: AtomicUsize::new(0),
+            entered: entered_tx,
+            finish: Mutex::new(finish_rx),
+        };
+        let key = CacheKey::new(&converter, b"same");
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| cache.get_or_convert(&converter, b"same"));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| clone.get_or_convert(&converter, b"same"));
+            let limit = Instant::now() + Duration::from_secs(5);
+            let joined_gate = loop {
+                if cache
+                    .active_misses
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .is_some_and(|gate| Arc::strong_count(gate) == 3)
+                {
+                    break true;
+                }
+                if Instant::now() >= limit {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            let (other_tx, other_rx) = mpsc::channel();
+            let cache_ref = &cache;
+            let converter_ref = &converter;
+            scope.spawn(move || {
+                let result = cache_ref.get_or_convert(converter_ref, b"other");
+                let _ = other_tx.send(result);
+            });
+            let other = other_rx.recv_timeout(Duration::from_secs(5));
+            // Release the first converter before asserting, even on failure.
+            let _ = finish_tx.send(());
+            assert!(
+                joined_gate,
+                "the second request must join the same-key gate"
+            );
+            assert_eq!(std::fs::read(other.unwrap().unwrap()).unwrap(), b"OTHER");
+            let first = first.join().unwrap().unwrap();
+            assert_eq!(first, second.join().unwrap().unwrap());
+            assert_eq!(std::fs::read(first).unwrap(), b"SAME");
+        });
+        assert_eq!(converter.conversions.load(Ordering::Relaxed), 1);
+        assert!(cache.active_misses.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn failed_publication_removes_the_staging_file() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
@@ -136,6 +263,11 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+        assert!(cache.active_misses.lock().unwrap().is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(cache.get_or_convert(&conv, b"abc").unwrap(), path);
+        assert_eq!(std::fs::read(path).unwrap(), b"ABC");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]
