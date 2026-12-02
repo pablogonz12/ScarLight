@@ -138,11 +138,17 @@ extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
 }
 
 extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
+    release_with(this, |_| {})
+}
+
+fn release_with<T>(this: *mut Instance<T>, unpublish: impl FnOnce(&T)) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: the last reference; created by `Instance::create`.
-        drop(unsafe { Box::from_raw(this) });
+        let owned = unsafe { Box::from_raw(this) };
+        unpublish(&owned.state);
+        drop(owned);
     }
     left
 }
@@ -165,6 +171,10 @@ type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
+    open_file_with_trace(path, iid, out, walls_trace() != 0)
+}
+
+fn open_file_with_trace(path: *const u16, iid: *const Guid, out: Out, trace: bool) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
@@ -191,16 +201,17 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, trace });
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if trace {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(file as usize, name);
+    }
     put(out, file)
 }
 
@@ -328,6 +339,16 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Whether this object has a live entry in the trace-name registry.
+    trace: bool,
+}
+
+extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
+    release_with(this, |file| {
+        if file.trace {
+            WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
+        }
+    })
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -510,7 +531,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    release_file as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -1019,9 +1040,16 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+/// Only live, traced file objects. Remove the entry before freeing the
+/// object, so reuse of its address cannot inherit a former file's name.
+/// Keep lookups indirect: rejected requests can contain non-file sources.
+static WALLS_FILES: std::sync::LazyLock<Mutex<HashMap<usize, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn walls_file_name(source: usize) -> Option<String> {
+    let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.get(&source).cloned()
+}
 
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
@@ -1032,9 +1060,7 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     let file = if request.options & MEMORY_SOURCE != 0 {
         "memory".to_string()
     } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        walls_file_name(request.source as usize).unwrap_or_else(|| "?".to_string())
     };
     let hr = match result {
         Ok(()) => 0,
@@ -2451,6 +2477,38 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let file = open(&path);
         (dir, file)
+    }
+
+    #[test]
+    fn trace_file_names_follow_final_release_and_disabled_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let open_traced = |name: &str, trace: bool| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"generated").unwrap();
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let mut file = std::ptr::null_mut();
+            assert_eq!(open_file_with_trace(wide.as_ptr(), std::ptr::null(), &mut file, trace), S_OK);
+            (file, path.to_string_lossy().into_owned())
+        };
+        let (file, path) = open_traced("first.bin", true);
+        let add_ref: extern "system" fn(*mut c_void) -> u32 = call(file, 0x08);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        let address = file as usize;
+        assert_eq!(walls_file_name(address).as_deref(), Some(path.as_str()));
+        assert_eq!(add_ref(file), 2);
+        assert_eq!(release(file), 1);
+        assert_eq!(walls_file_name(address).as_deref(), Some(path.as_str()));
+        assert_eq!(release(file), 0);
+        assert_eq!(walls_file_name(address), None, "closed file must no longer have a trace name");
+
+        let (file, path) = open_traced("second.bin", true);
+        assert_eq!(walls_file_name(file as usize).as_deref(), Some(path.as_str()));
+        assert_eq!(release(file), 0);
+        assert_eq!(walls_file_name(file as usize), None);
+        let (file, _) = open_traced("disabled.bin", false);
+        assert_eq!(walls_file_name(file as usize), None, "disabled tracing must not register paths");
+        assert_eq!(release(file), 0);
+        assert_eq!(walls_file_name(0), None);
     }
 
     fn pattern(n: usize) -> Vec<u8> {
