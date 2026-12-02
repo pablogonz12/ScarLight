@@ -381,17 +381,33 @@ pub fn settings_bytes_of(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) ->
     out
 }
 
+const DEVICE_KEY_TAG: &[u8] = b"victory-shader host 1";
+
+/// Byte size of the serialized host settings in a shader-cache key.
+pub const DEVICE_KEY_BYTES_LEN: usize = DEVICE_KEY_TAG.len() + 8;
+
+fn encode_device_key(view_limit: u32, max_wave: u32) -> [u8; DEVICE_KEY_BYTES_LEN] {
+    let mut bytes = [0; DEVICE_KEY_BYTES_LEN];
+    let prefix = DEVICE_KEY_TAG.len();
+    bytes[..prefix].copy_from_slice(DEVICE_KEY_TAG);
+    bytes[prefix..prefix + 4].copy_from_slice(&view_limit.to_le_bytes());
+    bytes[prefix + 4..].copy_from_slice(&max_wave.to_le_bytes());
+    bytes
+}
+
 /// What a translation takes from the host GPU rather than from the container
 /// or a switch: the null slot view indices are clamped to
 /// ([`set_view_heap_limit`], probed on the device) and the widest wave it
 /// runs ([`set_host_max_wave`], from `WaveLaneCountMax`). Both are known only
 /// once the device exists, so a cache must read this when it translates, not
 /// once at start: its key takes this too.
+pub fn device_key_bytes() -> [u8; DEVICE_KEY_BYTES_LEN] {
+    encode_device_key(view_heap_limit(), lower::host_max_wave())
+}
+
+/// The host settings as a vector, with the same encoding as [`device_key_bytes`].
 pub fn device_bytes() -> Vec<u8> {
-    let mut out = b"victory-shader host 1".to_vec();
-    out.extend_from_slice(&view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out
+    device_key_bytes().to_vec()
 }
 
 /// A translated shader and what the host binds for it.
