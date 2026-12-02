@@ -410,6 +410,10 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+fn host_read(written: &[(usize, usize)], from: usize, to: usize) -> Does {
+    Does::Read { from, to, asked: touches(written, from, to) }
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
@@ -440,7 +444,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                         asked: touches(written, at, at + len),
                     }
                 }
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+                &Step::Host(_, (from, to)) if from < to => host_read(written, from, to),
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
@@ -947,6 +951,24 @@ pub(super) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_host_read_rejects_card_plan_when_flight_writes_overlap() {
+        let written = [(100, 200)];
+        // Include a GPU-eligible fill so a nonempty card plan is possible.
+        let fill = Does::Fill { src: 120, len: 4, asked: true, to: true };
+        for (from, to, blocked) in [(100, 101, true), (199, 201, true), (0, 100, false), (200, 210, false)] {
+            let steps = [fill, host_read(&written, from, to)];
+            for stage in [1, 2] {
+                let result = plan(&steps, stage, false, &mut None);
+                if blocked {
+                    assert!(result.is_err(), "CPU read {from}..{to} must settle flight");
+                } else {
+                    assert_eq!(result.unwrap(), [(0, 0)], "disjoint CPU read");
+                }
+            }
+        }
+    }
+
     use super::*;
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {

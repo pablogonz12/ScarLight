@@ -3696,58 +3696,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     // Whether a copy at its place waits for flights if a step reads it.
     let mut placed = false;
     for list in runs {
-        for step in &list.deferred().copies {
-            match step {
-                &Step::Copy(dst, src, len) => {
-                    if let Some(_read) = copy_blocked(written, dst, src, len) {
-                        if count {
-                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
-                            if _read {
-                                blame("a buffer copy's source", written, src, len);
-                            } else {
-                                blame("a buffer copy's destination", written, dst, len);
-                            }
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                &Step::Fill(_, src, len, _) => {
-                    if read_blocked(written, src, len) {
-                        if count {
-                            LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
-                            blame("a fill of upload memory", written, src, len);
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                Step::Texture(upload) => {
-                    let (at, len) = upload.staging.memory();
-                    if touches(written, at, at + len) {
-                        if count {
-                            LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
-                            blame("a texture", written, at, len);
-                        }
-                        return Some(WHY_READ);
-                    }
-                }
-                Step::Run(_) => return Some(WHY_RUN),
-                Step::Placed(p) => match p.waits(written) {
-                    place::Waits::No => {}
-                    place::Waits::ForReaders => placed = true,
-                    place::Waits::Yes => {
-                        if count {
-                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
-                            blame("a buffer copy at its place", written, p.src, p.len);
-                        }
-                        return Some(WHY_READ);
-                    }
-                },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
-            }
+        if let Some(why) = blocked_steps(written, &list.deferred().copies, count, &mut placed) {
+            return Some(why);
         }
     }
     if placed && place::read_by(runs, written) {
@@ -3759,6 +3709,73 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     } else {
         None
     }
+}
+
+/// Scan submission-time work without requiring a device or command list.
+fn blocked_steps(written: &[(usize, usize)], steps: &[Step], count: bool, placed: &mut bool) -> Option<usize> {
+    for step in steps {
+        match step {
+            &Step::Copy(dst, src, len) => {
+                if let Some(_read) = copy_blocked(written, dst, src, len) {
+                    if count {
+                        LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        if _read {
+                            blame("a buffer copy's source", written, src, len);
+                        } else {
+                            blame("a buffer copy's destination", written, dst, len);
+                        }
+                    }
+                    return Some(WHY_READ);
+                }
+            }
+            &Step::Fill(_, src, len, _) => {
+                if read_blocked(written, src, len) {
+                    if count {
+                        LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        blame("a fill of upload memory", written, src, len);
+                    }
+                    return Some(WHY_READ);
+                }
+            }
+            Step::Texture(upload) => {
+                let (at, len) = upload.staging.memory();
+                if touches(written, at, at + len) {
+                    if count {
+                        LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        blame("a texture", written, at, len);
+                    }
+                    return Some(WHY_READ);
+                }
+            }
+            Step::Run(_) => return Some(WHY_RUN),
+            Step::Placed(p) => match p.waits(written) {
+                place::Waits::No => {}
+                place::Waits::ForReaders => *placed = true,
+                place::Waits::Yes => {
+                    if count {
+                        LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        blame("a buffer copy at its place", written, p.src, p.len);
+                    }
+                    return Some(WHY_READ);
+                }
+            },
+            &Step::Host(_, (from, to)) => {
+                if touches(written, from, to) {
+                    #[cfg(feature = "diagnostics")]
+                    if count {
+                        blame("a deferred CPU read", written, from, to - from);
+                    }
+                    return Some(WHY_READ);
+                }
+            }
+            Step::Refresh(..) | Step::GpuWrite(..) => {}
+        }
+    }
+    None
 }
 
 /// Since the last frame-rate line, ns of [`stale_under_flights`] looking
@@ -4515,6 +4532,24 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 #[cfg(test)]
 mod late_tests {
     use super::{continues, join_ranges, touches};
+
+    #[test]
+    fn deferred_host_read_waits_only_for_overlapping_flight_writes() {
+        use super::{Step, WHY_READ, blocked_steps};
+        let written = [(10, 25), (40, 60)];
+        for (from, to, expected) in [
+            (0, 10, None), (0, 11, Some(WHY_READ)),
+            (12, 14, Some(WHY_READ)), (24, 25, Some(WHY_READ)),
+            (25, 40, None), (25, 41, Some(WHY_READ)),
+            (50, 50, None), (0, 0, None), (60, 80, None),
+            (0, 80, Some(WHY_READ)),
+        ] {
+            let step = Step::Host(Box::new(|| panic!("must not run during admission")), (from, to));
+            let mut placed = false;
+            assert_eq!(blocked_steps(&written, &[step], false, &mut placed), expected, "{from}..{to}");
+            assert!(!placed);
+        }
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
