@@ -75,9 +75,11 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
+is_wine_executable() { [ -f "$1/files/bin/wine" ] && [ -x "$1/files/bin/wine" ]; }
+
 mkdir -p "$DEST"
 if [ -n "$PROTON" ] && [ "${PROTON#/}" != "$PROTON" ]; then
-  [ -x "$PROTON/files/bin/wine" ] || { echo "no Wine at $PROTON/files/bin/wine" >&2; exit 1; }
+  is_wine_executable "$PROTON" || { echo "no Wine at $PROTON/files/bin/wine" >&2; exit 1; }
 else
   if [ -z "$PROTON" ]; then
     # The GE-Proton this checkout is built for (the BASE file next to this
@@ -85,7 +87,7 @@ else
     BASE="$(sed -n '1{s/[[:space:]]*$//;p;}' "$HERE/BASE" 2>/dev/null || true)"
     if [ -n "$BASE" ]; then
       for name in "$BASE-x86_64" "$BASE"; do
-        if [ -x "$DEST/$name/files/bin/wine" ]; then
+        if is_wine_executable "$DEST/$name"; then
           PROTON="$name"
           break
         fi
@@ -98,13 +100,13 @@ else
     PROTON="$(
       cd "$DEST"
       for name in GE-Proton* Proton*; do
-        if [ -f "$name/files/bin/wine" ] && [ -x "$name/files/bin/wine" ]; then
+        if is_wine_executable "$name"; then
           printf '%s\0' "$name"
         fi
       done | sort -zV | tail -z -n 1 | tr -d '\000'
     )"
   fi
-  [ -n "$PROTON" ] && [ -x "$DEST/$PROTON/files/bin/wine" ] || {
+  [ -n "$PROTON" ] && is_wine_executable "$DEST/$PROTON" || {
     echo "no Proton with Wine in $DEST; install GE-Proton or pass --proton" >&2
     exit 1
   }

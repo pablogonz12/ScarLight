@@ -59,3 +59,26 @@ if run; then exit 1; fi
 [[ ! -e "$dest/Scarlight" ]]
 grep -F 'no Proton with Wine' "$tmp/output"
 printf 'missing runtime rejected\n'
+
+# A searchable directory named "wine" is not a Wine executable.
+dest="$tmp/wine-directory"
+make_proton "GE-Proton1-1" 755
+mkdir -p "$dest/$base-x86_64/files/bin/wine"
+run
+check "GE-Proton1-1"
+printf 'preferred Wine directory skipped\n'
+rm -rf -- "$dest/Scarlight"
+if run --proton "$base-x86_64"; then
+  printf 'relative Wine directory accepted unexpectedly\n' >&2
+  exit 1
+fi
+[[ ! -e "$dest/Scarlight" ]]
+grep -F 'no Proton with Wine' "$tmp/output"
+printf 'relative Wine directory rejected\n'
+if run --proton "$dest/$base-x86_64"; then
+  printf 'absolute Wine directory accepted unexpectedly\n' >&2
+  exit 1
+fi
+[[ ! -e "$dest/Scarlight" ]]
+grep -F 'no Wine at' "$tmp/output"
+printf 'absolute Wine directory rejected\n'
