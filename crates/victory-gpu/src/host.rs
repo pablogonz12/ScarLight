@@ -18,6 +18,71 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+/// Event registration can fail without device removal (for example,
+/// E_OUTOFMEMORY). An event wait returning is not proof of completion
+/// either. Confirm the signalled value before landing any late flight.
+/// GetCompletedValue returns UINT64_MAX on device removal.
+fn settle_wait(
+    target: u64,
+    event_wait: impl FnOnce(),
+    mut completed: impl FnMut() -> u64,
+    mut healthy: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> bool {
+    event_wait();
+    loop {
+        let value = completed();
+        if value == u64::MAX {
+            return false;
+        }
+        if value >= target {
+            return true;
+        }
+        if !healthy() {
+            return false;
+        }
+        pause();
+    }
+}
+
+#[cfg(test)]
+mod settle_fence_tests {
+    use super::settle_wait;
+    use std::cell::Cell;
+
+    #[test]
+    fn failed_registration_waits_until_target_is_observed() {
+        // The event callback returns without a wait (registration failed).
+        let value = Cell::new(4);
+        let pauses = Cell::new(0);
+        let waited = settle_wait(
+            7, || {}, || value.get(), || true,
+            || { pauses.set(pauses.get() + 1); value.set(value.get() + 1); },
+        );
+        assert!(waited);
+        assert_eq!(value.get(), 7, "cannot publish flight completion before the fence");
+        assert_eq!(pauses.get(), 3);
+    }
+
+    #[test]
+    fn already_complete_needs_no_poll_delay() {
+        assert!(settle_wait(7, || {}, || 9, || true, || panic!("already complete")));
+    }
+
+    #[test]
+    fn removed_device_is_not_a_completed_flight() {
+        assert!(!settle_wait(7, || {}, || u64::MAX, || false, || panic!("removed")));
+        assert!(!settle_wait(7, || {}, || 4, || false, || panic!("removed")));
+        let value = Cell::new(4);
+        let pauses = Cell::new(0);
+        assert!(!settle_wait(
+            7, || {}, || value.get(), || true,
+            || { pauses.set(pauses.get() + 1); value.set(u64::MAX); },
+        ));
+        assert_eq!(pauses.get(), 1);
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -6195,19 +6260,30 @@ impl Host {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
-                }
+                working(false);
+                let completed = {
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    settle_wait(
+                        *submitted,
+                        || unsafe {
+                            match self.fence.SetEventOnCompletion(*submitted, self.event) {
+                                Ok(()) => {
+                                    let result = WaitForSingleObject(self.event, INFINITE);
+                                    if result != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                                        tracing::warn!(?result, "host fence event wait failed; polling completion");
+                                    }
+                                }
+                                Err(e) => tracing::warn!(error = %e, "host fence event registration failed; polling completion"),
+                            }
+                        },
+                        || unsafe { self.fence.GetCompletedValue() },
+                        || unsafe { self.device.GetDeviceRemovedReason() }.is_ok(),
+                        || std::thread::sleep(std::time::Duration::from_millis(1)),
+                    )
+                };
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -6218,7 +6294,7 @@ impl Host {
                     format!("{flights} submissions sent ahead, settled together")
                 });
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if !completed || unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     let runs: Vec<&HostList> = items
                         .iter()
                         .filter_map(|i| match i {
