@@ -32,9 +32,11 @@
 //! of them is needed to remove the host copy of a range the card only reads.
 //! `notes/resident-on-arena.md` has the item-by-item comparison.
 //!
-//! `VICTORY_RESIDENT=read` turns it on; only that exact value, and off by
-//! default: a switch that puts the title's memory behind the card must not be
-//! reached by a typo.
+//! Resident admission is disabled, including the former opt-in
+//! `VICTORY_RESIDENT=read`. The canary can submit a read whose completion
+//! is unconfirmed while the title releases its arena range. Admission must
+//! not resume until a source-allocation lease and safe failure retirement
+//! are available. Other independently configured memory paths are unchanged.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -48,19 +50,20 @@ use crate::inplace::{Placed, Rig};
 /// past the first 16 bytes a copy would have a chance to fake.
 const SAMPLE: usize = 64;
 
-/// Whether the resident class is on: `VICTORY_RESIDENT=read`. Read once;
-/// off, every entry point is a `None` and every counter stays zero.
+/// Effective resident admission, read once. A legacy opt-in is recognized
+/// but cannot enable the canary without a source-allocation lifetime lease.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| switch(std::env::var("VICTORY_RESIDENT").ok().as_deref()))
 }
 
-/// [`on`]'s answer for a value of `VICTORY_RESIDENT`. Only `read` is on: the
-/// class places ranges the card cannot write, and a value that named
-/// something else (`1`, `write`, a stray space) must leave every range a
-/// copy rather than place one on a hope.
+/// Reject even an explicit request: if the canary fails after submission,
+/// its source allocation cannot yet be kept alive until proven completion.
 fn switch(value: Option<&str>) -> bool {
-    value == Some("read")
+    if value == Some("read") {
+        tracing::warn!("VICTORY_RESIDENT=read: resident admission disabled until in-flight source allocation lifetime is guaranteed");
+    }
+    false
 }
 
 /// Why a range was not made resident, in the order they are asked.
@@ -368,11 +371,11 @@ mod tests {
         crate::test_device::device(D3D_FEATURE_LEVEL_12_0)
     }
 
-    /// Only a plain `read` turns the class on: a typo must leave every range
-    /// a copy.
+    /// Until admission can retain the source allocation across an
+    /// unconfirmed submission, even the explicit opt-in must fall back.
     #[test]
-    fn only_read_turns_the_class_on() {
-        assert!(switch(Some("read")));
+    fn resident_admission_fails_closed_without_a_source_lease() {
+        assert!(!switch(Some("read")), "an opt-in cannot authorize an unowned GPU copy");
         for value in [None, Some(""), Some("0"), Some("1"), Some(" read "), Some("read "), Some("Read"), Some("write"), Some("on")] {
             assert!(!switch(value), "{value:?} must not place a resident");
         }
