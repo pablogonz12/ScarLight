@@ -208,6 +208,22 @@ impl MouseLook {
     }
 }
 
+/// Detect a new press, not a key already held when input becomes eligible.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ToggleEdge(Option<bool>);
+
+#[cfg(any(windows, test))]
+impl ToggleEdge {
+    fn reset(&mut self) {
+        self.0 = None;
+    }
+
+    fn pressed(&mut self, down: bool) -> bool {
+        self.0.replace(down) == Some(false) && down
+    }
+}
+
 /// Edge-captured state for `[LMB, RMB, MMB]` so holding a button on window
 /// chrome or in another app and dragging into the client area never fires
 /// triggers or buttons.
@@ -1363,7 +1379,7 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         mouse_locked: bool,
         just_locked: bool,
-        toggle_was_down: bool,
+        toggle_edge: ToggleEdge,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
@@ -1397,7 +1413,7 @@ mod host {
             self.just_locked = false;
             self.mouse_look.reset();
             self.mouse_last_poll = None;
-            self.toggle_was_down = false;
+            self.toggle_edge.reset();
             self.mouse_buttons.reset();
         }
     }
@@ -1491,14 +1507,13 @@ mod host {
             // Toggle mouse-look lock with F2 (0x71, layout-independent) or
             // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
             let toggle_down = key_down(0x71) || key_down(0xC0);
-            if toggle_down && !self.toggle_was_down {
+            if self.toggle_edge.pressed(toggle_down) {
                 let next = !self.mouse_locked;
                 self.set_mouse_locked(next, Some(hwnd));
                 self.just_locked = next;
                 self.mouse_look.reset();
                 tracing::info!(locked = next, "mouse look toggled");
             }
-            self.toggle_was_down = toggle_down;
 
             // Esc (0x1B) or P opens the pause menu and frees the mouse so the
             // user is never trapped in mouse-look mode.
@@ -2073,6 +2088,20 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn mouse_toggle_requires_a_fresh_press_after_disarm() {
+        let mut edge = ToggleEdge::default();
+        assert!(!edge.pressed(false));
+        assert!(edge.pressed(true));
+        assert!(!edge.pressed(true));
+
+        edge.reset();
+        assert!(!edge.pressed(true), "held across focus loss or pad takeover");
+        assert!(!edge.pressed(true));
+        assert!(!edge.pressed(false));
+        assert!(edge.pressed(true), "new press after release");
     }
 
     #[test]
