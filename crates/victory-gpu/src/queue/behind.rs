@@ -271,13 +271,12 @@ pub(crate) fn submissions() -> u64 {
 }
 
 /// For the frame line.
-pub(crate) fn log(frames: f64) {
+pub(crate) fn log(frames: NonZeroU64) {
     if !wanted() || !on() {
         return;
     }
-    let submissions = STATS[0].swap(0, Relaxed) as f64 / frames;
-    let waits = STATS[1].swap(0, Relaxed) as f64 / frames;
-    let us = STATS[2].swap(0, Relaxed) as f64 / frames;
+    let counts = STATS.each_ref().map(|count| count.swap(0, Relaxed));
+    let [submissions, waits, us] = behind_rates(frames, counts);
     tracing::info!(
         "submissions by the line: {submissions:.1}/frame, the title took it in {waits:.1} times \
          ({us:.0} us/frame), {} waiting",

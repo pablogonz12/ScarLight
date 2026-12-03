@@ -2,6 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(any(windows, test))]
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -340,10 +342,68 @@ pub(crate) fn submissions() -> u64 {
     if behind::on() { behind::submissions() } else { 0 }
 }
 
+/// Presented frames from the meter ticks since the last async queue report.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct BehindFrames(u64);
+
+#[cfg(any(windows, test))]
+impl BehindFrames {
+    pub(crate) fn sample(&mut self, frames: u32) {
+        self.0 += u64::from(frames);
+    }
+
+    pub(crate) fn take(&mut self) -> Option<NonZeroU64> {
+        NonZeroU64::new(std::mem::take(&mut self.0))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn behind_rates(frames: NonZeroU64, counts: [u64; 3]) -> [f64; 3] {
+    counts.map(|count| count as f64 / frames.get() as f64)
+}
+
 /// For the frame line.
 #[cfg(windows)]
-pub(crate) fn behind_line(frames: f64) {
+pub(crate) fn behind_line(frames: NonZeroU64) {
     behind::log(frames);
+}
+
+#[cfg(test)]
+mod behind_report_tests {
+    use super::{BehindFrames, behind_rates};
+
+    #[test]
+    fn reports_use_all_tick_windows_and_reset() {
+        let mut frames = BehindFrames::default();
+        for sample in [11, 0, 27, 4, 22] {
+            frames.sample(sample);
+        }
+        let first = frames.take().unwrap();
+        assert_eq!(first.get(), 64);
+        assert_eq!(behind_rates(first, [96, 16, 512]), [1.5, 0.25, 8.0]);
+
+        for sample in [2, 6, 8] {
+            frames.sample(sample);
+        }
+        let next = frames.take().unwrap();
+        assert_eq!(next.get(), 16);
+        assert_eq!(behind_rates(next, [32, 0, 16]), [2.0, 0.0, 1.0]);
+        assert_eq!(frames.take(), None);
+    }
+
+    #[test]
+    fn empty_frame_windows_have_no_rates_but_idle_queue_windows_do() {
+        let mut frames = BehindFrames::default();
+        assert_eq!(frames.take(), None);
+        frames.sample(0);
+        assert_eq!(frames.take(), None);
+
+        frames.sample(12);
+        let idle = frames.take().unwrap();
+        assert_eq!(idle.get(), 12);
+        assert_eq!(behind_rates(idle, [0; 3]), [0.0; 3]);
+    }
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits

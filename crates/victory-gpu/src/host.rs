@@ -7226,6 +7226,7 @@ fn present_result(status: HRESULT) -> windows::core::Result<bool> {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    queue_frames: crate::queue::BehindFrames,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -7253,6 +7254,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            queue_frames: crate::queue::BehindFrames::default(),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -7338,6 +7340,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        self.queue_frames.sample(self.frames);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let cpu_gpu = [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed));
@@ -7580,7 +7583,9 @@ impl Meter {
             #[cfg(windows)]
             crate::list::thin::log(frames);
             #[cfg(windows)]
-            crate::queue::behind_line(frames);
+            if let Some(queue_frames) = self.queue_frames.take() {
+                crate::queue::behind_line(queue_frames);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
