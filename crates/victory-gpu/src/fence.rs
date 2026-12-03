@@ -149,10 +149,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 /// Blocking waits on a fence's value that ran out of time (`tracing::warn`
 /// at the time). One the signal wakes is not counted.
+#[cfg(windows)]
 pub(crate) static GAVE_UP: AtomicU64 = AtomicU64::new(0);
 
 /// How long a null-event wait blocks before it fails instead of hanging
 /// (`VICTORY_FENCE_BLOCK_MS`, 0: fail at once, as before).
+#[cfg(windows)]
 fn block_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -215,12 +217,11 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
     use crate::object::slot;
 
-    #[cfg(windows)]
     #[test]
     fn signals_set_waiting_events() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -253,7 +254,6 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_blocking_null_event_wait_is_woken_by_the_signal() {
         let mut f = std::ptr::null();

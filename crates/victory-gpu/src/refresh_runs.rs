@@ -9,10 +9,10 @@
 //! copied whole. The bytes the title asked for, and the bytes that reach the
 //! copy, are the same either way; only the span walked changes.
 
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 /// Converts an address and byte count to a nonempty exclusive-end range.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn byte_range(address: usize, len: usize) -> Option<(usize, usize)> {
     if len == 0 {
         return None;
@@ -22,6 +22,7 @@ pub(crate) fn byte_range(address: usize, len: usize) -> Option<(usize, usize)> {
 
 /// Whether refreshes are the ranges a copy took rather than one span over
 /// them (`VICTORY_REFRESH_RUNS`, on by default; `=0` is the old shape).
+#[cfg(windows)]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_RUNS").is_none_or(|v| v != "0"))
