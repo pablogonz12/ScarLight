@@ -144,6 +144,33 @@ fn dpp_and_swizzle_follow_source_exec_in_compute() {
 }
 
 #[test]
+fn non_quad_reads_handle_a_host_absent_source() {
+    let compute = || {
+        StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        })
+    };
+    // Receivers 5 and 6 select sources 1 and 2. Lane 1 is absent on the
+    // host; the EXEC comparison excludes only lane 31.
+    let host_active = u64::from(u32::MAX) & !(1 << 1);
+    for (instruction, absent) in [
+        ([0xd8d4_101f, 0x0200_0001], 0), // ds_swizzle_b32 with lane XOR 4
+        (dpp16(0x114, false, false), 9), // row shift right 4, preserve destination
+        (dpp16(0x114, false, true), 0),  // row shift right 4, zero source
+    ] {
+        run(
+            compute(),
+            31,
+            instruction,
+            0,
+            host_active,
+            &[(5, absent), (6, 7)],
+        );
+    }
+}
+
+#[test]
 fn wave32_pixel_reads_select_the_high_host_ballot_word() {
     quad::TEST_ON.set(Some(false));
     for instruction in [swizzle(0x00), dpp16(0x00, false, true)] {

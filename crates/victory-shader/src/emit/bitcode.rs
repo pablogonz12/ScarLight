@@ -264,7 +264,11 @@ impl Module {
                     _ => panic!("unexpected comparison {op}"),
                 })
             }
-            Op::Select(when, yes, no) => here(if here(*when) != 0 { *yes } else { *no }),
+            Op::Select(when, yes, no) => {
+                // SSA operands are evaluated even when the select discards them.
+                let (yes, no) = (here(*yes), here(*no));
+                if here(*when) != 0 { yes } else { no }
+            }
             Op::Cast(Cast::ZExt, v) => here(*v),
             Op::Extract(V::Inst(ballot), word) => {
                 let Op::Call(_, args) = &self.insts[*ballot as usize].op else {
