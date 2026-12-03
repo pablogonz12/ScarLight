@@ -11,6 +11,15 @@
 
 use std::sync::OnceLock;
 
+/// Converts an address and byte count to a nonempty exclusive-end range.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn byte_range(address: usize, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    address.checked_add(len).map(|end| (address, end))
+}
+
 /// Whether refreshes are the ranges a copy took rather than one span over
 /// them (`VICTORY_REFRESH_RUNS`, on by default; `=0` is the old shape).
 pub(crate) fn on() -> bool {
@@ -49,7 +58,22 @@ pub(crate) fn add(runs: &mut Vec<(usize, usize)>, from: usize, to: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{add, MOST_RUNS};
+    use super::{add, byte_range, MOST_RUNS};
+
+    #[test]
+    fn byte_range_converts_address_and_length_to_exclusive_end() {
+        assert_eq!(byte_range(0x1000, 0x200), Some((0x1000, 0x1200)));
+        assert_eq!(byte_range(0, 1), Some((0, 1)));
+        assert_eq!(byte_range(usize::MAX - 1, 1), Some((usize::MAX - 1, usize::MAX)));
+    }
+
+    #[test]
+    fn byte_range_skips_empty_and_overflowing_ranges() {
+        assert_eq!(byte_range(0x1000, 0), None);
+        assert_eq!(byte_range(usize::MAX, 0), None);
+        assert_eq!(byte_range(usize::MAX, 1), None);
+        assert_eq!(byte_range(usize::MAX - 1, 2), None);
+    }
 
     #[test]
     fn pieces_of_one_copy_are_runs_not_the_span_between_them() {
