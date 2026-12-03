@@ -2356,6 +2356,11 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if let Some(abort) = self.abort
+            && self.s.m.waits_after_loop_abort(abort)
+        {
+            return Err(unsupported(0, "a group barrier reachable after a loop-limit branch"));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
