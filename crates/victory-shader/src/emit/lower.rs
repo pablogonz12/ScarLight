@@ -3256,6 +3256,9 @@ impl<'a> Lower<'a> {
             Some(&lo) => (lo, true),
             None => (v, false),
         };
+        // A scalar copy can be made after lanes have diverged. Count the original
+        // ballot (including its high dword), not just the lanes reaching the copy.
+        let lo = self.x.st.ballot_sources.get(&lo).copied().unwrap_or(lo);
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
