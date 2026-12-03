@@ -2287,13 +2287,19 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        if !self.run_dispatch(list, x, y, z) && x != 0 && y != 0 && z != 0 {
+            self.stand_in_for_drop(list, None);
+        }
+    }
+
+    fn run_dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) -> bool {
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_skipped(self.pipeline as This);
-            return;
+            return false;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -2308,7 +2314,7 @@ impl State {
             }
             #[cfg(not(feature = "diagnostics"))]
             crate::pipeline::note_design();
-            return;
+            return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
@@ -2319,11 +2325,11 @@ impl State {
             dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             self.list_dropped_roots([x, y, z]);
-            return;
+            return false;
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
-            return;
+            return false;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2332,7 +2338,7 @@ impl State {
             if crate::pipeline::is_builder(self.pipeline as This) {
                 crate::pipeline::builder_off("one of its dispatches could not be bound");
             }
-            return;
+            return false;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -2385,6 +2391,7 @@ impl State {
             self.host_roots = [0; 2];
             self.host_heaps = None;
         }
+        true
     }
 
     /// The stand-ins `VICTORY_AMBIENT` sets for the bound program
@@ -2408,19 +2415,63 @@ impl State {
             return None;
         }
         let used = &stage.translated().used;
-        // The stand-ins follow shader work: no records at most (or none
-        // known to run), nothing to stand in for.
-        let (count, offset) = match indirect {
-            None => return Some(self.stand_in(list, program, used)),
-            Some((0, _)) => return None,
-            Some((_, Some((count, offset)))) => (count, offset),
-            Some((_, None)) => return Some(self.stand_in(list, program, used)),
-        };
-        let Some(word) = crate::host::host().and_then(|h| h.predicate_word()) else {
-            once!("ambient stand-in: no word to gate them on, so an indirect dispatch gets no clears");
-            for _ in rules.iter().filter(|r| r.program == program) {
-                crate::ambient::note(false);
+        // The stand-ins follow shader work: no records, no clear.
+        let clear = |state: &mut Self| state.stand_in(list, program, rules, Some(used));
+        match indirect {
+            Some((0, _)) => None,
+            Some((_, Some((count, offset)))) => {
+                let filled = self.with_stand_in_count(list, &count, offset, clear);
+                if filled.is_none() {
+                    for _ in rules.iter().filter(|r| r.program == program) {
+                        crate::ambient::note(false);
+                    }
+                }
+                filled
             }
+            _ => Some(clear(self)),
+        }
+    }
+
+    /// Clears named outputs of a dropped or held-back compute dispatch.
+    fn stand_in_for_drop(&mut self, list: &HostList, count: Option<u64>) {
+        let rules = crate::ambient::dropped_rules();
+        if rules.is_empty() {
+            return;
+        }
+        let Some(program) = crate::pipeline::compute_hash(self.pipeline as This) else {
+            return;
+        };
+        if !rules.iter().any(|r| r.program == program) {
+            return;
+        }
+        let clear = |state: &mut Self| state.stand_in(list, program, rules, None);
+        if let Some(address) = count {
+            if let Some(counter) = crate::shadow::find_any(address, 4) {
+                counter.refresh(list, address, 4);
+                // This path can skip the indirect clamp's wait for previous writes.
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                };
+                // SAFETY: an open list. The null resource covers earlier UAV writes.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                self.with_stand_in_count(list, &counter.buffer, counter.offset(address), clear);
+            }
+        } else {
+            clear(self);
+        }
+    }
+
+    /// Records the clears only for a nonzero GPU count.
+    fn with_stand_in_count(
+        &mut self,
+        list: &HostList,
+        count: &ID3D12Resource,
+        offset: u64,
+        clear: impl FnOnce(&mut Self) -> usize,
+    ) -> Option<usize> {
+        let Some(word) = crate::host::host().and_then(|h| h.predicate_word()) else {
+            once!("stand-in: no predicate word, so an indirect dispatch gets no clears");
             return None;
         };
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST as COPY_DEST;
@@ -2431,7 +2482,7 @@ impl State {
         // into the low half of our own word (zero elsewhere). The copy
         // promotes the word to `COPY_DEST`, where the barrier finds it.
         unsafe {
-            list.list.CopyBufferRegion(word, 0, &count, offset, 4);
+            list.list.CopyBufferRegion(word, 0, count, offset, 4);
             list.list.ResourceBarrier(&[crate::host::transition(
                 word,
                 COPY_DEST,
@@ -2439,7 +2490,7 @@ impl State {
             )]);
             list.list.SetPredication(word, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
         }
-        let filled = self.stand_in(list, program, used);
+        let filled = clear(self);
         // SAFETY: as above.
         unsafe {
             list.list.SetPredication(
@@ -2456,22 +2507,35 @@ impl State {
         Some(filled)
     }
 
-    /// The views of the rules that name `program`, whose code uses `used`,
-    /// cleared to their values ([`Self::clear_uav`]): how many were.
-    fn stand_in(&mut self, list: &HostList, program: &str, used: &[UsedResource]) -> usize {
+    /// Resolves a skipped dispatch's rule to a complete slot in its view heap.
+    fn dropped_dispatch_view(&self, table: u64, offset: u32) -> Option<View> {
+        let heap = self.heaps[0];
+        if heap == 0 {
+            return None;
+        }
+        crate::descriptor::heap(heap as This).table_view(table, offset)
+    }
+
+    /// Clears views named by the rules. When the program ran, its translated
+    /// resource list must confirm each view. Otherwise the rule identifies it.
+    fn stand_in(
+        &mut self,
+        list: &HostList,
+        program: &str,
+        rules: &[crate::ambient::Rule],
+        used: Option<&[UsedResource]>,
+    ) -> usize {
+        let ran = used.is_some();
         let mut filled = 0;
-        for rule in crate::ambient::rules()
-            .iter()
-            .filter(|r| r.program == program)
-        {
+        for rule in rules.iter().filter(|r| r.program == program) {
             let first = !rule.seen.swap(true, Ordering::Relaxed);
             let uavs = || -> Vec<String> {
-                used.iter()
+                used.unwrap_or_default().iter()
                     .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
                     .map(|u| format!("s{}+{}", u.slot, u.table_offset_dwords))
                     .collect()
             };
-            if !names_view(used, rule) {
+            if used.is_some_and(|used| !names_view(used, rule)) {
                 if first {
                     tracing::warn!(program, view = %rule.view(), views = ?uavs(), "ambient stand-in: the program has no such unordered view in a table");
                 }
@@ -2480,6 +2544,7 @@ impl State {
             }
             let view = self.roots_ref(true).get(usize::from(rule.slot)).and_then(
                 |root| match root {
+                    Root::Table(table) if !ran => self.dropped_dispatch_view(*table, rule.offset),
                     Root::Table(table) => {
                         crate::descriptor::view(*table + u64::from(rule.offset) * 4)
                     }
@@ -2488,7 +2553,7 @@ impl State {
             );
             let Some(View::Unordered(resource, _, words)) = view else {
                 if first {
-                    tracing::warn!(program, view = %rule.view(), "ambient stand-in: not an unordered view of a resource there");
+                    tracing::warn!(program, view = %rule.view(), "stand-in: not an unordered view of a resource there");
                 }
                 crate::ambient::note(false);
                 continue;
@@ -2502,34 +2567,45 @@ impl State {
             });
             let Some(own) = own else {
                 if first {
-                    tracing::warn!(program, view = %rule.view(), "ambient stand-in: no host texture there");
+                    tracing::warn!(program, view = %rule.view(), "stand-in: no host texture there");
                 }
                 crate::ambient::note(false);
                 continue;
             };
             if crate::resource::buffer_bytes(resource).is_some() {
                 if first {
-                    tracing::warn!(program, view = %rule.view(), "ambient stand-in: a view of a buffer, which a clear of a view does not take");
+                    tracing::warn!(program, view = %rule.view(), "stand-in: a view of a buffer, which a clear of a view does not take");
                 }
                 crate::ambient::note(false);
                 continue;
             }
-            if own.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
+            if own.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+                || (!ran && crate::resource::twin_resource(resource).is_some())
+            {
                 if first {
-                    tracing::warn!(program, view = %rule.view(), "ambient stand-in: a depth texture, whose views go to a colour twin and take no clear of this kind");
+                    tracing::warn!(program, view = %rule.view(), "stand-in: a depth texture, whose views go to a colour twin and take no clear of this kind");
                 }
+                crate::ambient::note(false);
+                continue;
+            }
+            if !ran && own.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
                 crate::ambient::note(false);
                 continue;
             }
             let (width, height, own) = (own.Width, own.Height, own.Format.0 as u32);
             // The title's own description of the view, unless it leaves the
             // format to the resource: then the resource's, whole.
+            if !ran && words.is_some_and(|words| words[0] == 0) {
+                crate::ambient::note(false);
+                continue;
+            }
             let words = words.filter(|words| words[0] != 0);
             let format = words.map_or(own, |words| words[0]);
             let fill = crate::ambient::fill(rule.value, format, own);
             if first {
                 tracing::info!(
                     program,
+                    ran,
                     view = %rule.view(),
                     views = ?uavs(),
                     format,
@@ -2537,23 +2613,21 @@ impl State {
                     size = ?(width, height),
                     value = ?rule.value,
                     ?fill,
-                    "ambient stand-in: first dispatch of the program"
+                    "stand-in: first matching dispatch"
                 );
             }
             let recorded = match fill {
-                Ok(crate::ambient::Fill::Float(rgba)) => {
-                    self.clear_uav(list, resource, words, rgba.map(f32::to_bits), true)
-                }
-                Ok(crate::ambient::Fill::Uint(fill)) => {
-                    self.clear_uav(list, resource, words, fill, false)
-                }
+                Ok(fill) => self.clear_uav(list, resource, words, fill, !ran),
                 Err(why) => {
                     if first {
-                        tracing::warn!(program, view = %rule.view(), format, texture_format = own, "ambient stand-in: {why}");
+                        tracing::warn!(program, view = %rule.view(), format, texture_format = own, "stand-in: {why}");
                     }
                     false
                 }
             };
+            if !ran && recorded {
+                list.texture_written(resource, words.as_ref());
+            }
             crate::ambient::note(recorded);
             filled += usize::from(recorded);
         }
@@ -2644,18 +2718,15 @@ impl State {
     }
 
     /// Clears the whole of the texture `resource`, seen as the view the
-    /// title described (`words`, as [`Host::uav`] takes them; `None`: its
-    /// own format, whole), to `values` (a float clear's bits when `floats`):
-    /// our heap set for the clear and the title's again after it, the
-    /// texture in the state it was found in. False if the clear could not be
-    /// recorded.
+    /// title described, to `fill`. Restores any state already tracked by this
+    /// list. A dropped dispatch can make the clear the texture's first use.
     fn clear_uav(
         &mut self,
         list: &HostList,
         resource: This,
         words: Option<[u32; 10]>,
-        values: [u32; 4],
-        floats: bool,
+        fill: crate::ambient::Fill,
+        dropped: bool,
     ) -> bool {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UNORDERED;
         let Some(host) = crate::host::host() else {
@@ -2670,8 +2741,14 @@ impl State {
         // The state the list saw it in, also when that is the unordered one
         // already (a dispatch reads and writes it): the clear is still owed
         // a barrier of its own then.
-        let Some(before) = list.state_of(resource) else {
-            return false;
+        let before = match list.state_of(resource) {
+            Some(before) => before,
+            None if dropped => {
+                // The submission prelude brings the copy to UAV state.
+                crate::list::ensure_state(list, resource, UNORDERED.0 as u32);
+                UNORDERED.0 as u32
+            }
+            None => return false,
         };
         let unordered = before == UNORDERED.0 as u32;
         // SAFETY: an open list, a live texture, our own descriptors and the
@@ -2689,17 +2766,13 @@ impl State {
             // What the dispatch wrote is ordered before the clear, and the
             // clear before what reads the view next.
             list.list.ResourceBarrier(&[uav_barrier(texture)]);
-            if floats {
-                list.list.ClearUnorderedAccessViewFloat(
-                    gpu,
-                    cpu,
-                    texture,
-                    &values.map(f32::from_bits),
-                    &[],
-                );
-            } else {
-                list.list
-                    .ClearUnorderedAccessViewUint(gpu, cpu, texture, &values, &[]);
+            match fill {
+                crate::ambient::Fill::Float(values) => {
+                    list.list.ClearUnorderedAccessViewFloat(gpu, cpu, texture, &values, &[]);
+                }
+                crate::ambient::Fill::Uint(values) => {
+                    list.list.ClearUnorderedAccessViewUint(gpu, cpu, texture, &values, &[]);
+                }
             }
             list.list.ResourceBarrier(&[uav_barrier(texture)]);
             if !unordered {
@@ -3395,6 +3468,22 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        execution: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        const DISPATCH: u32 = 2;
+        let ran = self.run_indirect(list, execution, arguments, count);
+        let (kind, _, max) = execution;
+        if !ran && kind == DISPATCH && max != 0 {
+            self.stand_in_for_drop(list, count);
+        }
+        ran
+    }
+
+    fn run_indirect(
+        &mut self,
+        list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -4004,6 +4093,48 @@ mod tests {
             &rule
         ));
         assert!(!names_view(&[], &rule));
+    }
+
+    #[test]
+    fn stand_in_count_gates_the_write_on_the_gpu() {
+        use super::State;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+
+        let _adapter = crate::warptest::lock();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (source, mapped) = host.upload_buffer(12).unwrap();
+        let readback = host.read_back_buffer(8).unwrap();
+        let marker = 0x1234u32;
+        // SAFETY: the upload mapping holds the two counts and marker.
+        unsafe { mapped.cast::<[u32; 3]>().write_unaligned([0, 1, marker]) };
+        let list = host.new_list().unwrap();
+        let mut state = State::default();
+        // SAFETY: an open list and live buffers. Initialize both outputs.
+        unsafe {
+            list.list.CopyBufferRegion(&readback, 0, &source, 0, 4);
+            list.list.CopyBufferRegion(&readback, 4, &source, 0, 4);
+        }
+        for offset in [0, 4] {
+            assert_eq!(
+                state.with_stand_in_count(&list, &source, offset, |_| {
+                    // SAFETY: this copy writes one word within the mapped result.
+                    unsafe { list.list.CopyBufferRegion(&readback, offset, &source, 8, 4) };
+                    1
+                }),
+                Some(1)
+            );
+        }
+        list.close();
+        host.execute(&[&list]);
+        let mut result = std::ptr::null_mut();
+        // SAFETY: execute waits for the copy, and the readback has two words.
+        unsafe {
+            let range = D3D12_RANGE { Begin: 0, End: 8 };
+            readback.Map(0, Some(&range), Some(&mut result)).unwrap();
+            assert_eq!(result.cast::<[u32; 2]>().read_unaligned(), [0, marker]);
+        }
     }
 
     use super::{

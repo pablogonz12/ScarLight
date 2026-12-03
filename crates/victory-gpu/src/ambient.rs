@@ -20,7 +20,8 @@
 //!
 //! After every dispatch of the program, direct or indirect, the view is
 //! cleared to the value (`ClearUnorderedAccessView*`) between unordered
-//! access barriers. Nothing happens while the variable is unset.
+//! access barriers. `VICTORY_STAND_IN` takes the same rules, but applies
+//! only when a dispatch is dropped. Each variable is off by default.
 //! The idea and the use of R9G9B9E5 as 32-bit words come from the
 //! Belobug fork's `ambient.rs` (0603123, 4f45ab8, GPL-3.0-or-later),
 //! which matches its program by name; here the user names it. The masks
@@ -163,27 +164,37 @@ fn parse_value(value: &str) -> Result<Value, String> {
     Ok(Value::Colour(rgba, packing))
 }
 
-/// The rules `VICTORY_AMBIENT` sets, read once; none if unset or wrong.
+/// Clears following a dispatch that ran.
 #[cfg(windows)]
 pub(crate) fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let Ok(text) = std::env::var("VICTORY_AMBIENT") else {
-            return Vec::new();
-        };
-        match parse(&text) {
-            Ok(rules) => {
-                for r in &rules {
-                    tracing::info!(program = %r.program, view = %r.view(), value = ?r.value, "ambient stand-in set");
-                }
-                rules
+    RULES.get_or_init(|| load_rules("VICTORY_AMBIENT"))
+}
+
+/// Clears replacing a dispatch that did not run. Same syntax as `VICTORY_AMBIENT`.
+#[cfg(windows)]
+pub(crate) fn dropped_rules() -> &'static [Rule] {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| load_rules("VICTORY_STAND_IN"))
+}
+
+#[cfg(windows)]
+fn load_rules(flag: &'static str) -> Vec<Rule> {
+    let Ok(text) = std::env::var(flag) else {
+        return Vec::new();
+    };
+    match parse(&text) {
+        Ok(rules) => {
+            for r in &rules {
+                tracing::info!(flag, program = %r.program, view = %r.view(), value = ?r.value, "stand-in set");
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "VICTORY_AMBIENT not understood: no stand-in");
-                Vec::new()
-            }
+            rules
         }
-    })
+        Err(error) => {
+            tracing::warn!(flag, %error, "stand-in rules ignored");
+            Vec::new()
+        }
+    }
 }
 
 /// What the clear writes: floats for a float or normalized view, words for
@@ -366,7 +377,7 @@ pub(crate) fn note(filled: bool) {
             tracing::info!(
                 filled = FILLED.load(Ordering::Relaxed),
                 skipped = SKIPPED.load(Ordering::Relaxed),
-                "ambient stand-in: views filled so far"
+                "stand-in: views filled so far"
             );
             *last = Some(now);
         }

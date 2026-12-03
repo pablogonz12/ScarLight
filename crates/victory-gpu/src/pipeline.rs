@@ -452,6 +452,18 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// The logged compute shader hash, without requesting translation.
+#[cfg(windows)]
+pub(crate) fn compute_hash<'a>(this: This) -> Option<&'a str> {
+    if this.is_null() {
+        return None;
+    }
+    match &pipeline(this).shaders[..] {
+        [shader] if shader.stage == "compute" => Some(&shader.hash),
+        _ => None,
+    }
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).

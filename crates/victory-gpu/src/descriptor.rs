@@ -104,19 +104,32 @@ impl Heap {
     }
 
     /// The handle of descriptor `index` of this heap.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
         let at = handle.checked_sub(self.start)?;
         let index = at / step;
         (index < u64::from(self.desc.count)).then_some(index as u32)
+    }
+
+    /// The view at a complete descriptor slot within this heap.
+    #[cfg(any(windows, test))]
+    pub(crate) fn table_view(&self, table: u64, offset_dwords: u32) -> Option<View> {
+        if self.desc.kind != VIEWS_KIND {
+            return None;
+        }
+        let address = table.checked_add(u64::from(offset_dwords) * 4)?;
+        if self.handle(self.index(address)?)? != address {
+            return None;
+        }
+        view(address)
     }
 }
 
@@ -1087,6 +1100,33 @@ mod tests {
         assert_eq!(increment_size(null, 9), 0);
         let bad = HeapDesc { kind: 9, ..desc };
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
+    }
+
+    #[test]
+    fn table_view_reads_a_slot_at_a_dword_offset() {
+        let null = std::ptr::null();
+        let mut owner = null;
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 4,
+            flags: 0,
+            nodes: 0,
+        };
+        let placement = Placement {
+            address: 0,
+            size: 0,
+        };
+        assert_eq!(create(desc, placement, &mut owner), S_OK);
+        let descriptors = heap(owner);
+        let table = descriptors.handle(1).unwrap();
+        create_cbv(null, &[0x1000, 0, 256, 0], table);
+        create_cbv(null, &[0x2000, 0, 256, 0], descriptors.handle(3).unwrap());
+        assert_eq!(descriptors.table_view(table, 0), Some(View::Constant(0x1000, 256)));
+        assert_eq!(
+            descriptors.table_view(table, 16),
+            Some(View::Constant(0x2000, 256))
+        );
+        slot::<extern "system" fn(This) -> u32>(owner, 0x10)(owner);
     }
 
     #[test]
