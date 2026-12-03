@@ -426,6 +426,7 @@ D
 - **AnoHunted**, [signed nibble conversion](https://github.com/Marvisak/VIctory/commit/78c12677e): lower `v_cvt_off_f32_i4` and test its conversion.
 - **Oğuz Akın**, Belobug/VIctory-Belobug-AMD `acbeb30b3`, GPL-3.0: validate stack and unwind metadata before walking sampled thread stacks.
 - **gomeaw**, Belobug/VIctory-Belobug-AMD commit 7348b80aa, GPL-3.0: include implicit lane inputs in wave uniformity proofs.
+- **justrealyme**, Belobug/VIctory-Belobug-AMD commit 431cab5d9, GPL-3.0: prove first-lane reads under wave-uniform conditions.
 - **loyodea**, Belobug/VIctory-Belobug-AMD `a31fa6cbf`, GPL-3.0: reject zero translation worker counts and test CLI validation.
 - **sawetco**, Belobug/VIctory-Belobug-AMD commit 4fd34fdd6, GPL-3.0: follow unchanged scalar joins when removing wave64 early-out skips.
 - **Venom**, [VIctory #3503](https://github.com/Marvisak/VIctory/pull/3503), GPL-3.0: reuse the matching shadow buffer entry during lookup.
