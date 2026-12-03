@@ -172,6 +172,59 @@ This build therefore compiles those shaders with DXC (`dxcompiler.dll`) and sign
 neither, `WINEDLLOVERRIDES=d3dcompiler_47=n,b` makes Wine use Microsoft's compiler from the prefix,
 which does compile them.
 
+## Wine copy-back and section-backed memory
+
+On the Wine source revision pinned by GE-Proton11-14, `ReadProcessMemory` with the current-process
+pseudo-handle takes the local path in `NtReadVirtualMemory`. `WriteProcessMemory` queries the
+destination with `VirtualQueryEx` first. Its write goes through `NtWriteVirtualMemory`, which sends
+the bytes to wineserver even for the current process. The native call saves the query and omits
+the Win32 wrapper's temporary protection changes for executable pages and instruction-cache
+handling. It is used here for copy-back into writable data. [Win32 wrapper][wine-wpm]
+· [NT calls][wine-nt] · [Wineserver handler][wine-server].
+
+The copy-back path uses ordinary stores when ScarLight has established that the destination is
+mapped and writable. Otherwise it uses the process-memory API and handles failures in smaller
+pieces. `VICTORY_PLAIN_COPIES=0` selects the API path for all copies. On that path
+`VICTORY_DIRECT_WRITES=0` selects `WriteProcessMemory`. ScarLight's write-watch and remap
+bookkeeping still apply to the copy. The native call itself neither changes the mapping's
+protection nor updates ScarLight's tracking. The server writes into the existing destination
+mapping. Its acknowledgement gives no additional guarantee about write-watch reporting or
+visibility through another view, and a copy-on-write view retains its private-copy semantics.
+An earlier Wine run reported partial-copy failures on freshly write-watched pages.
+[Copy-back implementation][scar-copy] · [Write tracking][scar-watch] · [ScarLight #46][scar-46].
+
+The GE-Proton11-14 benchmark in [ScarLight #100][scar-100] recorded 134 ms for
+`WriteProcessMemory` and 78 ms for `NtWriteVirtualMemory` on a single 174 MiB self-copy.
+That is a copy benchmark. The issue's 1.2–1.9 s per frame was a separate measurement across
+430–800 copy-back pieces in one run.
+
+On the RX 9070 XT with Mesa 26.3.1 RADV and GE-Proton11-14, the committed-section probe recorded
+failed GPU read, write and view-lifetime checks. Private memory passed on the same card.
+The runtime keeps the page-pool section views on the copy path. An opened D3D12 heap alone can
+return success with unrelated backing. Successful sharing requires bytes to be visible through
+both the CPU view and GPU buffer. [Adapter test][scar-149] · [ScarLight fallback][scar-188]
+· [vkd3d-proton import report][vkd3d-3522].
+
+The native Steam wrapper uses `STEAM_COMPAT_DATA_PATH/pfx` and launches the selected Proton's
+Wine directly with ScarLight's staged DLLs. GE-Proton's own launcher manages prefix creation and
+upgrades under its prefix lock. Its `runinprefix` verb skips that prefix update, so it cannot
+serve as the initializer for a fresh prefix. [ScarLight wrapper][scar-steam]
+· [GE-Proton prefix setup][ge-prefix] · [GE-Proton verb dispatch][ge-verbs].
+
+[wine-wpm]: https://github.com/ValveSoftware/wine/blob/a47c73f52fd7b2efafc1c560710f3a5099ae51e0/dlls/kernelbase/memory.c#L648
+[wine-nt]: https://github.com/ValveSoftware/wine/blob/a47c73f52fd7b2efafc1c560710f3a5099ae51e0/dlls/ntdll/unix/virtual.c#L7196-L7263
+[wine-server]: https://github.com/ValveSoftware/wine/blob/a47c73f52fd7b2efafc1c560710f3a5099ae51e0/server/process.c#L1803
+[scar-copy]: ../crates/victory-gpu/src/host.rs
+[scar-watch]: ../crates/victory-gpu/src/watch.rs
+[scar-46]: https://github.com/pablogonz12/ScarLight/pull/46
+[scar-100]: https://github.com/pablogonz12/ScarLight/pull/100
+[scar-149]: https://github.com/pablogonz12/ScarLight/pull/149
+[scar-188]: https://github.com/pablogonz12/ScarLight/pull/188
+[vkd3d-3522]: https://github.com/HansKristian-Work/vkd3d-proton/pull/3522
+[scar-steam]: ../tools/steam-compat/scarlight
+[ge-prefix]: https://github.com/GloriousEggroll/proton-ge-custom/blob/777d72b4ae50b3121ac46df2a7605bb2d6156840/proton#L1285
+[ge-verbs]: https://github.com/GloriousEggroll/proton-ge-custom/blob/777d72b4ae50b3121ac46df2a7605bb2d6156840/proton#L3088-L3147
+
 ## Troubleshooting
 
 | Problem | Try |
