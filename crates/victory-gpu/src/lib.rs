@@ -125,6 +125,8 @@ mod watch;
 mod linux_dirty;
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod linux_dirty_probe;
+#[cfg(any(windows, test))]
+mod linux_dirty_ranges;
 #[cfg(windows)]
 mod writeback;
 

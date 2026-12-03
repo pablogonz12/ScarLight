@@ -1,4 +1,5 @@
 //! Experimental section-view dirty tracking. Unrecognized ranges retain guards.
+use crate::linux_dirty_ranges::overlapping_registrations;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -140,13 +141,7 @@ impl State {
         self.ranges.remove(&start);
     }
     fn forget(&mut self, start: usize, end: usize) {
-        let hit: Vec<_> = self
-            .ranges
-            .iter()
-            .filter(|&(&a, &b)| a < end && start < b)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        for (a, b) in hit {
+        for (a, b) in overlapping_registrations(&self.ranges, start, end) {
             self.unregister(a, b);
         }
     }
