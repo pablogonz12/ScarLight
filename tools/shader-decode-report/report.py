@@ -19,10 +19,15 @@ def classify_decoder_result(result):
     if len(lines) != 2 or not re.fullmatch(r"decoded=[1-9][0-9]* unknown=0", lines[0]):
         return "invalid-report"
 
-    if any(
-        line.startswith(("read error:", "decode error:", "unknown offset="))
-        for line in result.stderr.splitlines()
-    ):
+    report_prefixes = (
+        "read error:",
+        "decode error:",
+        "unknown offset=",
+        "decoded=",
+        "ir_error=",
+        "ir=",
+    )
+    if any(line.startswith(report_prefixes) for line in result.stderr.splitlines()):
         return "invalid-report"
 
     if lines[1] == "ir=ok structure=ok":

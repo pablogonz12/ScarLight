@@ -37,8 +37,13 @@ class ReportTests(unittest.TestCase):
                 "invalid-report",
             ),
             (
-                "contradictory stderr",
+                "contradictory decode stderr",
                 result(decoded + success, stderr="decode error: bad word\n"),
+                "invalid-report",
+            ),
+            (
+                "contradictory IR stderr",
+                result(decoded + success, stderr="ir_error=unsupported\n"),
                 "invalid-report",
             ),
         ]
