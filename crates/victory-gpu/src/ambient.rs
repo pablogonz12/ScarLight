@@ -33,8 +33,11 @@
 //! not in this file.
 //! shortcut: the same value everywhere, every frame.
 
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 /// How an integer view holds a colour.
@@ -63,6 +66,7 @@ pub(crate) struct Rule {
     pub(crate) offset: u32,
     pub(crate) value: Value,
     /// The first match was logged.
+    #[cfg(windows)]
     pub(crate) seen: AtomicBool,
 }
 
@@ -110,6 +114,7 @@ fn parse_rule(rule: &str) -> Result<Rule, String> {
         slot,
         offset,
         value: parse_value(value.trim())?,
+        #[cfg(windows)]
         seen: AtomicBool::new(false),
     })
 }
@@ -159,6 +164,7 @@ fn parse_value(value: &str) -> Result<Value, String> {
 }
 
 /// The rules `VICTORY_AMBIENT` sets, read once; none if unset or wrong.
+#[cfg(windows)]
 pub(crate) fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
@@ -328,18 +334,21 @@ pub(crate) fn small_float(v: f32, mantissa: u32) -> u32 {
     (out as u32).min(largest)
 }
 
+#[cfg(windows)]
 static FILLED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 // The stand-ins recorded on this thread (tests): tests run in parallel,
 // each on its own thread, and record their stand-ins there.
-#[cfg(test)]
+#[cfg(all(windows, test))]
 thread_local! {
     static TEST_FILLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A stand-in recorded (`filled`) or not, logged every 5 s with the counts
 /// so far.
+#[cfg(windows)]
 pub(crate) fn note(filled: bool) {
     if filled {
         FILLED.fetch_add(1, Ordering::Relaxed);
@@ -368,7 +377,7 @@ pub(crate) fn note(filled: bool) {
 /// How many stand-ins this thread recorded (tests): not the run's count,
 /// which tests running alongside add to. Unused until a test of the clear
 /// itself calls it (which needs a device).
-#[cfg(test)]
+#[cfg(all(windows, test))]
 #[allow(dead_code)]
 pub(crate) fn filled() -> u64 {
     TEST_FILLED.with(std::cell::Cell::get)
