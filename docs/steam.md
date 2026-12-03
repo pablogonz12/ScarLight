@@ -116,8 +116,9 @@ Library → Browse…*, and pick it. Either way, then: *Library → right-click 
 Compatibility →* tick **Force the use of a specific Steam Play compatibility tool**.
 Select the name you actually see: **Scarlight <version>** for a release, or
 **Scarlight (Xbox Series)** for a source install. A manifest on disk alone does not
-show that Steam discovered it. For an install check, set the bind-only option
-[below](#4-logs) **before pressing Play**; without it, Play starts the title.
+show that Steam discovered it. For an install check, verify the bind-only settings
+[below](#4-logs) **before pressing Play**. If bind-only mode is not in effect, Play
+can start the title.
 
 Each game gets its own Wine prefix and its own Mesa shader cache, both under Steam's
 `steamapps/compatdata/<appid>/`, so titles do not share state. Untick the box to go back to your
@@ -138,8 +139,9 @@ then press Play again; changes apply on the next launch. An empty value means "t
 | `VKD3D_CONFIG` | `ignore_shared_fence` | options handed to vkd3d-proton |
 | `EXTRA_ENV` | empty | extra environment for the run, space separated; keep it quoted, e.g. `EXTRA_ENV="VICTORY_LOG=debug RUST_LOG=info"` (the conf is read as shell) |
 
-Environment variables set on the Steam launch (`VAR=1 %command%` in Launch Options) also reach the
-tool and win over the conf for `VICTORY_LOG`, `WINEDEBUG` and `SCARLIGHT_DRY_RUN`.
+Environment variables set in Steam's Launch Options (`VAR=1 %command%`) reach the tool.
+The wrapper applies `EXTRA_ENV` from `scarlight.conf` afterward, so an assignment there
+overrides the same variable from Steam, including `SCARLIGHT_DRY_RUN`.
 
 ## 4. Logs
 
@@ -168,12 +170,16 @@ In the title's *Properties → General → Launch Options*, use:
 SCARLIGHT_DRY_RUN=1 %command%
 ```
 
-For a native Steam install check, use an approved build and test input. Record the
-chooser name and the installed executable's verified SHA-256 separately; the
+For a native Steam install check, use an approved build and test input. Before pressing
+**Play**, check the test tool's `scarlight.conf`: its `EXTRA_ENV` must not contain a
+`SCARLIGHT_DRY_RUN` assignment. An empty assignment there overrides the Launch Option
+and disables bind-only mode. If you cannot verify the test config, stop without pressing Play.
+
+Record the chooser name and the installed executable's verified SHA-256 separately; the
 `VERSION` label is not a checksum. After the bind-only check, use only the new
-session in this prefix's `scarlight.log`. Record its Proton name, import-binding result with no missing required DLLs,
-and final `exit 0`, not a result from an earlier session. Current wrappers
-also write `mode=bind`, the UTC time and session PID. Redact local paths. An
+session in this prefix's `scarlight.log`. For current wrappers, confirm `mode=bind`
+using that run's UTC time and session PID. Record its Proton name, import-binding
+result with no missing required DLLs, and final `exit 0`. Redact local paths. An
 existing prefix, a manifest or a header alone is not a successful bind, and a
 successful bind does not establish GPU output or FPS. Restore your previous
 Launch Options when you're done; don't press Play again as part of this check.
