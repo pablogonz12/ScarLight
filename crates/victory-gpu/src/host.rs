@@ -889,6 +889,53 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// Host wall-clock overhead for allocating, mapping, and releasing 2,000
+    /// committed 4 KiB readback buffers per batch, one buffer at a time.
+    /// One untimed warm-up precedes five timed batches on the same host.
+    /// The benchmark emits no pooling or GPU submission measurement.
+    #[test]
+    #[ignore = "hardware readback allocation benchmark"]
+    fn benchmark_explicit_readback_allocations() {
+        use std::time::{Duration, Instant};
+
+        const ALLOCATIONS_PER_BATCH: usize = 2_000;
+        const BUFFER_BYTES: u64 = 4 * 1024;
+        const WARMUP_BATCHES: usize = 1;
+        const SAMPLES: usize = 5;
+
+        let host = super::host().expect("benchmark needs a D3D12 host");
+        let run_batch = || {
+            for _ in 0..ALLOCATIONS_PER_BATCH {
+                let buffer = host
+                    .read_back_buffer(BUFFER_BYTES)
+                    .expect("readback buffer");
+                let mut data = std::ptr::null_mut();
+                // SAFETY: the new buffer is a CPU-readable readback resource.
+                unsafe { buffer.Map(0, None, Some(&mut data)).expect("map readback") };
+                assert!(!data.is_null());
+                drop(buffer);
+            }
+        };
+
+        for _ in 0..WARMUP_BATCHES {
+            run_batch();
+        }
+        let samples: [Duration; SAMPLES] = std::array::from_fn(|_| {
+            let started = Instant::now();
+            run_batch();
+            started.elapsed()
+        });
+
+        println!(
+            "Committed readback allocate/map/release wall time for {ALLOCATIONS_PER_BATCH} x \
+             {BUFFER_BYTES} B per batch ({WARMUP_BATCHES} untimed warm-up, {SAMPLES} timed batches). \
+             No pooling or submission measurement."
+        );
+        for (index, elapsed) in samples.into_iter().enumerate() {
+            println!("Batch {}/{SAMPLES} took {elapsed:?}", index + 1);
+        }
+    }
+
     #[test]
     fn a_barrier_into_the_state_a_texture_is_already_in_is_not_recorded() {
         use windows::Win32::Graphics::Direct3D12::{

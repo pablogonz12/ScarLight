@@ -82,3 +82,39 @@ fi
 [[ ! -e "$dest/Scarlight" ]]
 grep -F 'no Wine at' "$tmp/output"
 printf 'absolute Wine directory rejected\n'
+
+# Steam's active root wins over a stale native default directory. Both contain
+# usable Proton so a wrong choice would succeed but never show up in Steam.
+native_default="$HOME/.local/share/Steam/compatibilitytools.d"
+active_native="$HOME/relocated Steam/compatibilitytools.d"
+mkdir -p "$HOME/.steam"
+dest="$native_default"
+make_proton "GE-Proton1-1" 755
+dest="$active_native"
+make_proton "GE-Proton1-2" 755
+ln -s "$HOME/relocated Steam" "$HOME/.steam/root"
+run_autodetect() {
+  bash "$root/tools/steam-compat/install.sh" --exe "$tmp/victory.exe" --dlls "$tmp/dlls" > "$tmp/output" 2>&1
+}
+run_autodetect
+if [[ ! -f "$active_native/Scarlight/compatibilitytool.vdf" || -e "$native_default/Scarlight" ]]; then
+  printf 'autodetection did not install exclusively under the active Steam root\n' >&2
+  cat "$tmp/output" >&2
+  exit 1
+fi
+check "GE-Proton1-2"
+printf 'active Steam root selected over stale default directory\n'
+
+# Explicit destination still wins with both native roots available.
+dest="$native_default"
+run
+check "GE-Proton1-1"
+printf 'explicit destination overrides active Steam root\n'
+rm -rf -- "$native_default/Scarlight"
+
+# A missing (here, dangling) Steam root still permits the standard fallback.
+rm -- "$HOME/.steam/root"
+ln -s "$HOME/missing Steam" "$HOME/.steam/root"
+run_autodetect
+check "GE-Proton1-1"
+printf 'default native install works without an active root\n'

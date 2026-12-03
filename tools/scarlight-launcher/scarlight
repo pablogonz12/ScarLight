@@ -935,7 +935,7 @@ apply_preset() {
       PRESET=perf; RT=off; MESA="mesa-cache"; TARGET=normal; LOG=info; WATCHDOG=off
       mesa_flag_ok radv-wave32 && MESA="$MESA radv-wave32" ;;
     pic)
-      PRESET=pic; MESA="mesa-cache"; TARGET=normal; LOG=debug; WATCHDOG=off
+      PRESET=pic; RT=off; MESA="mesa-cache"; TARGET=normal; LOG=debug; WATCHDOG=off
       mesa_flag_ok radv-stats && MESA="$MESA radv-stats"
       if rt_supported; then RT=on; fi ;;
     dev)
