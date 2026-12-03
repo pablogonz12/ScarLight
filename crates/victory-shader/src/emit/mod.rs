@@ -258,9 +258,9 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
 }
 
 /// `VICTORY_SHADER_SWIZZLE_ZERO`:
-/// - unset: a `ds_swizzle_b32` read whose source lane is inactive in the
-///   compute program (absent, or masked out by EXEC) reads zero, as the
-///   console's does: that lane never wrote the register.
+/// - unset: a `ds_swizzle_b32` read whose source lane is absent or masked
+///   out by EXEC reads zero. Pixel quad reads can also fetch helper lanes
+///   whose EXEC predicate holds.
 /// - `0`: the plain read of the source lane, whatever its EXEC bit, as
 ///   before (the value of a register no lane wrote is undefined).
 ///

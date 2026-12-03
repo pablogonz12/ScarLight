@@ -9,6 +9,15 @@
 
 /// Whether a pixel shader's quad permutations read through quad operations.
 pub(super) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ON.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DX_PIXEL_QUAD").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
