@@ -890,6 +890,20 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn long_log_counts_all_frames_across_short_samples() {
+        let mut meter = super::Meter::new();
+        for frames in [50, 70, 55, 60, 65] {
+            meter.frames += frames;
+            assert_eq!(meter.take_sample_frames(), frames);
+        }
+        assert_eq!(meter.take_log_frames(), 300);
+        // A new log window must not count frames from the previous window.
+        meter.frames += 24;
+        assert_eq!(meter.take_sample_frames(), 24);
+        assert_eq!(meter.take_log_frames(), 24);
+    }
+
+    #[test]
     fn a_barrier_into_the_state_a_texture_is_already_in_is_not_recorded() {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -7221,8 +7235,8 @@ fn present_result(status: HRESULT) -> windows::core::Result<bool> {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    /// Completed short samples since the last long diagnostic line.
+    logged_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
@@ -7248,8 +7262,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            logged_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
@@ -7307,6 +7320,17 @@ impl Meter {
         }
     }
 
+    /// Close the short sample, without dropping its contribution to the long log.
+    fn take_sample_frames(&mut self) -> u32 {
+        let frames = std::mem::take(&mut self.frames);
+        self.logged_frames += u64::from(frames);
+        frames
+    }
+
+    fn take_log_frames(&mut self) -> u64 {
+        std::mem::take(&mut self.logged_frames)
+    }
+
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
@@ -7315,10 +7339,6 @@ impl Meter {
         crate::copystat::presented();
         self.budget();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -7329,11 +7349,11 @@ impl Meter {
             host.small_buffers.release_spare();
         }
         let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let frames = f64::from(self.take_sample_frames());
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.drawn) = (std::time::Instant::now(), drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let cpu_gpu = [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed));
         let preparing = [0, 1, 2, 3].map(|i| PREPARING[i].swap(0, Ordering::Relaxed));
@@ -7572,11 +7592,11 @@ impl Meter {
             );
             // `VICTORY_THIN=1`: what the title's list calls wrote down and the
             // translating threads did with it.
-            #[cfg(windows)]
-            crate::list::thin::log(frames);
+            let logged_frames = self.take_log_frames() as f64;
+            crate::list::thin::log(logged_frames);
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(logged_frames);
                 if let Some(host) = host() {
                     host.small_buffers.log();
                 }
