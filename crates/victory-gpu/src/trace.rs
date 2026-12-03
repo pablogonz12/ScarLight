@@ -107,6 +107,28 @@ fn write_json(mut out: impl Write, events: &[Event]) -> io::Result<()> {
     write!(out, "]}}")
 }
 
+fn write_trace(dir: &std::path::Path, events: &[Event]) -> (std::path::PathBuf, io::Result<()>) {
+    // The unnumbered name remains the first choice; never replace an earlier report.
+    for n in 0..128 {
+        let name = if n == 0 {
+            "victory-frame-trace.json".to_owned()
+        } else {
+            format!("victory-frame-trace-{n}.json")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return (path, write_json(file, events)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && n < 127 => continue,
+            Err(error) => return (path, Err(error)),
+        }
+    }
+    unreachable!("the final attempt always returns")
+}
+
 pub(crate) fn frame_end(frame: u64) {
     FRAME.store(frame.saturating_add(1), Ordering::Relaxed);
     let Some((first, last)) = range() else { return };
@@ -118,10 +140,9 @@ pub(crate) fn frame_end(frame: u64) {
         events.append(&mut buffer.lock().unwrap_or_else(|e| e.into_inner()));
     }
     if frame == last {
-        let path = std::env::current_dir()
-            .unwrap_or_default()
-            .join("victory-frame-trace.json");
-        match std::fs::File::create(&path).and_then(|file| write_json(file, &events)) {
+        let dir = std::env::current_dir().unwrap_or_default();
+        let (path, result) = write_trace(&dir, &events);
+        match result {
             Ok(()) => tracing::info!(path = %path.display(), "frame trace written"),
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "frame trace could not be written")
@@ -140,6 +161,92 @@ impl Drop for FrameEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_report_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("victory-frame-trace.json");
+        std::fs::write(&old, b"previous report").unwrap();
+        let (path, result) = write_trace(dir.path(), &[]);
+        result.unwrap();
+        assert_ne!(path, old);
+        assert_eq!(std::fs::read(old).unwrap(), b"previous report");
+        assert_eq!(std::fs::read(path).unwrap(), b"{\"traceEvents\":[]}");
+    }
+
+    #[test]
+    fn fresh_report_uses_default_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, result) = write_trace(dir.path(), &[]);
+        result.unwrap();
+        assert_eq!(path, dir.path().join("victory-frame-trace.json"));
+        assert_eq!(std::fs::read(path).unwrap(), b"{\"traceEvents\":[]}");
+    }
+
+    #[test]
+    fn collisions_are_skipped_without_touching_existing_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["victory-frame-trace.json", "victory-frame-trace-1.json"] {
+            std::fs::write(dir.path().join(name), b"previous").unwrap();
+        }
+        let (path, result) = write_trace(dir.path(), &[]);
+        result.unwrap();
+        assert_eq!(path, dir.path().join("victory-frame-trace-2.json"));
+        for name in ["victory-frame-trace.json", "victory-frame-trace-1.json"] {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"previous");
+        }
+    }
+
+    #[test]
+    fn concurrent_reports_get_distinct_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let paths = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let (path, result) = write_trace(dir.path(), &[]);
+                        result.unwrap();
+                        path
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(paths.len(), 8);
+        for path in paths {
+            assert_eq!(std::fs::read(path).unwrap(), b"{\"traceEvents\":[]}");
+        }
+    }
+
+    #[test]
+    fn exhausted_names_return_collision_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..128 {
+            let name = if n == 0 {
+                "victory-frame-trace.json".to_owned()
+            } else {
+                format!("victory-frame-trace-{n}.json")
+            };
+            std::fs::write(dir.path().join(name), b"previous").unwrap();
+        }
+        let (path, result) = write_trace(dir.path(), &[]);
+        assert_eq!(path, dir.path().join("victory-frame-trace-127.json"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 128);
+    }
+
+    #[test]
+    fn other_io_errors_are_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, result) = write_trace(&dir.path().join("missing"), &[]);
+        assert_eq!(path.file_name().unwrap(), "victory-frame-trace.json");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn json_escapes_and_writes_event() {
         let events = [Event {
