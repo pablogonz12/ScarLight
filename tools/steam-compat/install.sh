@@ -47,9 +47,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Native Steam first, then the Flatpak build (its data lives under ~/.var/app).
+# Prefer Steam's active native root over a possibly stale default data folder.
+# The fallback order still puts native Steam ahead of the Flatpak build.
 if [ -z "$DEST" ]; then
-  for d in "$HOME/.local/share/Steam" "$HOME/.steam/root" \
+  for d in "$HOME/.steam/root" "$HOME/.local/share/Steam" \
     "$HOME/.var/app/com.valvesoftware.Steam/data/Steam"; do
     if [ -d "$d" ]; then DEST="$d/compatibilitytools.d"; break; fi
   done
