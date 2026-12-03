@@ -424,6 +424,9 @@ pub struct Structured {
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    /// Original mask low dword for a recovered scalar-copy pair. Materialize
+    /// its ballot at the producer, not at a copy in a possibly narrower block.
+    pub(crate) ballot_sources: HashMap<Value, Value>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -510,6 +513,8 @@ struct Lanes<'a> {
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
+    /// Known scalar-copy pair and its original pair, before split-pair filtering.
+    copied: Map<Key, Key>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
     other: Map<Key, Bool>,
     /// Pairs read as masks that `mask` does not see: carry-ins, and pairs
@@ -615,6 +620,7 @@ impl<'a> Lanes<'a> {
             derived_phis: HashSet::new(),
             b: Bools::new(),
             masks: Map::default(),
+            copied: Map::default(),
             other: Map::default(),
             seen: Vec::new(),
             scc_lane: Map::default(),
@@ -633,6 +639,7 @@ impl<'a> Lanes<'a> {
     fn reset(&mut self) {
         self.b = Bools::new();
         self.masks.clear();
+        self.copied.clear();
         self.other.clear();
         self.seen.clear();
         self.scc_lane.clear();
@@ -856,6 +863,12 @@ impl<'a> Lanes<'a> {
                 .filter(|(lo, hi)| lo != hi)
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
+            ballot_sources: self
+                .copied
+                .into_iter()
+                .filter(|(dst, src)| self.masks.contains_key(dst) && self.masks.contains_key(src))
+                .map(|(dst, src)| (dst.0, src.0))
+                .collect(),
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
@@ -913,9 +926,10 @@ impl<'a> Lanes<'a> {
         // still come from the same known mask, in their original order.
         if self.p.wave64
             && wave64_mask_from_moves()
-            && let Some(m) = self.moved_mask(k)
+            && let Some((source, m)) = self.moved_mask(k)
         {
             self.masks.insert(k, m);
+            self.copied.insert(k, source);
             return (m, true);
         }
         let p = self.p;
@@ -962,12 +976,12 @@ impl<'a> Lanes<'a> {
 
     /// The mask `k` was copied from, through scalar moves only, when both of
     /// its dwords still trace back to the same known mask of the same pair.
-    fn moved_mask(&self, k: Key) -> Option<Bool> {
+    fn moved_mask(&self, k: Key) -> Option<(Key, Bool)> {
         let source = (self.move_source(k.0), self.move_source(k.1));
         if source == k {
             return None;
         }
-        self.masks.get(&source).copied()
+        self.masks.get(&source).map(|&m| (source, m))
     }
 
     fn move_source(&self, mut value: Value) -> Value {

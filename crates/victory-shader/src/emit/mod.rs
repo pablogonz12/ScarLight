@@ -83,6 +83,8 @@
 mod bitcode;
 #[cfg(test)]
 mod branch_tests;
+#[cfg(test)]
+mod mask_copy_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;
