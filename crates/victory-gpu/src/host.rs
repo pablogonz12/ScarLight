@@ -4763,7 +4763,12 @@ impl Host {
                                 .or_insert((*address, *address + *len));
                             *span = (span.0.min(*address), span.1.max(*address + *len));
                         }
-                        Step::Texture(staging) => textures.push(staging.memory()),
+                        Step::Texture(staging) => {
+                            let (address, len) = staging.memory();
+                            if let Some(range) = crate::refresh_runs::byte_range(address, len) {
+                                textures.push(range);
+                            }
+                        }
                         _ => {}
                     }
                 }
