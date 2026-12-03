@@ -37,7 +37,7 @@ pub struct Cache {
 struct CacheMiss<'a> {
     cache: &'a Cache,
     key: CacheKey,
-    turn: Arc<Mutex<()>>,
+    turn: Option<Arc<Mutex<()>>>,
 }
 
 impl Drop for CacheMiss<'_> {
@@ -47,9 +47,10 @@ impl Drop for CacheMiss<'_> {
             .active_misses
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // One reference is the map's; one is this ticket. A queued caller
-        // holds another reference, so it must continue using the same lock.
-        if Arc::strong_count(&self.turn) == 2 {
+        // Drop this ticket while holding the registry lock, so the final
+        // caller observes the map as the only remaining owner.
+        drop(self.turn.take());
+        if active.get(&self.key).is_some_and(|gate| Arc::strong_count(gate) == 1) {
             active.remove(&self.key);
         }
     }
@@ -78,7 +79,7 @@ impl Cache {
         CacheMiss {
             cache: self,
             key,
-            turn,
+            turn: Some(turn),
         }
     }
 
@@ -91,7 +92,7 @@ impl Cache {
             return Ok(path);
         }
         let miss = self.begin_miss(key);
-        let _turn = miss.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = miss.turn.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
         if path.is_file() {
             return Ok(path);
         }
@@ -244,6 +245,43 @@ mod tests {
         });
         assert_eq!(converter.conversions.load(Ordering::Relaxed), 1);
         assert!(cache.active_misses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn miss_tickets_keep_gate_until_last_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&conv, b"same");
+        let first = cache.begin_miss(key);
+        let second = cache.begin_miss(key);
+        assert!(Arc::ptr_eq(first.turn.as_ref().unwrap(), second.turn.as_ref().unwrap()));
+        drop(first);
+        {
+            let active = cache.active_misses.lock().unwrap();
+            assert_eq!(Arc::strong_count(active.get(&key).unwrap()), 2);
+        }
+        drop(second);
+        assert!(cache.active_misses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_ticket_drops_remove_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&conv, b"same");
+        for _ in 0..1000 {
+            let first = cache.begin_miss(key);
+            let second = cache.begin_miss(key);
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                scope.spawn(|| { barrier.wait(); drop(first); });
+                scope.spawn(|| { barrier.wait(); drop(second); });
+                barrier.wait();
+            });
+            assert!(cache.active_misses.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
