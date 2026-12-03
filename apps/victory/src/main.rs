@@ -130,7 +130,7 @@ enum Command {
     /// (queue, lock, read, inflate, dest) and worker utilisation, through
     /// the same `execute` a load's requests take. No title, no display, no
     /// Vulkan (loading.md).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(windows, feature = "diagnostics"))]
     DstorageBench {
         /// The archive files to read (the title's `.rpf`s). Never written.
         files: Vec<PathBuf>,
@@ -265,7 +265,7 @@ fn main() -> Result<()> {
         Command::TitleId { exe } => title_id(&exe),
         Command::Warmup => run::warmup(),
         Command::Config => show_config(),
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(windows, feature = "diagnostics"))]
         Command::DstorageBench {
             files,
             mode,
