@@ -231,6 +231,74 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Evaluates only the operations used by the synthetic cross-lane tests.
+    #[cfg(test)]
+    pub(super) fn eval_lane(&self, value: V, lane: u32, flat_base: u32, active: u64) -> u32 {
+        let eval = |v, lane| self.eval_lane(v, lane, flat_base, active);
+        let here = |v| eval(v, lane);
+        let V::Inst(i) = value else {
+            return self.int_value(value).expect("integer constant") as u32;
+        };
+        match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (here(*a), here(*b));
+                match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    Bin::Shl => a << b,
+                    Bin::LShr => a >> b,
+                    _ => panic!("unexpected operation {op:?}"),
+                }
+            }
+            Op::Cmp(op, a, b) => {
+                let (a, b) = (here(*a), here(*b));
+                u32::from(match *op {
+                    pred::EQ => a == b,
+                    pred::NE => a != b,
+                    pred::IULT => a < b,
+                    pred::IUGE => a >= b,
+                    _ => panic!("unexpected comparison {op}"),
+                })
+            }
+            Op::Select(when, yes, no) => {
+                // SSA operands are evaluated even when the select discards them.
+                let (yes, no) = (here(*yes), here(*no));
+                if here(*when) != 0 { yes } else { no }
+            }
+            Op::Cast(Cast::ZExt, v) => here(*v),
+            Op::Extract(V::Inst(ballot), word) => {
+                let Op::Call(_, args) = &self.insts[*ballot as usize].op else {
+                    panic!("expected a wave ballot");
+                };
+                assert_eq!(self.int_value(args[0]), Some(116));
+                (0..32).fold(0, |bits, bit| {
+                    let src = word * 32 + bit;
+                    if active >> src & 1 != 0 && eval(args[1], src) != 0 {
+                        bits | 1 << bit
+                    } else {
+                        bits
+                    }
+                })
+            }
+            Op::Call(_, args) => match self.int_value(args[0]) {
+                Some(96) => flat_base + lane,
+                Some(111) => lane,
+                Some(117) => {
+                    let src = here(args[2]);
+                    assert_ne!(active >> src & 1, 0, "read from inactive host lane {src}");
+                    eval(args[1], src)
+                }
+                Some(122) => eval(args[1], (lane & !3) | here(args[2])),
+                opcode => panic!("unexpected DXIL opcode {opcode:?}"),
+            },
+            op => panic!("unexpected operation {op:?}"),
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

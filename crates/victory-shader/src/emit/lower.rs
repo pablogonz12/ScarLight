@@ -4660,6 +4660,42 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Whether the source participates in the instruction. Pixel quad reads
+    /// can fetch helper lanes, which are excluded from a host wave ballot.
+    fn source_lane_active(
+        &mut self,
+        mut src: V,
+        guard: Option<V>,
+        use_quad: bool,
+        pattern: Option<u8>,
+    ) -> Option<V> {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        if use_quad && self.s.pixel {
+            let bit = self.s.m.cast(c, Cast::ZExt, guard?, i32t);
+            let bit = self.quad_pick(bit, src, pattern);
+            let zero = self.s.m.i32(0);
+            return Some(self.s.m.cmp(c, pred::NE, bit, zero));
+        }
+        if self.s.mesh.is_some() {
+            // Mesh lane arithmetic uses the native thread index. Only the
+            // offset within the quad carries over to the host wave.
+            let host = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (three, not_three) = (self.s.m.i32(3), self.s.m.i32(!3));
+            let pick = self.s.m.bin(c, Bin::And, src, three);
+            let quad = self.s.m.bin(c, Bin::And, host, not_three);
+            src = self.s.m.bin(c, Bin::Or, quad, pick);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+        let lo = self.s.m.extract(c, ballot, 0);
+        // Compute can pin the host wave; graphics can run in waves of 32 or 64.
+        let hi = (self.s.wave_size != Some(32)).then(|| self.s.m.extract(c, ballot, 1));
+        Some(self.lane_bit_at(c, src, lo, hi))
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -4739,32 +4775,24 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if use_quad {
-                self.quad_pick(x, src, (offset & 0x8000 != 0).then_some(offset as u8))
-            } else if self.s.threads.is_some()
-                && self.s.mesh.is_none()
-                && crate::emit::shader_swizzle_zero()
-            {
-                // A console lane sends a swizzle value only when its EXEC bit
-                // is set: ballot the guard so absent and masked lanes read zero.
-                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let ballot = self
-                    .s
-                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
-                let lo = self.s.m.extract(c, ballot, 0);
-                // A source stays inside a 32-lane half; with `exchange` the wave is one.
-                let hi = (self.x.native.wave64 && self.exchange.is_none())
-                    .then(|| self.s.m.extract(c, ballot, 1));
-                let active = self.lane_bit_at(c, src, lo, hi);
-                // Keep the read defined for an inactive source.
-                let src = self.s.m.select(c, active, src, lane);
-                let read = self.read_lane(x, src);
-                let zero = self.s.m.i32(0);
-                self.s.m.select(c, active, read, zero)
+            let pattern = (offset & 0x8000 != 0).then_some(offset as u8);
+            let active = if crate::emit::shader_swizzle_zero() {
+                self.source_lane_active(src, guard, use_quad, pattern)
             } else {
+                None
+            };
+            let r = if use_quad {
+                self.quad_pick(x, src, pattern)
+            } else {
+                // Keep the read defined for an inactive source.
+                let src = active.map_or(src, |on| self.s.m.select(c, on, src, lane));
                 self.read_lane(x, src)
+            };
+            let r = if let Some(active) = active {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(c, active, r, zero)
+            } else {
+                r
             };
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
@@ -7228,7 +7256,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -7242,7 +7270,7 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -7255,6 +7283,9 @@ impl<'a> Lower<'a> {
         let quad = match dpp {
             Dpp::Row { ctrl, .. } => ctrl <= 0xff,
             Dpp::Lanes { sel, .. } => (0..8).all(|i| ((sel >> (3 * i)) ^ i) & 4 == 0),
+        };
+        let fi = match dpp {
+            Dpp::Lanes { fi, .. } | Dpp::Row { fi, .. } => fi,
         };
         let use_quad = quad && (quad::on() && self.s.pixel || self.s.mesh.is_some());
         if !use_quad {
@@ -7276,7 +7307,7 @@ impl<'a> Lower<'a> {
                 let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, seven);
                 let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                (self.s.m.bin(c, Bin::Or, base, pick), None, None, true)
             }
             Dpp::Row {
                 ctrl,
@@ -7335,22 +7366,35 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
+        let pattern = match dpp {
+            Dpp::Row { ctrl, .. } if quad => Some(ctrl as u8),
+            _ => None,
+        };
+        // With fetch-inactive clear, an EXEC-masked source is out of bounds.
+        // DPP8 always supplies zero; DPP16 follows bound_ctrl.
+        let mut valid = inside;
+        if !fi && let Some(active) = self.source_lane_active(src, guard, use_quad, pattern) {
+            valid = Some(match inside {
+                Some(within) => self.s.m.bin(c, Bin::And, within, active),
+                None => active,
+            });
+        }
         let mut r = if use_quad {
-            let pattern = match dpp {
-                Dpp::Row { ctrl, .. } => Some(ctrl as u8),
-                Dpp::Lanes { .. } => None,
-            };
             self.quad_pick(x, src, pattern)
         } else {
+            let src = match valid {
+                Some(on) => self.s.m.select(c, on, src, lane),
+                None => src,
+            };
             self.read_lane(x, src)
         };
         let mut enable = None;
-        if let Some(inside) = inside {
+        if let Some(valid) = valid {
             if zero {
                 let z = k(self, 0);
-                r = self.s.m.select(c, inside, r, z);
+                r = self.s.m.select(c, valid, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(valid);
             }
         }
         if let Some((rows, banks)) = masks {
