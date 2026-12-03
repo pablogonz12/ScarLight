@@ -4820,11 +4820,10 @@ impl Host {
                     }
                 }
             }
-            let mut ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let copies: Vec<(usize, usize)> = spans.into_values().collect();
             textures.sort_unstable();
             textures.dedup();
-            ranges.append(&mut textures);
-            crate::watch::ask_once(&ranges);
+            crate::watch::ask_once(&copies, &textures);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -4833,7 +4832,7 @@ impl Host {
                 let settling = std::time::Instant::now();
                 self.settle(&mut submitted, WHY_STALE);
                 settled += settling.elapsed();
-                crate::watch::ask_once(&ranges);
+                crate::watch::ask_once(&copies, &textures);
             }
         } else if behind && stale_under_flights(runs) {
             let settling = std::time::Instant::now();

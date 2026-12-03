@@ -124,6 +124,8 @@ mod upload_pool;
 mod warptest;
 #[cfg(windows)]
 mod watch;
+#[cfg(any(windows, test))]
+mod watch_plan;
 #[cfg(windows)]
 mod writeback;
 

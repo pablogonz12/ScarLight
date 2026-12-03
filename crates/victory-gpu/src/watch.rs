@@ -28,12 +28,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::watch_plan::{COPY_GAP, TEXTURE_GAP, groups, page_pieces};
 use crate::writeback::Done;
 
-/// The unit tracked and copied: 64 KiB, the console's page (the kernel's
-/// 4 KiB pages fold into it). Finer units made the checks of the world's
-/// big buffers cost more than the copies they saved.
-pub(crate) const PAGE: usize = 64 << 10;
+pub(crate) use crate::watch_plan::PAGE;
 /// The kernel's page, the unit of its answers.
 #[cfg(test)]
 const KERNEL_PAGE: usize = 4096;
@@ -85,14 +83,6 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, Relaxed) + 1
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
-/// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
-const AHEAD_MAX: usize = (1 << 30) / PAGE;
-
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -101,21 +91,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let _order = reset_order();
-    ask_ahead_locked(ranges);
-}
-
-fn ask_ahead_locked(ranges: &[(usize, usize)]) {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+    let pieces = page_pieces(ranges);
     if pieces.len() < 2 {
         return;
     }
-    pieces.sort_unstable();
     let mut a = asking();
-    let a = &mut *a;
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if KEPT.load(Relaxed) {
@@ -123,20 +103,8 @@ fn ask_ahead_locked(ranges: &[(usize, usize)]) {
     }
     a.asked = next_asking();
     a.ranges.clear();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        ask_run(a, &pieces[i..k]);
-        i = k;
+    for group in groups(&pieces, COPY_GAP) {
+        ask_run(&mut a, group);
     }
     normalize_ahead(&mut a.ranges);
 }
@@ -197,34 +165,39 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
-/// [`ask_once_end`].
-pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+/// With [`once`]: asks about everything a submission's lists refresh and
+/// keeps the asking until [`ask_once_end`]. Textures use a tighter gap so
+/// unrelated texture spans don't make the kernel walk intervening pages.
+pub(crate) fn ask_once(copies: &[(usize, usize)], textures: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
     let _order = reset_order();
-    ask_ahead_locked(ranges);
+    let copy_pieces = page_pieces(copies);
+    let texture_pieces = page_pieces(textures);
     let mut a = asking();
-    let a = &mut *a;
-    if a.ranges.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        a.asked = next_asking();
+    // Both classes belong to the same new generation, including submissions
+    // with only textures. Hold the reset and ahead locks until coverage is ready.
+    a.asked = next_asking();
+    a.ranges.clear();
+    for (pieces, gap) in [(&copy_pieces, COPY_GAP), (&texture_pieces, TEXTURE_GAP)] {
+        for group in groups(pieces, gap) {
+            ask_run(&mut a, group);
+        }
     }
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    for &(start, end) in ranges {
+    for &(start, end) in copies.iter().chain(textures) {
         if start >= end {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         if !a.ranges.iter().any(|&(from, to)| from <= first && last <= to)
-            && ask_kernel(a, first, last)
+            && ask_kernel(&mut a, first, last)
         {
             a.ranges.push((first, last));
         }
@@ -1875,7 +1848,7 @@ mod tests {
         forget_askings();
         let (a, b) = (p, p + 2 * PAGE);
         let (c, d) = (p + 2 * PAGE, p + 4 * PAGE);
-        ask_once(&[(a, b), (c, d)]);
+        ask_once(&[(a, b), (c, d)], &[]);
         let (since, pages) = asked(a, b).expect("asked ahead");
         assert!(pages.is_empty(), "nothing written yet");
         assert_eq!(written_since(a, b, since), Some(false));
@@ -1884,7 +1857,7 @@ mod tests {
         unsafe { ((c + 8) as *mut u8).write_volatile(7) };
         // The submission asks again: the write is the new asking's, and it
         // is the other range's.
-        ask_once(&[(a, b), (c, d)]);
+        ask_once(&[(a, b), (c, d)], &[]);
         let (now, _) = asked(a, b).expect("asked again");
         assert!(now > since);
         assert_eq!(written_since(a, b, since), Some(false), "another range's write");
@@ -1956,7 +1929,7 @@ mod tests {
             assert_ne!(p, 0);
             forget_askings();
             let ranges: Vec<(usize, usize)> = (0..pages).map(|i| (p + i * PAGE, p + (i + 1) * PAGE)).collect();
-            ask_once(&ranges);
+            ask_once(&ranges, &[]);
             let (since, _) = asked(ranges[0].0, ranges[0].1).expect("asked ahead");
             // The refresh's ask, as `copy_stale` makes it.
             let started = Instant::now();
