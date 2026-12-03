@@ -182,6 +182,96 @@ fn a_same_target_branch_loop_counts_as_a_cut_short_loop() {
 }
 
 #[test]
+fn a_loop_limit_return_can_only_skip_fences_without_a_group_wait() {
+    const NOP: u32 = 0xBF80_0000;
+    const BARRIER: u32 = 0xBF8A_0000;
+    // Every wave exits the source loop after three iterations.
+    let words = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        BARRIER,     // before the loop
+        0xBF06_8300, // header: s_cmp_eq_u32 s0, 3
+        0xBF85_0003, // s_cbranch_scc1 -> after the loop
+        NOP,         // loop body slot
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF82_FFFB, // s_branch -> header
+        NOP,         // after the loop
+        S_ENDPGM,
+    ];
+    lowers_cs(&words, 0, false, [64, 1, 1]).expect("the initial barrier is always reached");
+
+    for slot in [4, 7] {
+        let mut words = words;
+        words[slot] = BARRIER;
+        let result = lowers_cs(&words, 0, false, [64, 1, 1]);
+        if crate::emit::group_sync() == 2 {
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::ShaderError::Unsupported {
+                        what: "a group barrier reachable after a loop-limit branch",
+                        ..
+                    })
+                ),
+                "barrier at word {slot}"
+            );
+        } else {
+            result.expect("a memory-only fence does not wait for the group");
+        }
+    }
+
+    let conditional_latch = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        BARRIER,     // header
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF06_8300, // s_cmp_eq_u32 s0, 3
+        0xBF84_FFFC, // s_cbranch_scc0 -> header
+        S_ENDPGM,
+    ];
+    lowers_cs(&conditional_latch, 0, false, [64, 1, 1])
+        .expect("the conditional latch leaves through the ordinary exit");
+}
+
+#[test]
+fn an_lds_access_in_a_capped_loop_checks_the_emitted_group_wait() {
+    // One console wave. Each lane writes its own LDS dword on each of
+    // three iterations. There is no explicit source barrier.
+    let words = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xBF06_8300, // header: s_cmp_eq_u32 s0, 3
+        0xBF85_0005, // s_cbranch_scc1 -> s_endpgm
+        0xD834_0000,
+        0x0000_0004, // ds_write_b32 v4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF82_FFF9, // s_branch -> header
+        S_ENDPGM,
+    ];
+    let lower = |lanes| {
+        let previous = super::TEST_HOST_WAVE.replace(Some(lanes));
+        let lowered = lowers_cs(&words, 1 << 15, true, [64, 1, 1]);
+        super::TEST_HOST_WAVE.set(previous);
+        lowered
+    };
+    assert_eq!(lower(64).expect("no split LDS wait").wave_size, Some(64));
+    let split = lower(32);
+    if crate::emit::group_sync() == 0 {
+        assert_eq!(
+            split.expect("split LDS uses a fence only").wave_size,
+            Some(32)
+        );
+    } else {
+        assert!(matches!(
+            split,
+            Err(crate::ShaderError::Unsupported {
+                what: "a group barrier reachable after a loop-limit branch",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
     use super::half_input_partners;
@@ -351,7 +441,7 @@ fn lowers_cs(
         io: StageIo::Cs(ComputeIo { rsrc2, threads }),
         code,
     };
-    let p = ir::build(&native.code, false, 256).unwrap();
+    let p = ir::build(&native.code, wave64, 256).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
