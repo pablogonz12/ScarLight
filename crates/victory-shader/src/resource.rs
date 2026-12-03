@@ -2528,6 +2528,7 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 pub(crate) mod tests {
     use super::*;
     use crate::native::RootType::*;
+    use crate::native::{ComputeIo, NativeProgram, StageIo};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -2605,11 +2606,7 @@ pub(crate) mod tests {
     /// An ordinary wave32 image sample with a table-backed image. Sampler word 1
     /// is optionally masked before use. AMD RDNA2 ISA, Image Sampler: bits
     /// 55:44 (word 1 bits 23:12) encode MaxLOD, not a buffer record stride.
-    fn trace_lod_sampler(
-        immediate: bool,
-        mask: Option<u32>,
-    ) -> Result<(Resources, crate::emit::HostShader), ShaderError> {
-        use crate::native::{ComputeIo, NativeProgram, StageIo};
+    fn lod_sampler_program(immediate: bool, edit: &[u32]) -> NativeProgram {
         let mut words = vec![
             0xBE90_0309u32, // s_mov_b32 s16, s9: view-table base
             0xBE91_0380,    // s_mov_b32 s17, 0
@@ -2635,9 +2632,7 @@ pub(crate) mod tests {
             ]);
         }
         words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
-        if let Some(mask) = mask {
-            words.extend([0x8709_FF09, mask]); // s_and_b32 s9, s9, mask
-        }
+        words.extend_from_slice(edit);
         words.extend([
             0x7E04_02F0,
             0x7E06_02F0, // v_mov_b32 v2/v3, 0.5
@@ -2650,7 +2645,7 @@ pub(crate) mod tests {
             0x8003_0000, // buffer_store_dword v0, off, s[12:15], 0
             S_ENDPGM,
         ]);
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 5,
@@ -2667,20 +2662,36 @@ pub(crate) mod tests {
                 threads: [1; 3],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
+        }
+    }
+
+    fn track_and_emit_lod_sampler(
+        native: &NativeProgram,
+    ) -> Result<(Resources, crate::emit::HostShader), ShaderError> {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
         let st = crate::structure::structure(&p)?;
         let res = track(&p, &native.layout, native.stage, Some(&st))?;
-        let io = crate::io::raise(&p, &native)?;
+        let io = crate::io::raise(&p, native)?;
         let bytes = crate::dxbc::build(&[]);
         let c = crate::dxbc::Container::parse(&bytes)?;
-        let host = crate::emit::emit(&c, &native, &p, &st, &io, &res)?;
+        let host = crate::emit::emit(&c, native, &p, &st, &io, &res)?;
         assert!(
             crate::dxbc::Container::parse(&host.dxil)?
                 .part(crate::dxbc::FourCC::DXIL)
                 .is_some()
         );
         Ok((res, host))
+    }
+
+    fn trace_lod_sampler(
+        immediate: bool,
+        mask: Option<u32>,
+    ) -> Result<(Resources, crate::emit::HostShader), ShaderError> {
+        let edit = mask.map(|mask| [0x8709_FF09, mask]); // s_and_b32 s9, s9, mask
+        track_and_emit_lod_sampler(&lod_sampler_program(
+            immediate,
+            edit.as_slice().as_flattened(),
+        ))
     }
 
     #[test]
@@ -2749,6 +2760,47 @@ pub(crate) mod tests {
             };
             assert_eq!((s.min_lod, s.max_lod), (1.0, expected_max));
         }
+    }
+
+    #[test]
+    fn immediate_sampler_lod_edit_survives_a_scalar_branch() {
+        let mut native = lod_sampler_program(
+            true,
+            &[
+                0xBF06_8012, // s_cmp_eq_u32 s18, 0 (group id X)
+                0xBF85_0002, // s_cbranch_scc1 past the edit
+                0x8709_FF09,
+                0xFFBF_FFFF, // s_and_b32 s9, s9, mask: MaxLOD 7.0 -> 3.0
+            ],
+        );
+        native.io = StageIo::Cs(ComputeIo {
+            rsrc2: (18 << 1) | (1 << 7), // 18 user SGPRs, then group id X
+            threads: [1; 3],
+        });
+        let (resources, host) = track_and_emit_lod_sampler(&native).unwrap();
+        let sampler = resources
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Sampler)
+            .expect("image sample has a sampler descriptor");
+        let Source::Phi { args, .. } = &sampler.source else {
+            panic!("expected two incoming sampler values: {sampler:?}");
+        };
+        // The direct edge retains the original sampler; the fallthrough edits it.
+        let expected = [
+            [0, 0x0070_0100, 0x0400_0000, 0],
+            [0, 0x0030_0100, 0x0400_0000, 0],
+        ];
+        assert_eq!(
+            args.as_slice(),
+            expected.map(|w| Source::Constant(w.to_vec()))
+        );
+        assert_eq!(host.samplers, expected);
+        let [unedited, edited] = host.static_samplers.as_slice() else {
+            panic!("expected two static samplers");
+        };
+        assert_eq!((unedited.min_lod, unedited.max_lod), (1.0, 7.0));
+        assert_eq!((edited.min_lod, edited.max_lod), (1.0, 3.0));
     }
 
     #[test]
