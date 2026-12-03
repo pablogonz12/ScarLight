@@ -13,12 +13,12 @@
 
 #[cfg(any(windows, test))]
 use std::collections::HashMap;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 /// Whether a root constant buffer's scratch memory is filled once per list
 /// and root, from `VICTORY_SCRATCH_ONCE` (`"0"`: every time).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on_from(std::env::var("VICTORY_SCRATCH_ONCE").ok().as_deref()))

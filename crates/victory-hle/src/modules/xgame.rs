@@ -5,8 +5,10 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+#[cfg(windows)]
+use super::xgameruntime::text;
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, token,
 };
 use crate::runtime;
 
@@ -102,6 +104,7 @@ extern "system" fn launch_new_game(
 
 /// Our own arguments for the relaunch: the title's executable replaced by
 /// `exe`, earlier title arguments dropped, `args` after `--`.
+#[cfg(any(windows, test))]
 fn relaunch_args(
     ours: Vec<std::ffi::OsString>,
     current: &std::ffi::OsStr,
