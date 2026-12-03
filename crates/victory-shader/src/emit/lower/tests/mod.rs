@@ -12,6 +12,152 @@ use crate::{io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+#[test]
+fn a_swap_also_depends_on_its_old_destination() {
+    let words = [0x7E02_0280u32, 0x7E00_CB01, S_ENDPGM];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let swap = &p.blocks[0].insts[1];
+    assert_eq!(swap.name(), "v_swap_b32");
+    let new_v1 = swap.write(ir::Reg::V(1)).unwrap();
+    assert!(!super::lane_uniform(&p, &st, &[true], None).contains(&new_v1));
+}
+
+#[test]
+fn wave_index_shift_is_proved_without_accepting_wrapping_counts() {
+    for (shift, expected) in [(6, true), (5, false), (32, false), (64, false)] {
+        let words = [0x2C0E_0080u32 + shift, S_ENDPGM];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let inst = &p.blocks[0].insts[0];
+        let tid = inst.read(ir::Reg::V(0)).unwrap();
+        let shifted = inst.write(ir::Reg::V(7)).unwrap();
+        assert_eq!(
+            super::lane_uniform(&p, &st, &[true], Some(tid)).contains(&shifted),
+            expected
+        );
+        // No other input may be assumed to be the native thread-x value.
+        assert!(!super::lane_uniform(&p, &st, &[true], None).contains(&shifted));
+        // A partial overwrite must retain the old VGPR in inactive lanes.
+        assert!(!super::lane_uniform(&p, &st, &[false], Some(tid)).contains(&shifted));
+    }
+}
+
+#[test]
+fn wave_uniform_running_sum_is_proved_inside_a_loop() {
+    let words: [u32; 35] = [
+        0x2C0E_0086,
+        0x3410_0E82,
+        0x4A12_0E8A,
+        0xD760_0013,
+        0x0201_7F09,
+        0x7E12_0213,
+        0xD834_0000,
+        0x0000_0908,
+        0xBF8C_C07F,
+        0xBF8A_0000,
+        0x7E10_0280,
+        0xBE80_047E,
+        0x7DAA_0E80,
+        0xBF88_0011,
+        0xBE86_047E,
+        0xBE92_0380,
+        0xBE91_0380,
+        0xBF82_0002,
+        0x87FE_0614,
+        0x7E22_0508,
+        0x8F10_8212,
+        0x8112_8112,
+        0x7E10_0210,
+        0xD8D8_0000,
+        0x0800_0008,
+        0xBF8C_C07F,
+        0x4A10_1011,
+        0xBE94_047E,
+        0x7DA4_0E12,
+        0x8A86_7E06,
+        0xBF85_FFF3,
+        0xBEFE_0400,
+        0x3402_0082,
+        0xE070_1000,
+        0x8002_0801,
+    ];
+    for (shift, expected) in [(6, true), (5, false)] {
+        let mut words = words;
+        words[0] = 0x2C0E_0080 + shift;
+        let mut code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        code.extend_from_slice(&S_ENDPGM.to_le_bytes());
+        let p = ir::build(&code, true, 64).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let tid = p.inputs.iter().find(|x| x.0 == ir::Reg::V(0)).unwrap().1;
+        let first = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.name() == "v_readfirstlane_b32")
+            .unwrap();
+        let value = first.read(ir::Reg::V(8)).unwrap();
+        let all = super::all_lane_blocks(&st).expect("ordinary direct control flow");
+        let facts = super::lane_uniform(&p, &st, &all, Some(tid));
+        assert_eq!(facts.contains(&value), expected, "thread-x shift {shift}");
+        // Only the pre-EXEC predicate is uniform. Never treat EXEC as uniform data.
+        for cmp in p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.name().starts_with("v_cmpx"))
+        {
+            assert!(!facts.contains(&cmp.write(ir::Reg::S(ir::EXEC)).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn x_rows_must_not_split_the_wave_index_proof() {
+    let aligned = super::uniform::x_aligned;
+    assert!(aligned(true, [64, 2, 1]));
+    assert!(aligned(true, [96, 1, 1]));
+    assert!(!aligned(true, [96, 2, 1]));
+    assert!(!aligned(true, [96, 1, 2]));
+    assert!(!aligned(false, [64, 1, 1]));
+    assert!(!aligned(true, [0, 1, 1]));
+}
+
+#[test]
+fn early_depth_only_for_eligible_pixel_shaders() {
+    use super::super::container::SigElement;
+    let ps = |db_shader_control| StageIo::Ps {
+        inputs: vec![],
+        input_addr: 0,
+        db_shader_control,
+        patches: vec![],
+    };
+    let output = |kind| SigElement {
+        name: "output".into(),
+        index: 0,
+        kind,
+        comp: 9,
+        interp: 0,
+        row: None,
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    };
+    assert!(super::early_depth(&ps(0x1450), &[]));
+    assert!(super::early_depth(&ps(0x1010), &[output(16)]));
+    assert!(!super::early_depth(&ps(0x450), &[]));
+    for bit in [0, 1, 2, 8] {
+        assert!(!super::early_depth(&ps(0x1000 | (1 << bit)), &[]));
+    }
+    for kind in [14, 17, 18, 19, 20] {
+        assert!(!super::early_depth(&ps(0x1050), &[output(kind)]));
+    }
+    assert!(!super::early_depth(&StageIo::None, &[]));
+}
+
 /// A same-target branch that closes a loop can be cut short exactly as a
 /// plain jump can (`VICTORY_BRANCH_SAME_ARMS`), so a barrier after it
 /// must not wait for the group.
@@ -445,6 +591,12 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 
 // Descriptor words read as numbers: kept in their own file (lower.rs is at the size limit).
 mod code_table;
+mod formats;
+mod heap_d16;
+mod singles;
+mod switches;
+mod widened_exec;
+mod wave_schedule;
 mod desc_data;
 mod mad_u16_lerp;
 mod vop3p_dot;
@@ -800,4 +952,42 @@ fn an_image_store_of_some_channels_keeps_the_others() {
         assert_ne!(features & 0x800, 0, "dmask {dmask:#x}: SFI0 {features:#x}");
     }
     assert_eq!(store(0xF) & 0x800, 0);
+}
+#[test]
+fn uniform_overwrite_requires_all_lanes_and_ignores_only_preservation() {
+    let code: Vec<u8> = [0x7e02_0200u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut program = crate::ir::build(&code, false, 4).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let output = program.blocks[0].insts[0].write(crate::ir::Reg::V(1)).unwrap();
+    assert!(super::lane_uniform(&program, &structured, &[true], None).contains(&output));
+    assert!(!super::lane_uniform(&program, &structured, &[false], None).contains(&output));
+    // The same destination read, when semantic rather than preservation, blocks proof.
+    program.blocks[0].insts[0].preserved.clear();
+    assert!(!super::lane_uniform(&program, &structured, &[true], None).contains(&output));
+}
+
+#[test]
+fn mac_accumulators_are_semantic_reads_not_preservation() {
+    for (opcode, name) in [
+        (0x06, "v_mac_legacy_f32"),
+        (0x1f, "v_mac_f32"),
+        (0x2b, "v_fmac_f32"),
+        (0x36, "v_fmac_f16"),
+        (0x3c, "v_pk_fmac_f16"),
+    ] {
+        // v_mov_b32 v0, 0; MAC v2, 0, v0; s_endpgm.
+        let words = [0x7e00_0280u32, (opcode << 25) | (2 << 17) | 128, 0xbf81_0000];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&code, false, 4).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let inst = &program.blocks[0].insts[1];
+        assert_eq!(inst.name(), name);
+        assert!(inst.read(crate::ir::Reg::V(2)).is_some(), "{name}");
+        assert!(!inst.preserved.contains(&crate::ir::Reg::V(2)), "{name}");
+        let output = inst.write(crate::ir::Reg::V(2)).unwrap();
+        assert!(!super::lane_uniform(&program, &structured, &[true], None).contains(&output), "{name}");
+    }
 }

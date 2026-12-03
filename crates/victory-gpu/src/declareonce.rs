@@ -11,12 +11,12 @@
 
 #[cfg(any(windows, test))]
 use std::collections::HashSet;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 /// Whether a range is declared once until the list next writes title
 /// memory, from `VICTORY_DECLARE_ONCE` (`"0"`: every time).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on_from(std::env::var("VICTORY_DECLARE_ONCE").ok().as_deref()))

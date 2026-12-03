@@ -1,6 +1,19 @@
 # Credits
 
-Scarlight is a port of **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
+- **AscilCH [#561](https://github.com/fxceless/victory-fork/pull/561)**, GPL-3.0:
+  assign the partial tail of a split wave64 compute group a fixed thread-ID range.
+
+- **Marvis [da82e444](https://github.com/Marvisak/VIctory/commit/da82e444)**, GPL-3.0:
+  correctly rounded normalized buffer format conversion.
+
+- **GrapeJuice429 [#29](https://github.com/pablogonz12/Scarlight/pull/29)**, GPL-3.0:
+  diagnostics for previewing a selected render target.
+- **Duff [c430b1de](https://github.com/Marvisak/VIctory/commit/c430b1de)**, GPL-3.0:
+  pack typed buffer d16 loads two channels per register, retaining integer bits.
+- **Marvisak/VIctory [13091f6e](https://github.com/Marvisak/VIctory/commit/13091f6e)**, GPL-3.0:
+  array level queries use spatial coordinates only.
+
+ScarLight is a port of **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
 GPL-3.0. Its history, authorship and commit dates are kept.
 
 The lists below are every author with a commit in this tree on `main`, plus the contributors named
@@ -13,10 +26,10 @@ in `Co-authored-by:` trailers, read from `git log main`.
 ## Authors
 
 9hvn9yt2vk-netizen, A6thGraderFr, Abdellah K., acleofe, adamfx, Advait Palve, AlanQiang0418,
-alessiodeia, Andrea Casale, artor410, BaggyALPHA, bartikele, BastienRdz, Brazlucas, CaravelaLabs,
+alessiodeia, Andrea Casale, artor410, AscilCH, BaggyALPHA, bartikele, BastienRdz, Brazlucas, CaravelaLabs,
 Carlos Sant'Anna, dadou000, Dathinel, desp, Duartt - Ryu Garage, Duff, EatCodeSleep2,
 Enzo Souza Duarte, ESAT, Exorion, fever308, FIocker, franticfrostin, fuzeofficial, Gabriel Cruz,
-gingertonik, Halfect, Henrique Bueno, hophaver, ifBars, ismailchaka1, itsRevela, Jeremy Goldberg,
+gingertonik, GrapeJuice429, Halfect, Henrique Bueno, hophaver, ifBars, ismailchaka1, itsRevela, Jeremy Goldberg,
 JMAN730, julio, KaiserBloo, KoLolX3, lameloball2813-ui, LaunchDoesntCode, LF2000 Builder,
 localshotgun, lordon1a, Louis Faust, LUIS LARIOS, Luiz Neves, Lyrnc, Manuel Pérez, Maraco91,
 marquezini, Marvis, Matheus, meower, nathanbzrr, Nikita Romanovich, Noname0202, Nostyxx, Ortomanic,
@@ -33,6 +46,7 @@ andrewpozdnakov7-jpg, Bebrik229 (the `shader-meta.bin` shader metadata cache, VI
 Code reimplemented here from a fork's pull request, because the fork's tree had diverged from ours;
 the design and the author are credited in the commit's `Co-authored-by:` and here.
 
+- **Marvisak/VIctory #1273** (Fuzeofficial) — the design for mirroring placed texture unordered-access views.
 - **Marvisak/VIctory #2401** (Mumogg) — the Wine `ExitProcess` hook that makes a host driver
   compiler crash cost one pipeline instead of the run ([`pipeline/wine.rs`](crates/victory-gpu/src/pipeline/wine.rs)),
   adapted to our pipeline workers and library.
@@ -40,9 +54,17 @@ the design and the author are credited in the commit's `Co-authored-by:` and her
   buffers that a list copies title memory through: a buffer a list let go of is kept by its size class and reused by
   the next copy, and only after every submission in the air has finished
   ([`upload_pool.rs`](crates/victory-gpu/src/upload_pool.rs), `VICTORY_UPLOAD_POOL=0` off).
+- **fxceless/victory-fork [#1097](https://github.com/fxceless/victory-fork/pull/1097)** (Azemed), GPL-3.0 — a
+  runtime placeholder reservation's mapped runs come off the views the GPU side already keeps, so the guards note its
+  holes absent instead of a failing `VirtualProtect` and a `VirtualQuery` a block, and the copies' committed-byte
+  counts skip the kernel too (`crates/victory-gpu/src/inplace.rs`, `guards.rs`, `VICTORY_PLACEHOLDER_FAST=0` off).
+
+- **brainbudt [VIctory #2796](https://github.com/Marvisak/VIctory/pull/2796)**, GPL-3.0: GFX10 instruction-start bitmap decoder.
 
 ## Design notes
 
+- **Belobug/VIctory-Belobug-AMD `84eae352a`** (local) — identified an indirect
+  dispatch requesting 67,440 groups that lost its tail under the 65,535-group clamp.
 - **fuzeofficial** ([Marvisak/VIctory #2608](https://github.com/Marvisak/VIctory/pull/2608)), GPL-3.0: the
   idea of cutting a command list at its texture read-backs and running the part after one in a submission
   of its own, so a copy or draw recorded behind a read-back is prepared after its bytes are in title
@@ -151,6 +173,10 @@ the design and the author are credited in the commit's `Co-authored-by:` and her
 - **AnyPS5** ([boykopovar/AnyPS5](https://github.com/boykopovar/AnyPS5)): the format of the
   source-counted progress page (reference instruction forms, history chart). No code taken.
 - **HUMAN** ([HumanlyDev/HUMAN](https://github.com/HumanlyDev/HUMAN)) by HumanlyDev and bdycounter-sudo,
+  GPL-3.0-or-later: a placed view aliased to a texture the host writes may cover a leading prefix of that
+  texture's mip chain (and its format may be block-compressed as well as texel-wise as wide), found by address
+  in the host-written table as well as by the placed table (`crates/victory-gpu/src/resource.rs` `alias_of`,
+  `texture.rs` `alias`/`with_host_written_at`); `VICTORY_ALIAS_WIDE=0` restores the narrower match.
   GPL-3.0-or-later: the pass that draws a depth plane's twin into the plane runs inline, in the list that
   wrote the twin (and that list replays the title's state after it), so a depth test in the same list sees
   what the shaders wrote (`crates/victory-gpu/src/host.rs` `twin_use`/`pass_plane`, `draw.rs` `replay`);
@@ -158,6 +184,12 @@ the design and the author are credited in the commit's `Co-authored-by:` and her
 
 - **Mesa** ([aco_opcodes.py](https://gitlab.freedesktop.org/mesa/mesa)), MIT: the reference list of
   RDNA2 instruction forms in `tools/progress/rdna2_isa_forms.txt` is generated from it.
+- **uwutaube/VIctory [217229460](https://github.com/uwutaube/VIctory/commit/217229460)** (uwutaube), GPL-3.0,
+  a port of Marvisak/VIctory [#1778](https://github.com/Marvisak/VIctory/pull/1778) by fiestorra: a sampler heap of
+  our own bound when the title binds none, because every root signature we make indexes the sampler heap directly
+  and D3D12 requires a heap of each kind before such a signature is set (the debug layer's id 1419; NVIDIA removes
+  the device). `VICTORY_SAMPLER_HEAP=0` turns it off.
+
 - **JMAN730/project-flamingo** ([#666](https://github.com/JMAN730/project-flamingo/pull/666)), GPL-3.0: page
   numbers of freed physical pages are handed out again instead of only ever growing, and allocation stops at the
   title's 21-bit `number >> 4` field (`crates/victory-hle/src/modules/xmem.rs`, `VICTORY_PAGE_RECYCLE=0`).
@@ -223,6 +255,12 @@ the design and the author are credited in the commit's `Co-authored-by:` and her
   console's sampler (`crates/victory-shader/src/emit/lower.rs`); this is what recovered the archive's refused
   windshield and wiper pixel and mesh variants.
 
+- **avatarmanz/VIctory-7900XTX** (GPL-3.0), commit [b1da72814](https://github.com/avatarmanz/VIctory-7900XTX/commit/b1da72814):
+  the scheme of `VICTORY_PICKED_WRITES`: a declared range is not compared whole, only the pages its shaders wrote,
+  learned from the compares themselves, with one page in 64 looked at in turn so that nothing stays missed, and
+  what is found late still landed (`crates/victory-gpu/src/picked.rs`; 69 -> 6 ms of page compares a frame on
+  his machine). Reimplemented for this tree's compares, which keep the snapshot per copy rather than the card's
+  hashes, and so need `VICTORY_KEEP_SNAPSHOTS=1`.
 - **avatarmanz/VIctory-7900XTX** (GPL-3.0), commit [b6202840a](https://github.com/avatarmanz/VIctory-7900XTX/commit/b6202840a):
   the idea of comparing title bytes under shader writes with AVX2 rather than eight bytes at a time: the copy-back's
   piece walk, its first and last difference and the differing runs take thirty-two bytes a compare where the CPU has
@@ -258,6 +296,13 @@ D
   the stride was already ours (`queue::second_plane_resource`, 0x48).
 - **avatarmanz/VIctory-7900XTX [350c68648](https://github.com/avatarmanz/VIctory-7900XTX/commit/350c68648)** (avatarmanz), GPL-3.0: a texture's first upload started ahead on a copy queue of its own (`texture/ahead.rs`) and a slot shown only once that upload ran (`descriptor/host.rs::show_after`, 3bab23c06), which there ended a device loss every ~16 minutes. Reimplemented on this tree's texture path: `crates/victory-gpu/src/texture/ahead.rs`, the copy queue made at device creation and a submission's wait on its fence in `crates/victory-gpu/src/host.rs`, `VICTORY_UPLOAD_AHEAD=1` and `VICTORY_SHOW_AFTER`.
 
+- **DexNom/VIctory [921d8d3b4](https://github.com/DexNom/VIctory/commit/921d8d3b43b44f3a6ca4b44095edd3c4baf10a87)**,
+  GPL-3.0: a pixel shader's quad permutations (`ds_swizzle_b32` quad_perm and DPP) read through quad operations,
+  whose values include a helper lane's, as the console's do at a triangle's edge; common broadcasts and exchanges
+  take one read, and a DPP8 that selects across quads falls back to a wave-lane read (`VICTORY_DX_PIXEL_QUAD=0`
+  turns it off). Its other two parts: each view heap's run of raw page views grows with the copies that need one
+  (the 1,023-copy cap is gone, `crates/victory-gpu/src/memory.rs`), and a texture whose interior mips alone have
+  arrived is staged instead of treated as away (`crates/victory-gpu/src/texture.rs`).
 - **codec-d/cool_fox [`18bdf7932`](https://github.com/codec-d/cool_fox/commit/18bdf7932)**, GPL-3.0: the
   buffer-view pass keeps its slot table, its once-a-frame gate and the refresh interval of unwatched host
   copies on the heap that owns them rather than in process-wide tables keyed by the heap's address, and an
@@ -280,6 +325,18 @@ D
   is clipped rather than refused after its range was unmapped (`crates/victory-hle/src/modules/xmem.rs`,
   `VICTORY_MAP_CLIP=0` turns it off).
 
+- **codec-d/CGBJ (codec-d/cool_fox [`ab75ac3e0`](https://github.com/codec-d/cool_fox/commit/ab75ac3e0),
+  [`18bdf7932`](https://github.com/codec-d/cool_fox/commit/18bdf7932),
+  [`8cc31ab37`](https://github.com/codec-d/cool_fox/commit/8cc31ab37))**, GPL-3.0-or-later: a host-memory guard for
+  speculative uploads — a free-RAM and commit sample with hysteresis, a floor left free after an upload and a larger
+  one before a new block of upload storage is committed, a backoff after a refused allocation instead of one attempt
+  per small upload, and idle upload storage given back at once under pressure. Reimplemented for our 16 GiB PC and
+  16 GiB RADV card, where a refused import falls back silently, so only pool growth waits and no texture an
+  on-demand upload needs is ever deferred (`crates/victory-gpu/src/residency.rs`, `VICTORY_RESIDENCY=0`).
+- **codec-d/cool_fox [`e05d4633a`](https://github.com/codec-d/cool_fox/commit/e05d4633a)**, GPL-3.0: a
+  `SetEventOnCompletion` with no event blocks the guest thread on the fence's value with `WaitOnAddress`, and
+  `Signal`/`Set` wakes it with `WakeByAddressAll` (`crates/victory-gpu/src/fence.rs`; the wait here is bounded
+  by `VICTORY_FENCE_BLOCK_MS` and lets the queue run what it holds between slices).
 - **codec-d/cool_fox [`8cc31ab37`](https://github.com/codec-d/cool_fox/commit/8cc31ab37)**, GPL-3.0: an XMA
   voice whose input the title publishes again while the context stays enabled decodes on instead of staying
   ended, and the decode pass publishes only whole blocks (a short one only as the flushed tail), trying a few
@@ -338,6 +395,9 @@ D
   source field, so a marker byte there is not an extra dword and no longer swallows the next instruction, and the
   VOP3 encoding of `v_cmpx*` writes EXEC rather than its VDST, for both wave sizes
   (`crates/victory-shader/src/gfx10/{mod.rs,fields.rs}`).
+- **jaschinski97-ops**, Belobug/VIctory-Belobug-AMD [15cc76c39](https://github.com/Belobug/VIctory-Belobug-AMD/commit/15cc76c39):
+  regression tests for interpolation first halves read through a phi and standalone half-precision first halves
+  (`crates/victory-shader/src/io.rs`).
 - **Yoshi-233 [coolfox/main PR #7](https://github.com/Yoshi-233), from fxceless/victory-fork [9bf4a0f](https://github.com/fxceless/victory-fork/commit/9bf4a0f)**,
   GPL-3.0: the RGB dump decodes the packed 16-bit BGR targets (B5G6R5, B5G5R5A1, B4G4R4A4, host formats 85, 86,
   115) and keeps padded rows aligned (diagnostics only) (`crates/victory-gpu/src/capture.rs`).
@@ -348,3 +408,25 @@ D
   mip and slice), leaves the texels it did not take as they were, and the texture's recorded state is put back
   after the copy, behind `VICTORY_TEXTURE_BACK_UNION=1` (off by default) (`crates/victory-gpu/src/texback.rs`,
   `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/descriptor/host.rs`).
+
+- **Belobug**, [e70e031c](https://github.com/Belobug/VIctory-Belobug-AMD/commit/e70e031cf): native shader support, and [1162d38f](https://github.com/Belobug/VIctory-Belobug-AMD/commit/1162d38f9) for the translator cache version idea.
+- **Belobug**, [e70e031c](https://github.com/Belobug/VIctory-Belobug-AMD/commit/e70e031cf): accept native shader code stored without its wrapper.
+- **Manuel Pérez**, [VIctory #114](https://github.com/Marvisak/VIctory/pull/114): run failed asynchronous call cleanup outside the completion lock.
+- **Senchsus**, [VIctory #682](https://github.com/Marvisak/VIctory/pull/682): legacy multiply treats denormal operands as zero.
+- **Marvis**, [typed integer buffer access](https://github.com/Marvisak/VIctory/commit/4243a96a7): preserve 16-bit data through integer buffer views.
+- **Marvis**, [shader UAV flags](https://github.com/Marvisak/VIctory/commit/a1a2077a3d9ab6bf51d457c1a3f86db166554446): declare UAV usage outside pixel and compute stages.
+- **CaravelaLabs**, [shader decoder change](https://github.com/Belobug/VIctory-Belobug-AMD/commit/3d71ad1a6547836ac1dbd19bfab2d759c965d307): decode the ATC probe immediate, resource width, and cache flags.
+
+- **Luiz Otavio Mello de Campos**, [scalar quadmask lowering](https://github.com/Marvisak/VIctory/commit/c3a04e2e4164523f38ffceec23509a0ba4316856): scalar quad-mask instruction lowering and tests.
+- **SpaghettiMaster545**, [fxceless/victory-fork #907](https://github.com/fxceless/victory-fork/pull/907), GPL-3.0: preserve early depth and stencil testing for eligible pixel shaders.
+- **beamdotdev**, [fxceless/victory-fork #1146](https://github.com/fxceless/victory-fork/pull/1146), GPL-3.0: reset settled submission lists on an optional background thread.
+- **Key**, [fxceless/victory-fork #1044](https://github.com/fxceless/victory-fork/pull/1044), GPL-3.0: size DirectStorage workers to physical cores and allow an override.
+
+- **Rareuncommon**, [vector sum of absolute differences](https://github.com/Marvisak/VIctory/commit/5d6889e8b): lower vector SAD variants.
+- **AnoHunted**, [signed nibble conversion](https://github.com/Marvisak/VIctory/commit/78c12677e): lower `v_cvt_off_f32_i4` and test its conversion.
+- **Oğuz Akın**, Belobug/VIctory-Belobug-AMD `acbeb30b3`, GPL-3.0: validate stack and unwind metadata before walking sampled thread stacks.
+- **gomeaw**, Belobug/VIctory-Belobug-AMD commit 7348b80aa, GPL-3.0: include implicit lane inputs in wave uniformity proofs.
+- **justrealyme**, Belobug/VIctory-Belobug-AMD commit 431cab5d9, GPL-3.0: prove first-lane reads under wave-uniform conditions.
+- **loyodea**, Belobug/VIctory-Belobug-AMD `a31fa6cbf`, GPL-3.0: reject zero translation worker counts and test CLI validation.
+- **sawetco**, Belobug/VIctory-Belobug-AMD commit 4fd34fdd6, GPL-3.0: follow unchanged scalar joins when removing wave64 early-out skips.
+- **Venom**, [VIctory #3503](https://github.com/Marvisak/VIctory/pull/3503), GPL-3.0: reuse the matching shadow buffer entry during lookup.

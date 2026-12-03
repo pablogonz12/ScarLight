@@ -60,6 +60,19 @@ fn the_host_inputs_are_part_of_the_key() {
 }
 
 #[test]
+fn fixed_device_key_keeps_the_legacy_bytes() {
+    for (view_limit, max_wave) in [(98_304u32, 32u32), (65_535, 64), (0, 0)] {
+        let mut legacy = b"victory-shader host 1".to_vec();
+        legacy.extend_from_slice(&view_limit.to_le_bytes());
+        legacy.extend_from_slice(&max_wave.to_le_bytes());
+        assert_eq!(
+            super::encode_device_key(view_limit, max_wave).as_slice(),
+            legacy
+        );
+    }
+}
+
+#[test]
 fn every_listed_switch_is_listed_once() {
     let all: Vec<&&str> = SWITCHES
         .iter()

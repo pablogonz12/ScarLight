@@ -233,6 +233,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
+#[cfg(any(windows, test))]
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -249,22 +250,28 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// (NVIDIA) refused the whole texture, so every pass that wrote it drew
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
+/// The console's GPU also renders to R9G9B9E5 (67), which PC GPUs do not:
+/// 16-bit float RGBA (10) stands in with at least R9G9B9E5's precision and
+/// range.
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+#[cfg(any(windows, test))]
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 2] = [(86, 28), (115, 28)];
+    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
+    #[cfg(not(windows))]
+    let _ = i;
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::*;
-        static REFUSED: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+        static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, _)| {
+            STAND_INS.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -284,7 +291,11 @@ pub(crate) fn target_format(format: u32) -> u32 {
                     | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
                 let refused = asked.is_err() || support.Support1.0 & both != both;
                 if refused {
-                    tracing::info!(format = f, "the host does not render to this format: 8-bit RGBA stands in");
+                    tracing::info!(
+                        format = f,
+                        stand_in = to,
+                        "the host does not render to this format: a stand-in is used"
+                    );
                 }
                 refused
             })
@@ -297,13 +308,16 @@ pub(crate) fn target_format(format: u32) -> u32 {
 }
 
 /// The render target use of a resource (`uses_taken`).
+#[cfg(any(windows, test))]
 pub(crate) const TAKES_RENDER_TARGET: u32 = 1;
 /// The typed unordered access use of a resource (`uses_taken`).
+#[cfg(any(windows, test))]
 pub(crate) const TAKES_UNORDERED: u32 = 2;
 
 /// Whether `format` names no format itself: a typeless one, whose views
 /// name theirs, and which `CheckFeatureSupport` reports no use for. DXGI
 /// puts it first in its family.
+#[cfg(any(windows, test))]
 pub(crate) fn typeless(format: u32) -> bool {
     family(format) == format && family(format.saturating_add(1)) == format
 }
@@ -321,6 +335,7 @@ pub(crate) fn typeless(format: u32) -> bool {
 /// its views do -- so it keeps the uses its description has, whatever the
 /// report says of it; the same where the query left it unknown, as the
 /// console makes such textures.
+#[cfg(any(windows, test))]
 pub(crate) fn uses_taken(format: u32, report: Option<(bool, bool)>) -> u32 {
     let Some((render_target, unordered)) = report.filter(|_| !typeless(format)) else {
         return TAKES_RENDER_TARGET | TAKES_UNORDERED;
@@ -333,6 +348,7 @@ pub(crate) fn uses_taken(format: u32, report: Option<(bool, bool)>) -> u32 {
 /// `flags`: a use the host does not take of the format is left away
 /// (`uses_taken`), so the creation is not refused -- nor, on NVIDIA, the
 /// device removed (#2725).
+#[cfg(any(windows, test))]
 pub(crate) fn taken_flags(format: u32, flags: u32, report: Option<(bool, bool)>) -> u32 {
     const TARGET: u32 = 1;
     const UNORDERED: u32 = 4;
@@ -402,14 +418,9 @@ pub(crate) fn host_uses(format: u32) -> Option<(bool, bool)> {
     uses
 }
 
-/// No host without Windows: every use is taken, as the console makes them.
-#[cfg(not(windows))]
-pub(crate) fn host_uses(_format: u32) -> Option<(bool, bool)> {
-    None
-}
-
 /// Whether the texture keeps the uses its format takes:
 /// `VICTORY_FORMAT_USES=0` keeps every use the title asks for, as before.
+#[cfg(windows)]
 pub(crate) fn format_uses_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FORMAT_USES").is_none_or(|v| v != "0"))
@@ -435,6 +446,7 @@ pub(crate) fn stands_in(this: This) -> bool {
 /// cleared as depth, and asked for an unordered access view the host could
 /// not give. Measured to decide what such textures need (a colour twin, or
 /// to be colour textures altogether).
+#[cfg(windows)]
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -695,6 +707,7 @@ fn twin_texture(
 }
 
 /// The typeless format of a format's family (itself if it has none).
+#[cfg(any(windows, test))]
 pub(crate) fn family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [
         (1, 4),
@@ -732,6 +745,7 @@ pub(crate) fn family(format: u32) -> u32 {
 
 /// sRGB formats and their linear twins: 8-bit color, then BC1, BC2, BC3
 /// and BC7.
+#[cfg(windows)]
 pub(crate) const SRGB: [(u32, u32); 7] = [
     (29, 28),
     (91, 87),
@@ -759,6 +773,7 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
 /// The description words a view of a typeless host copy takes: the title's
 /// own format and `dimension`. `None` where the host cannot say what the
 /// host copy is typed as (and for a view of no resource).
+#[cfg(any(windows, test))]
 pub(crate) fn slot_view_words(this: This, dimension: u32) -> Option<[u32; 6]> {
     #[cfg(windows)]
     {
@@ -774,6 +789,7 @@ pub(crate) fn slot_view_words(this: This, dimension: u32) -> Option<[u32; 6]> {
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.
+#[cfg(windows)]
 pub(crate) const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 
 /// Mip levels, the full chain for 0.
@@ -933,6 +949,7 @@ pub(crate) struct PlacedFootprint {
 
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
+    #[cfg(windows)]
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
         let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
@@ -944,6 +961,7 @@ impl PlacedFootprint {
     /// with its rows pitched as the host wants them (multiples of 256
     /// bytes), then the bytes that buffer needs, the bytes of a row, the
     /// rows, and the title's own pitch.
+    #[cfg(windows)]
     pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
         let (element, block) = element(self.format)?;
         let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
@@ -1481,21 +1499,21 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
-/// texels of the same width. The console reads such a texture through the
-/// view as it is
+/// texels or blocks of the same width. The console reads such a texture
+/// through the view as it is
 /// (the title packs light as R9G9B9E5 into R32_UINT textures
 /// with compute shaders, which cannot write R9G9B9E5, and samples them
 /// through R9G9B9E5 views placed at the textures' addresses: the sky, the
-/// sky and light probes, the bounced light the lighting pass adds). On the
-/// host the two are two textures and what the shaders wrote exists in one
-/// of them only: the other was filled from title memory, which nothing
-/// writes, so everything read through such a view was black.
+/// sky and light probes, the bounced light the lighting pass adds; it also
+/// copies baked character skin and decorations into block-compressed
+/// textures that shaders then read through placed views). On the host the
+/// two are two textures and what the GPU wrote exists in one of them only:
+/// the other was filled from title memory, which nothing writes, so
+/// everything read through such a view was black.
 /// Textures of several levels or layers count too (the screen probes'
 /// light atlas has four levels, the camera's sky light cache six layers,
-/// the cloud and sky tables are volumes): only textures of one level and
-/// one layer were found at first, and the programs behind the others read
-/// the title's unwritten memory - the sky light cache's second stage wrote
-/// all zeros from a first stage that held light (run 88).
+/// the cloud and sky tables are volumes), as do placed views covering a
+/// leading prefix `1..=o_mips` of the written texture's mip chain.
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
@@ -1510,33 +1528,60 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole =
         *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
+    // The matching added with the mip-prefix, block and by-address rules
+    // below. `VICTORY_ALIAS_WIDE=0`: only a texture of the same level count
+    // with texels of the same width, found at the placed table's address,
+    // as before.
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wide = *WIDE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_WIDE").is_none_or(|v| v != "0"));
     let r = resource(this);
-    // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
+        let mips = mip_count(d);
         d.dimension != BUFFER
-            && d.mip_levels >= 1
+            && mips >= 1
             && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+            && (whole || (mips == 1 && d.depth_or_array_size == 1))
             && d.sample_count <= 1
     };
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    let o = resource(other);
     const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    same.then_some(other)
+    let r_mips = mip_count(&r.desc);
+    let matches_source = |other: This| -> Option<This> {
+        if other.is_null() || other == this {
+            return None;
+        }
+        let o = resource(other);
+        let o_mips = mip_count(&o.desc);
+        let same = one(&o.desc)
+            && o.desc.dimension == r.desc.dimension
+            && o.desc.width == r.desc.width
+            && o.desc.height == r.desc.height
+            && (if wide { r_mips <= o_mips } else { r_mips == o_mips })
+            && o.desc.depth_or_array_size == r.desc.depth_or_array_size
+            && o.desc.flags & DEPTH == 0
+            && target_format(o.desc.format) == o.desc.format
+            && element(o.desc.format).is_some_and(|e| {
+                if wide {
+                    Some(e) == element(r.desc.format)
+                } else {
+                    e.1 == 1 && Some(e) == element(r.desc.format)
+                }
+            });
+        same.then_some(other)
+    };
+    let at = r.data() as u64;
+    // Under each table's lock: a texture leaves it before it is freed.
+    let target = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        targets.get(&at).copied().and_then(|o| matches_source(o as This))
+    };
+    target.or_else(|| {
+        wide.then(|| crate::texture::with_host_written_at(at, matches_source))
+            .flatten()
+            .flatten()
+    })
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1640,7 +1685,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn host_made<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -2085,6 +2130,7 @@ fn host_texture(
 }
 
 /// A texture's console memory and description; `None` for buffers.
+#[cfg(windows)]
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;
@@ -2181,7 +2227,12 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::shadow::register(
+            at,
+            resource.data() as u64,
+            desc.width,
+            desc.flags & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 == 0,
+        );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2203,6 +2254,7 @@ impl Drop for Resource {
                 }
             }
         }
+        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -2234,7 +2286,6 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -2472,6 +2523,20 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+#[cfg(windows)]
+/// The texture [`texture_at`] made for `address` and `desc`, if it was
+/// made: with the filler words of the description left out and with them
+/// (whichever key [`texture_at`] kept).
+pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&(address, key))
+        .or_else(|| map.get(&(address, *desc)))
+        .map(|&r| r as This)
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -2529,6 +2594,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    drop(map);
     crate::texture::placed_in_host_written(address, desc);
     Some(out)
 }
