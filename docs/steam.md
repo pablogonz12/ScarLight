@@ -28,7 +28,8 @@ the host instead; nothing else changes.
 ### Option A: from a release tarball (no build)
 
 1. Download `Scarlight-<version>.tar.gz` from the [releases page](https://github.com/pablogonz12/Scarlight/releases).
-2. Extract the `Scarlight/` folder into Steam's compatibility tools folder:
+2. Extract the archive into native Steam's compatibility tools folder. It creates
+   `Scarlight-<version>/`; leave that folder name intact so it matches the manifest.
 
    ```bash
    mkdir -p ~/.local/share/Steam/compatibilitytools.d/
@@ -112,8 +113,11 @@ it could not load.
 
 If the title is not in your library yet, add its executable first: *Games → Add a Non-Steam Game to My
 Library → Browse…*, and pick it. Either way, then: *Library → right-click the title → Properties →
-Compatibility →* tick **Force the use of a specific
-Steam Play compatibility tool**, then choose **Scarlight <version>** (for example *Scarlight 11.14.1*). Press Play.
+Compatibility →* tick **Force the use of a specific Steam Play compatibility tool**.
+Select the name you actually see: **Scarlight <version>** for a release, or
+**Scarlight (Xbox Series)** for a source install. A manifest on disk alone does not
+show that Steam discovered it. For an install check, set the bind-only option
+[below](#4-logs) **before pressing Play**; without it, Play starts the title.
 
 Each game gets its own Wine prefix and its own Mesa shader cache, both under Steam's
 `steamapps/compatdata/<appid>/`, so titles do not share state. Untick the box to go back to your
@@ -158,9 +162,21 @@ as unknown. The header omits the input path, but other local output may still in
 stops, without touching the GPU. That is the quickest way to check that a prefix, a Proton and the
 DLLs are wired up:
 
-```bash
-SCARLIGHT_DRY_RUN=1 %command%        # in the game's Launch Options, after clearing them again afterwards
+In the title's *Properties → General → Launch Options*, use:
+
+```text
+SCARLIGHT_DRY_RUN=1 %command%
 ```
+
+For a native Steam install check, use an approved build and test input. Record the
+chooser name and the installed executable's verified SHA-256 separately; the
+`VERSION` label is not a checksum. After the bind-only check, use only the new
+session in this prefix's `scarlight.log`. Record its Proton name, import-binding result with no missing required DLLs,
+and final `exit 0`, not a result from an earlier session. Current wrappers
+also write `mode=bind`, the UTC time and session PID. Redact local paths. An
+existing prefix, a manifest or a header alone is not a successful bind, and a
+successful bind does not establish GPU output or FPS. Restore your previous
+Launch Options when you're done; don't press Play again as part of this check.
 
 ## 5. Uninstall
 
