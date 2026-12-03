@@ -66,8 +66,16 @@ pub(crate) fn build() -> &'static [u8; 32] {
 /// never be served to a run of another (its clamp and its wave size are in
 /// the DXIL).
 fn entry_key() -> [u8; 32] {
-    let mut bytes = build().to_vec();
-    bytes.extend_from_slice(&victory_shader::emit::device_bytes());
+    hash_entry_key(build(), &victory_shader::emit::device_key_bytes())
+}
+
+fn hash_entry_key(
+    build: &[u8; 32],
+    device: &[u8; victory_shader::emit::DEVICE_KEY_BYTES_LEN],
+) -> [u8; 32] {
+    let mut bytes = [0; 32 + victory_shader::emit::DEVICE_KEY_BYTES_LEN];
+    bytes[..32].copy_from_slice(build);
+    bytes[32..].copy_from_slice(device);
     *blake3::hash(&bytes).as_bytes()
 }
 
@@ -320,6 +328,22 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_entry_key_keeps_the_legacy_hash() {
+        for (build, device) in [
+            ([0; 32], [0; victory_shader::emit::DEVICE_KEY_BYTES_LEN]),
+            ([0x5a; 32], [0xa5; victory_shader::emit::DEVICE_KEY_BYTES_LEN]),
+            ([0xff; 32], [0x17; victory_shader::emit::DEVICE_KEY_BYTES_LEN]),
+        ] {
+            let mut legacy = build.to_vec();
+            legacy.extend_from_slice(&device);
+            assert_eq!(
+                hash_entry_key(&build, &device),
+                *blake3::hash(&legacy).as_bytes()
+            );
+        }
+    }
 
     fn shader() -> HostShader {
         HostShader {
