@@ -126,10 +126,15 @@ fn code_reads_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_READS").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_with_f16_sites(parts, &HashSet::new())
+}
+
+pub(super) fn lower_with_f16_sites(parts: &Parts, sites: &HashSet<usize>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run() {
+        match Lower::new(parts, &bad).run(sites) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -334,8 +339,6 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
-    /// Whether the exchange pair was zeroed in the entry block ([`Self::zero_exchange_pair`]).
-    wide_zeroed: bool,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -448,6 +451,27 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+}
+
+/// A split f16 fallback requires a retry that makes all group lanes participate.
+pub(super) const SPLIT_F16: Why = "a split wave sum of 16-bit floats where not every lane runs";
+
+/// Keep widened arithmetic at the originally divergent f16 sections if a retry removes
+/// their skips. Machine offsets, unlike block and SSA IDs, survive the control-flow rewrite.
+pub(super) fn widened_f16_sites(p: &Program, st: &Structured) -> HashSet<usize> {
+    use super::wave::{Op, Shape, sections};
+    let Some(all) = all_lane_blocks(st) else { return HashSet::new() };
+    let mut sites = HashSet::new();
+    for (b, whole) in all.into_iter().enumerate() {
+        if !whole {
+            for (i, sec) in sections(p, b) {
+                if sec.shapes.values().any(|sh| matches!(sh, Shape::Active(Op::AddH, ..))) {
+                    sites.insert(p.blocks[b].insts[i].machine.offset);
+                }
+            }
+        }
+    }
+    sites
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -1603,7 +1627,6 @@ impl<'a> Lower<'a> {
             all_group,
             clane: None,
             pair: None,
-            wide_zeroed: false,
             halves,
             wave_base: None,
             flat: None,
@@ -1852,14 +1875,14 @@ impl<'a> Lower<'a> {
 
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
-    fn section_inst(&mut self, b: usize, i: usize, start: usize) {
+    fn section_inst(&mut self, b: usize, i: usize, start: usize, widened_f16: bool) {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own, widened_f16)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -1878,7 +1901,7 @@ impl<'a> Lower<'a> {
     /// `own`: a wave OR that only steers a loop over each lane's own bits
     /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
     /// this host wave's.
-    fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
+    fn shape(&mut self, shape: super::wave::Shape, own: bool, widened_f16: bool) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -1933,7 +1956,7 @@ impl<'a> Lower<'a> {
         if op == Op::AddH {
             return match prefix {
                 Some(_) => Err("a wave prefix of an operation other than a sum"),
-                None => self.half_sum(x),
+                None => self.half_sum(x, widened_f16),
             };
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
@@ -2153,7 +2176,7 @@ impl<'a> Lower<'a> {
     /// That needs every lane of a full wave there to be read: refused where not every lane
     /// runs, in a thread group that does not fill its waves, and for each half-wave on its
     /// own (half a sum is no sum).
-    fn half_sum(&mut self, x: V) -> Result<V, Why> {
+    fn half_sum(&mut self, x: V, widened_f16: bool) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
@@ -2184,17 +2207,34 @@ impl<'a> Lower<'a> {
             // refused ("a wave sum of 16-bit floats where not every lane runs": 28
             // compute_graph_ops:CS_TransposeVecMatMulAlignedOperation).
             if halves {
+                // A skipped host wave cannot publish even a zero. Ask the emission retries for
+                // a converged, predicated form rather than reading an earlier sum's LDS cell,
+                // or waiting at a group barrier which its partner never reaches.
                 need(self.cur_ir);
+                return Err(if f16_sum_wide_on() { SPLIT_F16 } else { WHERE });
             }
             // The console's sum is exact only over every lane's term; here some lanes of
             // the wave do not run on the host (they are inside a branch of their own).
             if f16_sum_wide_on() {
-                return self.half_sum_wide(x, halves);
+                return self.half_sum_wide(x, false);
             }
             return Err(WHERE);
         }
         if halves && self.group_wide.is_some() && !self.all_group(self.cur_ir) {
             return Err("a wave sum of 16-bit floats inside a divergent scalar branch");
+        }
+        if halves && widened_f16 {
+            // All lanes of *each* console wave reach this point. If several console waves
+            // share a group, they must also agree: the exchange barrier is group-wide.
+            if threads.iter().product::<u32>() > 64 {
+                if self.all_group.is_none() {
+                    self.all_group = all_group_blocks(self.x.p, self.x.st);
+                }
+                if !self.all_group.as_ref().is_some_and(|a| a[self.cur_ir]) {
+                    return Err("a wave sum of 16-bit floats inside a divergent scalar branch");
+                }
+            }
+            return self.half_sum_wide(x, true);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -2222,8 +2262,8 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    /// [`Self::half_sum`] where not every lane of the wave runs: the sum of the terms of
-    /// the lanes that do, added as f32 (`waveActiveOp.f32`, the low half of each lane's term
+    /// The f32 shortcut for a masked reduction, on one native wave or after a split-wave
+    /// retry has made the block converge. Only the masked-in lanes contribute, added as f32 (`waveActiveOp.f32`, the low half of each lane's term
     /// widened first) and rounded to 16 bits once at the end.
     ///
     /// shortcut: this is not the console's sum. The console adds 16-bit floats in its
@@ -2248,10 +2288,8 @@ impl<'a> Lower<'a> {
         let (k, u) = (self.s.m.i8(0), self.s.m.i8(0));
         let mut total = self.s.op(c, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[term, k, u]);
         if halves {
-            // two host waves of 32 hold the console's 64 lanes: the second half's sum is
-            // read where the first holds it and added (the exchange of [`Self::half_sum`]).
-            self.zero_exchange_pair();
-            let c = self.cur;
+            // This is a converged retry. The source mask selected zero in every absent
+            // lane, so *both* host waves publish a current sum, even an all-zero half.
             let bits = self.as_int(total);
             let (lo, hi) = self.exchange_halves(c, bits);
             let (lo, hi) = (self.as_float(lo), self.as_float(hi));
@@ -2265,7 +2303,7 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, sum))
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    fn run(mut self, sites: &HashSet<usize>) -> Result<Lowered, Stop> {
         let p = self.x.p;
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -2336,12 +2374,13 @@ impl<'a> Lower<'a> {
                     .and_then(|s| s.get(&i))
                     .map(|s| (s.end, s.after))
                 {
+                    let widened_f16 = sites.contains(&p.blocks[b].insts[i].machine.offset);
                     for j in i + 1..end {
-                        self.section_inst(b, j, i);
+                        self.section_inst(b, j, i, widened_f16);
                     }
                     self.inst(b, end)?;
                     for j in end + 1..after {
-                        self.section_inst(b, j, i);
+                        self.section_inst(b, j, i, widened_f16);
                     }
                     i = after;
                     continue;
@@ -3904,36 +3943,6 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-    }
-
-    /// The exchange pair starts at zero: every lane of the group writes its console wave's two
-    /// dwords in the entry block, before any lane is masked off, and a barrier there orders
-    /// them for all host waves of the group. The widened sum ([`Self::half_sum_wide`]) folds
-    /// in both halves' sums, but a half whose lanes all run elsewhere (a host wave that
-    /// branches over the region) writes nothing, and its dword would otherwise be read as
-    /// whatever the workgroup's LDS held there: WARP leaves such a slot zero, a card leaves
-    /// the last dispatch's dwords, so the same sum came out 0x5246 on WARP and 0x5249 on RADV
-    /// (RX 9070 XT, Mesa 26.3.1), differently per run.
-    fn zero_exchange_pair(&mut self) {
-        let Some(&(slot, false, _)) = self.exchange.as_ref() else {
-            return;
-        };
-        if self.local || self.wide_zeroed {
-            return;
-        }
-        self.wide_zeroed = true;
-        let e = self.s.entry;
-        let pair = self.exchange_pair(slot);
-        let zero = self.s.m.i32(0);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(e, lds, pair);
-        self.s.m.store(e, ptr, zero);
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(e, Bin::Add, pair, one);
-        let ptr = self.s.m.element(e, lds, next);
-        self.s.m.store(e, ptr, zero);
-        // every lane of the group runs the entry block
-        self.group_sync(e);
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
