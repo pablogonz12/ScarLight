@@ -1,6 +1,6 @@
-# Contributing to Scarlight
+# Contributing to ScarLight
 
-Thanks for helping. Scarlight is GPL-3.0; the project it is built on is named in [CREDITS.md](CREDITS.md), and its
+Thanks for helping. ScarLight is GPL-3.0; the project it is built on is named in [CREDITS.md](CREDITS.md), and its
 history, authorship and commit dates are kept in this tree.
 Fixes arrive as merged commits that keep their authors (see [CREDITS.md](CREDITS.md)), plus our own
 work. Contributions of any size are welcome, and a test report is as useful as a patch.
@@ -20,6 +20,27 @@ Comment on the issue before you start so two people do not build the same thing.
 contributors are not expected to know Rust's Windows bindings or Mesa: say what you are unsure of in
 the issue and somebody will narrow it down.
 
+## Testing without game files
+
+Most of the repository needs nothing from the title, and none of the following reads a game file:
+
+* `cargo test --workspace`, the two clippy runs and `cargo xtask policy` — the cheap ladder CI runs
+  ([above](#test-and-lint-exactly-as-ci-does)).
+* The translator's tests: every case is built from hand-written instruction words and inline HLSL
+  (`crates/victory-shader/src/emit/`), and the HLSL cases skip themselves when `VICTORY_CONSOLE_DXC`
+  is not set.
+* Packaging and installing: `tools/steam-compat/package.sh` builds the release tarball,
+  `tools/steam-compat/install.sh` installs from a source checkout, and a scratch
+  `compatibilitytools.d` plus a Steam restart shows whether the entry appears.
+* Documentation, the entry script, and reading Mesa or vkd3d-proton with us.
+
+ScarLight is written with AI assistance (Claude, DeepSeek); every change goes through CI and review.
+
+A bind-only dry run (`SCARLIGHT_DRY_RUN=1`; see [docs/steam.md](docs/steam.md)) or runtime test
+needs an executable you have permission to run in this environment. Use synthetic fixtures where
+possible. In the [test report form](https://github.com/pablogonz12/Scarlight/issues/new?template=test-report.yml),
+share sanitized observations, not executable files, dumps, or assets.
+
 ## Where pull requests go
 
 * Open pull requests against **`main` only**. Nobody pushes to `main` directly.
@@ -32,10 +53,9 @@ the issue and somebody will narrow it down.
 
 ## Naming rule
 
-* **Docs, commit messages, issue and pull request text never name the title or its developer.**
-  Say "the title", "the game's files", "the user's copy". Not the game's name, not its studio's name,
-  not their abbreviations, not in a comment or a commit either. This is not modesty: it is what keeps
-  the repository up.
+* Keep bug reports and examples focused on the compatibility layer: use synthetic examples or
+  sanitized diagnostics without title or developer names, local paths, or proprietary material.
+  Do not upload, solicit, share, or link to leaked or unauthorized material.
 * **Internal names stay `victory*`**: crates (`victory-core`, `victory-gpu`, …), the `victory`
   binary, `victory.toml`, `VICTORY_*` environment variables. Renaming them breaks every upstream
   patch we still want to merge, so do not.
