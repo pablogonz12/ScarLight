@@ -149,13 +149,14 @@ fn append(path: &Path, good: usize, frames: &[u8]) -> std::io::Result<usize> {
     // started again from its good part.
     file.set_len(good as u64)?;
     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(good as u64))?;
-    let mut bytes = Vec::new();
-    if good == 0 {
-        bytes.extend_from_slice(warmfile::MAGIC);
-    }
-    bytes.extend_from_slice(frames);
-    file.write_all(&bytes)?;
-    Ok(good + bytes.len())
+    let header_len = if good == 0 {
+        file.write_all(warmfile::MAGIC)?;
+        warmfile::MAGIC.len()
+    } else {
+        0
+    };
+    file.write_all(frames)?;
+    Ok(good + header_len + frames.len())
 }
 
 /// Writes the whole list through a temporary file and renames it over the
@@ -541,6 +542,40 @@ fn serve(text: &Mutex<Option<String>>, closed: &AtomicBool, finished: &AtomicBoo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_preserves_warm_frame_bytes_and_repairs_partial_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warm.bin");
+        let first_key = "1".repeat(32);
+        let second_key = "2".repeat(32);
+        let first = warmfile::pipeline_frame(&first_key, None, &[]);
+        let second = warmfile::pipeline_frame(&second_key, Some(b"test state"), &[]);
+
+        let good = append(&path, 0, &first).unwrap();
+        let header = &warmfile::MAGIC[..];
+        assert_eq!(good, header.len() + first.len());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [header, first.as_slice()].concat()
+        );
+
+        // Leave an incomplete next frame, then append at the last good offset.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&second[..6]).unwrap();
+        drop(file);
+        assert_eq!(warmfile::parse(&std::fs::read(&path).unwrap()).good, good);
+
+        let new_good = append(&path, good, &second).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(new_good, good + second.len());
+        assert_eq!(bytes, [header, first.as_slice(), second.as_slice()].concat());
+        let parsed = warmfile::parse(&bytes);
+        assert_eq!(parsed.good, new_good);
+        assert_eq!(parsed.pipelines.len(), 2);
+        assert_eq!(parsed.pipelines[0].key, first_key);
+        assert_eq!(parsed.pipelines[1].key, second_key);
+    }
 
     #[test]
     fn eta_reads_in_the_largest_unit() {
