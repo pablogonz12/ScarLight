@@ -103,6 +103,8 @@ pub struct Inst {
     pub fields: Fields,
     /// Every register dword read, with the value it holds.
     pub reads: Vec<(Reg, Value)>,
+    /// Reads added solely to preserve inactive lanes of a destination.
+    pub preserved: Vec<Reg>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
 }
@@ -200,9 +202,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         }
         if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
             // Lanes disabled in EXEC keep the old value.
+            let mut preserved = Vec::new();
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
                     reads.push(*w);
+                    preserved.push(*w);
                 }
             }
             let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
@@ -210,6 +214,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 machine,
                 fields,
                 reads: unset(reads),
+                preserved,
                 writes: unset(writes),
             });
         }
@@ -528,6 +533,17 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
             .map(|reg| (reg, current[index(reg)]))
             .collect();
     }
+    let mut blocks = blocks;
+    let mut reachable = vec![false; blocks.len()];
+    for &b in &order {
+        reachable[b] = true;
+    }
+    for (b, block) in blocks.iter_mut().enumerate() {
+        if !reachable[b] {
+            block.phis.clear();
+            block.insts.clear();
+        }
+    }
     for block in &mut blocks {
         for phi in &mut block.phis {
             phi.args = block
@@ -580,6 +596,48 @@ pub(crate) fn thread_edges(
     Ok(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// Whether block `b` only executes scalar/no-op instructions and unconditionally
+/// ends the program within a short jump chain (including `s_getpc`/`s_setpc`
+/// long-jump trampolines to `s_endpgm`).
+fn ends_trivially(p: &Program, mut b: usize) -> bool {
+    for _ in 0..8 {
+        let block = &p.blocks[b];
+        let trivial = block.insts.iter().all(|i| {
+            matches!(i.fields, crate::gfx10::Fields::Sopp { .. } | crate::gfx10::Fields::Sop { .. })
+                && !matches!(
+                    i.name(),
+                    "s_barrier" | "s_sendmsg" | "s_sendmsghalt" | "s_sethalt" | "s_trap"
+                )
+        });
+        if !trivial {
+            return false;
+        }
+        match block.exit {
+            Exit::End => return true,
+            Exit::Jump(next) => b = next,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Removes an early-out `s_cbranch_execz`/`s_cbranch_execnz` whose exit path
+/// trivially ends the program, turning the block into an unconditional jump to
+/// the continuing body.
+fn strip_early_out(src: &Block, dst: &mut Block, p: &Program) -> bool {
+    let Exit::Branch { taken, not_taken } = src.exit else {
+        return false;
+    };
+    let next = match src.insts.last().map(|i| i.name()) {
+        Some("s_cbranch_execz") if ends_trivially(p, taken) => not_taken,
+        Some("s_cbranch_execnz") if ends_trivially(p, not_taken) => taken,
+        _ => return false,
+    };
+    dst.insts.pop();
+    dst.exit = Exit::Jump(next);
+    true
+}
+
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
 /// only ends the program (`if (!inBounds) return;`, the outermost branch of
 /// most compute programs) is left out, so the lanes that would have left
@@ -590,21 +648,10 @@ pub(crate) fn thread_edges(
 /// waves needs for the barriers of its exchanges and LDS accesses.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let mut blocks = p.blocks.clone();
     let mut any = false;
-    for block in &mut blocks {
-        let Exit::Branch { taken, not_taken } = block.exit else {
-            continue;
-        };
-        if ends(taken) && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
-            block.insts.pop();
-            block.exit = Exit::Jump(not_taken);
-            any = true;
-        }
+    for (src, dst) in p.blocks.iter().zip(&mut blocks) {
+        any |= strip_early_out(src, dst, p);
     }
     if !any {
         return None;
@@ -638,10 +685,6 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
@@ -690,12 +733,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    let root = |mut v: Value| {
-        while deep && let Some(&c) = copy.get(&v) {
-            v = c;
-        }
-        v
-    };
+    if deep {
+        copy_through_phis(p, &mut copy);
+    }
+    let root = |v: Value| if deep { follow_copy(&copy, v) } else { v };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -749,13 +790,17 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let mut blocks = p.blocks.clone();
     let mut any = false;
     for b in 0..n {
+        if strip_early_out(&p.blocks[b], &mut blocks[b], p) {
+            any = true;
+            continue;
+        }
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
         if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             continue;
         }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        if skipped(b, taken, not_taken).is_some() {
             blocks[b].insts.pop();
             blocks[b].exit = Exit::Jump(not_taken);
             any = true;
@@ -770,6 +815,39 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// Follow scalar copies to their original value.
+fn follow_copy(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value {
+    while let Some(&c) = copy.get(&v) {
+        v = c;
+    }
+    v
+}
+
+/// Record scalar joins whose non-self inputs all carry the same value.
+fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Value>) {
+    let mut added = true;
+    while added {
+        added = false;
+        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
+                continue;
+            }
+            let mut one = None;
+            let mut same = true;
+            for value in phi.args.iter().map(|&a| follow_copy(copy, a)).filter(|&v| v != phi.value) {
+                if *one.get_or_insert(value) != value {
+                    same = false;
+                    break;
+                }
+            }
+            if same && let Some(value) = one {
+                copy.insert(phi.value, value);
+                added = true;
+            }
+        }
+    }
 }
 
 /// Placeholder before renaming.
@@ -841,12 +919,22 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     post
 }
 
-/// Recomputes every block's predecessors from the exits.
+/// Recomputes every block's predecessors from the reachable exits.
 fn link(blocks: &mut [Block]) {
     for block in blocks.iter_mut() {
         block.preds.clear();
     }
+    if blocks.is_empty() {
+        return;
+    }
+    let mut reachable = vec![false; blocks.len()];
+    for b in reverse_postorder(blocks) {
+        reachable[b] = true;
+    }
     for b in 0..blocks.len() {
+        if !reachable[b] {
+            continue;
+        }
         for s in blocks[b].exit.successors() {
             blocks[s].preds.push(b);
         }
@@ -1318,6 +1406,12 @@ fn effects(
                 regs(c, &mut w)?;
             }
             match name {
+                "v_mac_legacy_f32" | "v_mac_f32" | "v_fmac_f32" | "v_mac_f16"
+                | "v_fmac_f16" | "v_pk_fmac_f16" => {
+                    if let Some(d) = &v.dst {
+                        regs(d, &mut r)?;
+                    }
+                }
                 "v_swap_b32" => {
                     regs(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
@@ -1578,6 +1672,20 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    #[test]
+    fn scalar_join_allows_only_unchanged_parked_values() {
+        for (then, removable) in [(0xBE96_0314, true), (0xBE96_0387, false)] {
+            let body = [
+                0xBE96_0414, 0xBF06_8001, 0xBF85_0002, then,
+                0xBF82_0001, 0xBE98_0382, 0xBE94_0416,
+            ];
+            let p = skip(&body, &[0x7E02_0214]);
+            assert_eq!(skips(&p), 1);
+            assert!(without_skips(&p, false).is_none());
+            assert_eq!(without_skips(&p, true).is_some(), removable);
+        }
     }
 
     #[test]

@@ -13,8 +13,9 @@
 //!
 //! - `VICTORY_TEXTURE_WAIT_US` ([`crate::texture::wait_us`]) is a per-refresh
 //!   budget: a change takes effect at the next refresh.
-//! - `VICTORY_CARD_BUFFERS`, `VICTORY_CARD_BUFFERS_MIN_MB` and
-//!   `VICTORY_CARD_BUFFERS_MB` ([`crate::shadow`]) decide what new copies go
+//! - `VICTORY_CARD_BUFFERS`, `VICTORY_CARD_BUFFERS_MIN_MB` (or the finer
+//!   `VICTORY_CARD_BUFFERS_MIN_KB`, under a MiB) and `VICTORY_CARD_BUFFERS_MB`
+//!   ([`crate::shadow`]) decide what new copies go
 //!   to the card; copies already there stay until they are let go, which is
 //!   how the run behaves anyway while the budget fills.
 //! - `VICTORY_CARD_REHASH_RUNS` ([`crate::host::rehash_runs`]) picks whether a
@@ -24,7 +25,17 @@
 //! - `VICTORY_TEXTURE_IN_PLACE` and `VICTORY_TEXTURE_INPLACE_MAX_MB`
 //!   ([`crate::texture`]) decide how the next refresh reads: in place under
 //!   the remap lock, and up to what size. Both are asked per refresh.
+//! - `VICTORY_TEXTURE_REFRESH_EVERY` ([`crate::texture`]) picks how many
+//!   frames apart a texture is looked at; the next refresh takes the new
+//!   value, and a texture already detiled keeps what it holds until its turn.
 //! - `VICTORY_LATE_WAITS` ([`crate::frame`]) picks how a wait sleeps.
+//! - `VICTORY_RESIDENCY` ([`crate::residency`]) turns off the host-memory
+//!   guard: the pressure state, the upload and growth floors, the refusal
+//!   backoff and the speculative upload cap. Asked per decision, so a change
+//!   takes effect at the next one.
+//! - `VICTORY_SKIP_CLEAN` ([`crate::shadow::skip_clean`]) picks whether a
+//!   copy nothing wrote since it was last brought up to date is left out of
+//!   the submission's refreshes; asked per copy at each flush.
 //! - `VICTORY_RELAY`, `VICTORY_LATE_WAIT`, `VICTORY_ASYNC_WRITEBACK`,
 //!   `VICTORY_QUEUE_WAIT` and `VICTORY_SPLIT_WAITS` change how submissions
 //!   are held and landed, so they are only taken when nothing is in the air
@@ -41,14 +52,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The switches that may be changed live, in the order they are logged.
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 21] = [
+
     "VICTORY_ASYNC_WRITEBACK",
+    "VICTORY_RESIDENCY",
     "VICTORY_TEXTURE_WAIT_US",
     "VICTORY_TEXTURE_IN_PLACE",
     "VICTORY_TEXTURE_INPLACE_MAX_MB",
     "VICTORY_TEXTURE_KEEP",
+    "VICTORY_TEXTURE_REFRESH_EVERY",
     "VICTORY_CARD_BUFFERS",
     "VICTORY_CARD_BUFFERS_MIN_MB",
+    "VICTORY_CARD_BUFFERS_MIN_KB",
     "VICTORY_CARD_BUFFERS_MB",
     "VICTORY_CARD_REHASH_RUNS",
     "VICTORY_CARD_HASH_SPAN",
@@ -59,6 +74,7 @@ const NAMES: [&str; 17] = [
     "VICTORY_LATE_WAITS",
     "VICTORY_QUEUE_WAIT",
     "VICTORY_SPLIT_WAITS",
+    "VICTORY_SKIP_CLEAN",
 ];
 
 const N: usize = NAMES.len();
@@ -99,22 +115,26 @@ pub(crate) fn b(name: &str, base: bool) -> bool {
 }
 
 /// A byte switch (0, 1, 2, 3): the live value if set, `base` otherwise.
+#[cfg(windows)]
 pub(crate) fn u8v(name: &str, base: u8) -> u8 {
     live(name).map_or(base, |v| v.clamp(0, 255) as u8)
 }
 
 /// Whether a switch is set to `value` live (`None` when it is not set).
+#[cfg(windows)]
 pub(crate) fn live_is(name: &str, value: i64) -> Option<bool> {
     live(name).map(|v| v == value)
 }
 
 /// The live value of a number switch, `None` when it is not set (a caller
 /// with its own default to keep, such as `shadow::card_limits`).
+#[cfg(windows)]
 pub(crate) fn live_value(name: &str) -> Option<u64> {
     live(name).map(|v| v.max(0) as u64)
 }
 
 /// A number switch: the live value if set, `base` otherwise.
+#[cfg(windows)]
 pub(crate) fn u64v(name: &str, base: u64) -> u64 {
     live(name).map_or(base, |v| v.max(0) as u64)
 }
@@ -280,5 +300,6 @@ mod tests {
         assert!(needs_quiet("VICTORY_ASYNC_WRITEBACK"));
         assert!(!needs_quiet("VICTORY_TEXTURE_WAIT_US"));
         assert!(!needs_quiet("VICTORY_CARD_BUFFERS_MIN_MB"));
+        assert!(!needs_quiet("VICTORY_CARD_BUFFERS_MIN_KB"));
     }
 }
