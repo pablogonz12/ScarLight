@@ -41,10 +41,12 @@ extern "system" fn profile_card_async(
     _user: *const c_void,
     xuid: u64,
 ) -> HRESULT {
+    let _stall = victory_gpu::stall_site!("xgameui::profile_card_async").enter(format_args!(""));
     tracing::info!(xuid, "profile card: nothing to show");
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let _stall = victory_gpu::stall_site!("xgameui::profile_card_result").enter(format_args!(""));
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
 }
@@ -60,6 +62,7 @@ extern "system" fn text_entry_async(
     _scope: u32,
     max_length: u32,
 ) -> HRESULT {
+    let _stall = victory_gpu::stall_site!("xgameui::text_entry_async").enter(format_args!(""));
     let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
     tracing::info!(title, description, max_length, "text entry");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
@@ -79,6 +82,7 @@ extern "system" fn text_entry_async(
 }
 /// Bytes of the result, its NUL included.
 extern "system" fn text_entry_size(_: This, block: *mut AsyncBlock, out: *mut u32) -> HRESULT {
+    let _stall = victory_gpu::stall_site!("xgameui::text_entry_size").enter(format_args!(""));
     let mut size = 0;
     let hr = xasync::XAsyncGetResultSize(block, &mut size);
     if hr < 0 {
@@ -93,6 +97,7 @@ extern "system" fn text_entry_result(
     buffer: *mut c_char,
     used: *mut u32,
 ) -> HRESULT {
+    let _stall = victory_gpu::stall_site!("xgameui::text_entry_result").enter(format_args!(""));
     let mut written = 0;
     let identity = (&raw const TEXT).cast();
     let hr = xasync::XAsyncGetResult(block, identity, size as usize, buffer.cast(), &mut written);
@@ -111,9 +116,15 @@ fn limit(typed: &str, max: u32) -> String {
 }
 
 /// Asks the user in a modal host dialog; `None` if dismissed.
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
     dialog::ask(title, description, default, max)
+}
+
+/// Off Windows there is no host dialog: the user dismisses it.
+#[cfg(all(not(windows), not(test)))]
+fn ask(_: &str, _: &str, _: &str, _: u32) -> Option<String> {
+    None
 }
 
 /// Tests answer for the user: "typed" for a title starting with "Type",
@@ -123,6 +134,7 @@ fn ask(title: &str, _: &str, default: &str, _: u32) -> Option<String> {
     title.starts_with("Type").then(|| format!("{default}typed"))
 }
 
+#[cfg(windows)]
 mod dialog {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -200,6 +212,7 @@ mod dialog {
     }
 
     extern "system" fn procedure(dialog: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+        let _stall = victory_gpu::stall_site!("xgameui::procedure").enter(format_args!(""));
         // SAFETY: our dialog; its user data is the `Entry` from `ask`,
         // stored at WM_INITDIALOG.
         unsafe {

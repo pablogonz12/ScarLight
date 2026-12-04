@@ -92,6 +92,52 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    /// The guest color buffer bypasses its blender for integer surfaces,
+    /// even when the draw asks for blending. D3D12 validates blend enable
+    /// against every active target format when the pipeline is created.
+    pub(crate) fn apply_integer_blend_bypass(&mut self) {
+        let integer = |f: &DXGI_FORMAT| {
+            matches!(
+                *f,
+                DXGI_FORMAT_R32G32B32A32_UINT
+                    | DXGI_FORMAT_R32G32B32A32_SINT
+                    | DXGI_FORMAT_R32G32B32_UINT
+                    | DXGI_FORMAT_R32G32B32_SINT
+                    | DXGI_FORMAT_R16G16B16A16_UINT
+                    | DXGI_FORMAT_R16G16B16A16_SINT
+                    | DXGI_FORMAT_R32G32_UINT
+                    | DXGI_FORMAT_R32G32_SINT
+                    | DXGI_FORMAT_R10G10B10A2_UINT
+                    | DXGI_FORMAT_R8G8B8A8_UINT
+                    | DXGI_FORMAT_R8G8B8A8_SINT
+                    | DXGI_FORMAT_R16G16_UINT
+                    | DXGI_FORMAT_R16G16_SINT
+                    | DXGI_FORMAT_R32_UINT
+                    | DXGI_FORMAT_R32_SINT
+                    | DXGI_FORMAT_R8G8_UINT
+                    | DXGI_FORMAT_R8G8_SINT
+                    | DXGI_FORMAT_R16_UINT
+                    | DXGI_FORMAT_R16_SINT
+                    | DXGI_FORMAT_R8_UINT
+                    | DXGI_FORMAT_R8_SINT
+            )
+        };
+        let formats = &self.targets.RTFormats[..(self.targets.NumRenderTargets as usize).min(8)];
+        if !self.blend.IndependentBlendEnable.as_bool() {
+            let shared = self.blend.RenderTarget[0];
+            if !shared.BlendEnable.as_bool() || !formats.iter().any(integer) {
+                return;
+            }
+            self.blend.RenderTarget[..formats.len()].fill(shared);
+            self.blend.IndependentBlendEnable = (formats.len() > 1).into();
+        }
+        for (format, target) in formats.iter().zip(&mut self.blend.RenderTarget) {
+            if integer(format) {
+                target.BlendEnable = false.into();
+            }
+        }
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -205,6 +251,34 @@ impl GraphicsState {
             self.depth_format.0,
             self.samples
         )
+    }
+
+    /// Whether this state describes a pass over the screen: no vertex input,
+    /// no depth or stencil testing, and triangles (the console's rectangle
+    /// and quad types draw as triangles on the host). Such passes fill
+    /// lighting tables once at world entry, and their shaders are few.
+    pub(crate) fn screen_pass(&self) -> bool {
+        let triangles = self.topology.0 == RECTANGLES
+            || self.topology.0 == QUADS
+            || self.topology.0 == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0;
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || (!self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()))
+            && triangles
+    }
+
+    /// A screen-pass state (see [`GraphicsState::screen_pass`]), for tests
+    /// of the routing to the screen pool in `make`.
+    #[cfg(test)]
+    pub(crate) fn screen_triangle_state() -> GraphicsState {
+        GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            depth: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: false.into(),
+                ..Default::default()
+            },
+            ..GraphicsState::default()
+        }
     }
 
     /// The state as bytes for the warm-up file (`super::warmfile`): the
@@ -331,6 +405,33 @@ impl GraphicsState {
         }
     }
 
+    /// The blend state the host pipeline is made with. D3D12 refuses a
+    /// pipeline that enables blending on an integer render target, though the
+    /// console blends into one (MIN, MAX), so those targets write unblended.
+    fn host_blend(&self) -> D3D12_BLEND_DESC {
+        let mut blend = self.blend;
+        if !host_blend_on() {
+            return blend;
+        }
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let independent = blend.IndependentBlendEnable.as_bool();
+        // Without independent blending, target 0's description is every target's.
+        let blended =
+            |i: usize| blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool();
+        let integer = |i: usize| integer_format(self.targets.RTFormats[i].0 as u32);
+        if !(0..count).any(|i| integer(i) && blended(i)) {
+            return blend;
+        }
+        if !independent {
+            blend.RenderTarget = [blend.RenderTarget[0]; 8];
+            blend.IndependentBlendEnable = true.into();
+        }
+        for i in (0..count).filter(|&i| integer(i)) {
+            blend.RenderTarget[i].BlendEnable = false.into();
+        }
+        blend
+    }
+
     /// The vertex buffer slots the input layout reads.
     fn slots(&self) -> u32 {
         self.inputs
@@ -353,24 +454,31 @@ impl GraphicsState {
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
                 next[slot] = offset + bytes;
+                // SAFETY: the layout's semantic names are NUL-terminated.
+                let semantic = unsafe { CStr::from_ptr(e.SemanticName.0.cast()) };
                 Input {
                     slot: slot as u32,
                     offset,
                     format,
                     per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                    position: semantic.to_bytes().eq_ignore_ascii_case(b"POSITION"),
                 }
             })
             .collect()
     }
 }
 
-/// One input element: vertex buffer slot, byte offset, format.
+/// One input element: vertex buffer slot, byte offset, format, and whether
+/// it is the position the host reads a triangle's plane from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Input {
     pub(crate) slot: u32,
     pub(crate) offset: u32,
     pub(crate) format: u32,
     pub(crate) per_instance: bool,
+    /// Its semantic is `POSITION`: the console completes a rectangle's
+    /// fourth corner from it, whatever its offset in the vertex.
+    pub(crate) position: bool,
 }
 
 /// The console's own primitive topology types.
@@ -433,13 +541,42 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
-/// Logs a pipeline that gets no host pipeline, once per reason.
+/// Logs a pipeline that gets no host pipeline, once per reason; counts
+/// every refusal, since the draws that name a refused pipeline are skipped
+/// and a run should say how many it lost.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
-    static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&reason) {
-        seen.push(reason);
-        tracing::warn!(?shaders, "no host pipeline: {reason} (logged once)");
+    refuse_why(reason, "-", shaders)
+}
+
+/// `refuse` with `why` in the log line: the adapter family, a driver's
+/// answer, whatever makes this reason narrower than its text.
+fn refuse_why(reason: &'static str, why: &str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    let first = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&reason) {
+            false
+        } else {
+            seen.push(reason);
+            true
+        }
+    };
+    if first {
+        tracing::warn!(
+            ?shaders,
+            why,
+            "no host pipeline: {reason} (logged once; the draws with it are skipped and counted)"
+        );
+    } else if refused.is_power_of_two() {
+        // Cheap, bounded: 1, 2, 4, 8 ... refusals, so a run reports what it
+        // lost without a line per pipeline.
+        tracing::warn!(
+            refused,
+            "host pipelines refused so far; their draws are skipped"
+        );
     }
     None
 }
@@ -479,13 +616,42 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        if mesh.is_some() {
+            let host = host()?;
+            if !host.mesh_shaders() {
+                return refuse(
+                    "the host GPU has no mesh shaders (or no shader model 6.6)",
+                    shaders,
+                );
+            }
+            if !host.mesh_pipelines_safe() {
+                return refuse_why(
+                    "the host GPU's driver does not expose mesh shaders, so a mesh \
+                     pipeline is refused before it reaches the driver (it would be \
+                     refused or would abort it): the draws that name it are lost, \
+                     other work goes on",
+                    host.mesh_family().unwrap_or("-"),
+                    shaders,
+                );
+            }
         }
         for (s, _) in &stages {
             s.translated()?;
         }
         let host = host()?;
+
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        // Older runtimes may not recognize OPTIONS19; that means no support.
+        let aniso_point_mip_supported = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool();
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -594,7 +760,7 @@ impl HostPipeline {
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
+                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
@@ -618,15 +784,15 @@ impl HostPipeline {
                 return None;
             }
         };
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        // The descriptors and cache keys borrow the same immutable translation.
+        let code_slice = |i: usize| {
+            stages
+                .get(i)
+                .and_then(|(s, _)| s.translated())
+                .map(|t| t.host.dxil.as_slice())
         };
+        let code = |i: usize| shader_bytecode(code_slice(i));
+        let name_code = |i: usize| code_slice(i).unwrap_or_default();
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -634,7 +800,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[name_code(0)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -645,6 +811,40 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let t = stages[0].0.translated();
+                        let sfi0 = t.and_then(|t| {
+                            victory_shader::Container::parse(&t.host.dxil)
+                                .ok()?
+                                .part(victory_shader::FourCC::SFI0)?
+                                .data
+                                .get(..4)?
+                                .try_into()
+                                .ok()
+                                .map(u32::from_le_bytes)
+                        });
+                        tracing::warn!(
+                            error = %e,
+                            ?shaders,
+                            params = params.len(),
+                            ?samplers,
+                            ?sfi0,
+                            user_data = t.map(|t| t.host.user_data_dwords()),
+                            root_cbvs = ?t.map(|t| &t.host.root_cbvs),
+                            root_srvs = ?t.map(|t| &t.host.root_srvs),
+                            root_uavs = ?t.map(|t| &t.host.root_uavs),
+                            indexed = t.map(|t| t.host.root_indexed_views.len()),
+                            "host pipeline refused"
+                        );
+                        if let (Ok(dir), Some(t)) = (std::env::var("VICTORY_REFUSED_DIR"), t) {
+                            let _ = std::fs::write(
+                                std::path::Path::new(&dir).join(format!("{}.dxil", shaders[0].hash)),
+                                &t.host.dxil,
+                            );
+                        }
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
@@ -692,12 +892,29 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[name_code(0), name_code(1)],
                 &state,
             );
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        tracing::warn!(error = %e, ?shaders, ?state, params = params.len(), "host mesh pipeline refused");
+                        if let Ok(dir) = std::env::var("VICTORY_REFUSED_DIR") {
+                            // From the stage that supplies the bytes: its order is not
+                            // the title's stream order.
+                            for (st, _) in &stages {
+                                if let Some(t) = st.translated() {
+                                    let _ = std::fs::write(
+                                        std::path::Path::new(&dir).join(format!("{}.{}.dxil", st.hash, st.stage)),
+                                        &t.host.dxil,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
@@ -743,7 +960,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: g.blend,
+            BlendState: g.host_blend(),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -770,13 +987,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[name_code(0), name_code(1), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[name_code(0), name_code(1)],
                 &state,
             ),
         };
@@ -867,6 +1084,25 @@ impl HostPipeline {
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+/// Whether a `DXGI_FORMAT` value is an integer one (`*_UINT`, `*_SINT`, and the
+/// packed 10-bit `R10G10B10A2_UINT`), which the host cannot blend into.
+fn integer_format(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4 // R32G32B32A32
+            | 7 | 8 // R32G32B32
+            | 12 | 14 // R16G16B16A16
+            | 17 | 18 // R32G32
+            | 25 // R10G10B10A2_UINT
+            | 30 | 32 // R8G8B8A8
+            | 36 | 38 // R16G16
+            | 42 | 43 // R32
+            | 50 | 52 // R8G8
+            | 57 | 59 // R16
+            | 62 | 64 // R8
+    )
+}
+
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
@@ -950,6 +1186,14 @@ fn graphics_depth_bounds_pipeline(
     }
 }
 
+/// `VICTORY_HOST_BLEND=0` keeps the title's blend state on integer targets,
+/// which the host then refuses (the pipeline is dropped, as it was before).
+fn host_blend_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_BLEND").is_none_or(|v| v != "0"))
+}
+
+
 /// A mesh pipeline from the title's graphics state: the pipeline-state
 /// stream form (no input layout).
 ///
@@ -985,12 +1229,13 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    let blend = g.host_blend();
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
@@ -1009,7 +1254,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
@@ -1027,13 +1272,32 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+/// The descriptor borrows its translation; an absent stage uses a null pointer.
+fn shader_bytecode(code: Option<&[u8]>) -> D3D12_SHADER_BYTECODE {
+    code.map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: bytes.as_ptr().cast(),
+        BytecodeLength: bytes.len(),
+    })
+}
+
+/// The flags our programs ask the host for: heaps directly indexed (SM 6.6
+/// `ResourceDescriptorHeap[]`, which every translated shader binds through),
+/// and the input assembler for a graphics signature. A host that predates
+/// them refuses the whole signature (`flags c01`, `E_INVALIDARG`), and every
+/// pipeline is then dropped: `root_signature` says so once.
+fn root_flags(compute: bool, heaps: bool) -> u32 {
+    let input = if compute {
+        0
+    } else {
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 as u32
+    };
+    let heaps = if heaps {
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0 as u32
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0 as u32
+    } else {
+        0
+    };
+    input | heaps
 }
 
 fn root_signature(
@@ -1042,11 +1306,40 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
+    match root_signature_with(device, params, samplers, root_flags(compute, true)) {
+        Ok(made) => Ok(made),
+        Err(e) => {
+            // A host without SM 6.6 dynamic resources (Windows 10 21H2's own
+            // D3D12, a driver below SM 6.6) refuses the whole description
+            // instead of the one bit it cannot honour, so the refusal alone
+            // does not say what is missing. A signature without the heaps
+            // tells the two apart: one that is taken names the requirement
+            // once, and the title's pipelines stay refused (without the
+            // flags a translated shader cannot bind a descriptor at all).
+            if root_signature_with(device, params, samplers, root_flags(compute, false)).is_ok() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        flags = format_args!("{:#x}", root_flags(compute, true)),
+                        "the host refuses root signatures with heaps directly indexed (SM 6.6): \
+                         every translated shader binds its descriptors through \
+                         ResourceDescriptorHeap[], so no host pipeline can be created on this \
+                         runtime or driver"
+                    );
+                });
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Serializes a description with exactly these flags and creates it.
+fn root_signature_with(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: u32,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1055,9 +1348,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: D3D12_ROOT_SIGNATURE_FLAGS(flags as i32),
             },
         },
     };
@@ -1089,6 +1380,76 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn library_names_can_borrow_shader_bytes_unchanged() {
+        let vs = vec![0x57u8; (1 << 16) + 1];
+        let ps = [4u8, 5];
+        let gs = [6u8, 7, 8, 9];
+        let empty = [0u8; 0];
+        let present = shader_bytecode(Some(&vs));
+        assert_eq!(present.pShaderBytecode, vs.as_ptr().cast());
+        assert_eq!(present.BytecodeLength, (1 << 16) + 1);
+        let present_empty = shader_bytecode(Some(&empty));
+        assert_eq!(present_empty.pShaderBytecode, empty.as_ptr().cast());
+        assert_eq!(present_empty.BytecodeLength, 0);
+        let absent = shader_bytecode(None);
+        assert!(absent.pShaderBytecode.is_null());
+        assert_eq!(absent.BytecodeLength, 0);
+
+        let names = [
+            ("compute", vec![vs.as_slice()]),
+            ("mesh triangles", vec![vs.as_slice(), empty.as_slice()]),
+            ("graphics", vec![vs.as_slice(), ps.as_slice()]),
+            ("graphics rectangles", vec![vs.as_slice(), ps.as_slice(), gs.as_slice()]),
+        ];
+        for (kind, borrowed) in names {
+            let storage: Vec<Vec<u8>> = borrowed.iter().map(|bytes| bytes.to_vec()).collect();
+            let copied: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+            let root = b"synthetic root";
+            let state = if kind == "compute" { "" } else { "synthetic graphics state" };
+            assert_eq!(
+                super::super::library::name(kind, root, &borrowed, state),
+                super::super::library::name(kind, root, &copied, state),
+            );
+        }
+    }
+
+    #[test]
+    fn integer_target_bypasses_blending_and_preserves_mixed_target_masks() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 3;
+        g.targets.RTFormats[..3].copy_from_slice(&[
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_B4G4R4A4_UNORM,
+            DXGI_FORMAT_R8_UINT,
+        ]);
+        g.blend.IndependentBlendEnable = true.into();
+        for (i, target) in g.blend.RenderTarget[..3].iter_mut().enumerate() {
+            target.BlendEnable = true.into();
+            target.BlendOp = D3D12_BLEND_OP_MAX;
+            target.RenderTargetWriteMask = [15, 15, 1][i];
+        }
+        let before = g.blend;
+        g.apply_integer_blend_bypass();
+        assert_eq!(g.blend.RenderTarget[0..2], before.RenderTarget[0..2]);
+        let mut expected = before.RenderTarget[2];
+        expected.BlendEnable = false.into();
+        assert_eq!(g.blend.RenderTarget[2], expected);
+
+        g.blend = before;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].RenderTargetWriteMask = 3;
+        g.targets.RTFormats.swap(0, 2);
+        g.apply_integer_blend_bypass();
+        assert!(g.blend.IndependentBlendEnable.as_bool());
+        assert!(!g.blend.RenderTarget[0].BlendEnable.as_bool());
+        for target in &g.blend.RenderTarget[1..3] {
+            assert!(target.BlendEnable.as_bool());
+            assert_eq!(target.BlendOp, D3D12_BLEND_OP_MAX);
+            assert_eq!(target.RenderTargetWriteMask, 3);
+        }
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
@@ -1133,6 +1494,238 @@ mod tests {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         }
+    }
+
+    /// A direct mesh dispatch forwards the caller's whole group grid: the
+    /// host counts a group of every `x`, `y` and `z` (the `x`-only indirect
+    /// entry keeps its call at one group across `y` and `z`). `MS` is one
+    /// thread per group, so `MSInvocations` is the number of groups.
+    #[test]
+    fn a_mesh_dispatch_forwards_all_group_counts() {
+        use crate::object::{S_OK, This, guid, slot};
+
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), MS, "ms_6_6");
+        // The translation is the container's own host code: it is already
+        // DXIL, so nothing is emitted and the test needs no console container.
+        let shader = Shader {
+            stage: "mesh",
+            hash: "mesh grid".to_owned(),
+            full_hash: *blake3::hash(&ms).as_bytes(),
+            container: ms.clone(),
+            translated: std::sync::OnceLock::new(),
+        };
+        assert!(
+            shader
+                .translated
+                .set(Some(Translated {
+                    host: victory_shader::emit::HostShader {
+                        stage: victory_shader::HwStage::Ms,
+                        dxil: ms,
+                        user_data: vec![],
+                        samplers: vec![],
+                        static_samplers: vec![],
+                        root_cbvs: vec![],
+                        root_srvs: vec![],
+                        root_uavs: vec![],
+                        root_indexed_views: vec![],
+                    },
+                    used: vec![],
+                    stores: false,
+                }))
+                .is_ok()
+        );
+        let mut g = GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..Default::default()
+        };
+        // This pipeline has one color target, with no depth buffer.
+        g.depth.DepthEnable = false.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let null = std::ptr::null();
+        let mut pipeline = null;
+        assert_eq!(
+            super::super::hand_out(
+                vec![Arc::new(shader)],
+                Some(Box::new(g)),
+                &super::super::PIPELINE_IIDS[0],
+                &mut pipeline
+            ),
+            S_OK
+        );
+        assert!(
+            crate::pipeline::host_pipeline(pipeline).is_some(),
+            "native mesh pipeline did not build"
+        );
+
+        let allocator_iid = guid(
+            0x6102dee4,
+            0xaf59,
+            0x4b09,
+            [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+        );
+        let list_iid = guid(
+            0x5b160d0f,
+            0xac1b,
+            0x4185,
+            [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+        );
+        let (mut alloc, mut list) = (null, null);
+        assert_eq!(
+            crate::list::create_allocator(null, 0, &allocator_iid, &mut alloc),
+            S_OK
+        );
+        assert_eq!(
+            crate::list::create_list(null, 0, 0, alloc, null, &list_iid, &mut list),
+            S_OK
+        );
+        let native = crate::list::host_list(list).expect("a host list");
+        slot::<extern "system" fn(This, This)>(list, 0xc8)(list, pipeline);
+        // The directly indexed root signature requires a shader-visible view heap.
+        #[repr(C)]
+        struct ViewHeapDesc {
+            kind: u32,
+            count: u32,
+            flags: u32,
+            nodes: u32,
+            placement_address: u64,
+            placement_size: u64,
+        }
+        let desc = ViewHeapDesc {
+            kind: 0,
+            count: 1,
+            flags: 1,
+            nodes: 0,
+            placement_address: 0,
+            placement_size: 0,
+        };
+        let heap_iid = guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        let mut view_heap = null;
+        assert_eq!(
+            crate::descriptor::create_heap(null, std::ptr::from_ref(&desc).cast(), &heap_iid, &mut view_heap),
+            S_OK
+        );
+        slot::<extern "system" fn(This, u32, *const This)>(list, 0x100)(list, 1, &view_heap);
+        let groups = [(2, 1, 1), (2, 3, 1), (2, 1, 4), (2, 3, 4), (2, 0, 4)];
+        let count = groups.len() as u32 + 1;
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        // SAFETY: a live device and storage for the returned query heap.
+        let made = unsafe {
+            host.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1,
+                    Count: count,
+                    NodeMask: 0,
+                },
+                &mut queries,
+            )
+        };
+        let Some(queries) = made.ok().and(queries) else {
+            eprintln!("mesh pipeline statistics unavailable; skipped");
+            return;
+        };
+        let size = usize::try_from(count).unwrap() * size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>();
+        let readback = {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let rd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: a valid readback buffer description.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &rd,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut out,
+                    )
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let kind = D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+        let dispatch = slot::<extern "system" fn(This, u32, u32, u32)>(
+            list,
+            crate::list::slot_offset_for_test(list, 0x3f8),
+        );
+        let x_only = slot::<extern "system" fn(This, u32, u64, u64, u64)>(
+            list,
+            crate::list::slot_offset_for_test(list, 0x310),
+        );
+        for (index, (x, y, z)) in groups.into_iter().enumerate() {
+            // SAFETY: the open list and the indexed query belong to this test.
+            unsafe { native.list.BeginQuery(&queries, kind, index as u32) };
+            dispatch(list, x, y, z);
+            // SAFETY: ends the query begun above, of the same type and index.
+            unsafe { native.list.EndQuery(&queries, kind, index as u32) };
+        }
+        let last = groups.len() as u32;
+        // SAFETY: a live query heap with one more query and a live list.
+        unsafe { native.list.BeginQuery(&queries, kind, last) };
+        // The direct call's `x` only, as the console's indirect entry has it.
+        x_only(list, 2, 0, 0, 0);
+        // SAFETY: every query was begun and ended by this list, and the
+        // readback buffer holds one statistics record per query.
+        unsafe {
+            native.list.EndQuery(&queries, kind, last);
+            native
+                .list
+                .ResolveQueryData(&queries, kind, 0, count, &readback, 0);
+        }
+        assert_eq!(
+            slot::<extern "system" fn(This) -> i32>(list, 0x48)(list),
+            S_OK
+        );
+        host.execute(&[native]);
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: `execute` waited for the GPU, which wrote `count` records.
+        let actual: Vec<u64> = unsafe {
+            readback.Map(0, None, Some(&mut ptr)).unwrap();
+            let records = std::slice::from_raw_parts(
+                ptr.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>(),
+                usize::try_from(count).unwrap(),
+            );
+            let actual = records.iter().map(|s| s.MSInvocations).collect();
+            readback.Unmap(0, None);
+            actual
+        };
+        for object in [list, alloc, pipeline, view_heap] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+        assert_eq!(actual, [2, 6, 8, 24, 0, 2]);
     }
 
     /// A mesh pipeline made once is loaded from the library the next time,
@@ -1204,6 +1797,63 @@ mod tests {
         assert!(GraphicsState::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_none());
     }
 
+    /// A title's graphics state blending (MAX, which the console allows on
+    /// integer formats) into three targets, the last `R8_UINT`; with
+    /// `independent` false, target 0's description stands for all three and
+    /// the others keep their defaults (unblended), as a title's need not match.
+    fn blending_into_an_integer_target(independent: bool) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.blend.IndependentBlendEnable = independent.into();
+        let described = if independent { 8 } else { 1 };
+        for t in &mut g.blend.RenderTarget[..described] {
+            t.BlendEnable = true.into();
+            t.BlendOp = D3D12_BLEND_OP_MAX;
+            t.BlendOpAlpha = D3D12_BLEND_OP_MAX;
+        }
+        g.targets.NumRenderTargets = 3;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.targets.RTFormats[2] = DXGI_FORMAT_R8_UINT;
+        g
+    }
+
+    /// The host refuses a pipeline that blends into an integer target, so such
+    /// a target writes unblended and the others keep the title's description.
+    #[test]
+    fn integer_targets_write_unblended() {
+        for independent in [true, false] {
+            let blend = blending_into_an_integer_target(independent).host_blend();
+            assert!(blend.IndependentBlendEnable.as_bool(), "independent: {independent}");
+            assert!(blend.RenderTarget[0].BlendEnable.as_bool());
+            assert!(blend.RenderTarget[1].BlendEnable.as_bool());
+            assert_eq!(blend.RenderTarget[1].BlendOp, D3D12_BLEND_OP_MAX);
+            assert!(!blend.RenderTarget[2].BlendEnable.as_bool(), "independent: {independent}");
+            // Every target in the count: blended unless integer.
+            for i in 0..3 {
+                assert_eq!(blend.RenderTarget[i].BlendEnable.as_bool(), i < 2, "target {i}");
+            }
+        }
+        // No integer target: the title's description as it was, not expanded.
+        let mut g = blending_into_an_integer_target(false);
+        g.targets.RTFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let blend = g.host_blend();
+        assert!(!blend.IndependentBlendEnable.as_bool());
+        assert!(blend.RenderTarget[0].BlendEnable.as_bool());
+    }
+
+    /// The integer format list: every typed `*_UINT`/`*_SINT` form and the
+    /// packed 10-bit one, and none of the float, unorm, snorm or typeless forms.
+    #[test]
+    fn the_integer_formats_are_the_typed_ones() {
+        // The values from the windows crate's DXGI_FORMAT constants.
+        for f in [3, 4, 7, 8, 12, 14, 17, 18, 25, 30, 32, 36, 38, 42, 43, 50, 52, 57, 59, 62, 64] {
+            assert!(integer_format(f), "format {f} is integer");
+        }
+        for f in [1, 2, 5, 6, 9, 10, 11, 13, 15, 16, 19, 21, 23, 24, 26, 27, 28, 29, 31, 33, 34, 35, 37, 39, 41, 48, 49, 51, 53, 54, 55, 56, 58, 60, 61, 63, 65, 66] {
+            assert!(!integer_format(f), "format {f} is not integer");
+        }
+    }
+
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
         float2 p = float2((i << 1) & 2, i & 2);
         return float4(p * 2.0 - 1.0, 0.5, 1.0);
@@ -1259,7 +1909,7 @@ mod tests {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(&vs),
             PS: code(&ps),
-            BlendState: g.blend,
+            BlendState: g.host_blend(),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -1484,6 +2134,175 @@ mod tests {
             run_draw(0.4, 0.6, true),
             255,
             "depth 0.5 inside [0.4, 0.6] must pass"
+        );
+    }
+
+    /// A pass over the screen is triangles, no inputs, and no depth or
+    /// stencil test (a depth format alone does not make it one).
+    #[test]
+    fn screen_pass_requires_triangles_without_inputs_or_depth() {
+        let mut g = GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            depth_format: DXGI_FORMAT_UNKNOWN,
+            ..Default::default()
+        };
+        assert!(g.screen_pass());
+
+        // The console's rectangle and quad types draw as triangles.
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        assert!(g.screen_pass());
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(QUADS);
+        assert!(g.screen_pass());
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE.0);
+        assert!(!g.screen_pass());
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        assert!(!g.screen_pass());
+        g.depth.DepthEnable = false.into();
+        assert!(g.screen_pass());
+        g.depth.StencilEnable = true.into();
+        assert!(!g.screen_pass());
+        g.depth.StencilEnable = false.into();
+
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        assert!(!g.screen_pass());
+    }
+
+    /// A D3D12 device on the first adapter DXGI lists (the host's own: under
+    /// Wine, vkd3d-proton on the real GPU), if the host makes one.
+    #[cfg(windows)]
+    fn device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        // SAFETY: plain DXGI/D3D12 calls with out pointers of ours.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                let mut i = 0;
+                while let Ok(adapter) = factory.EnumAdapters1(i) {
+                    i += 1;
+                    if let Ok(desc) = adapter.GetDesc1() {
+                        let end = desc
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.Description.len());
+                        eprintln!(
+                            "host adapter: {} vendor {:#x} device {:#x}",
+                            String::from_utf16_lossy(&desc.Description[..end]),
+                            desc.VendorId,
+                            desc.DeviceId
+                        );
+                    }
+                    if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+                        return device;
+                    }
+                }
+            }
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+                return device;
+            }
+            eprintln!("root signature: no host device");
+            None
+        }
+    }
+
+    /// Serializes and creates a signature with exactly these flags; the error
+    /// keeps the host's own message.
+    #[cfg(windows)]
+    fn root_signature_with(device: &ID3D12Device, flags: u32) -> Result<(), String> {
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 0,
+                    pParameters: std::ptr::null(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAGS(flags as i32),
+                },
+            },
+        };
+        // SAFETY: the description points at no arrays; both blobs are read
+        // through their own interfaces.
+        unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            let mut error: Option<ID3DBlob> = None;
+            if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+            {
+                let text = error.map_or_else(String::new, |error| {
+                    let text = std::slice::from_raw_parts(
+                        error.GetBufferPointer().cast::<u8>(),
+                        error.GetBufferSize(),
+                    );
+                    String::from_utf8_lossy(text).trim().to_string()
+                });
+                return Err(format!("{e}: {text}"));
+            }
+            let blob = blob.ok_or("no blob")?;
+            let bytes =
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device
+                .CreateRootSignature::<ID3D12RootSignature>(0, bytes)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// The flags the numbers in a host refusal (`flags c01`) name: the
+    /// translated shaders bind every descriptor through
+    /// `ResourceDescriptorHeap[]`, so a graphics signature asks for heaps
+    /// directly indexed on top of the input assembler, a compute one for the
+    /// heaps alone.
+    #[test]
+    fn root_signature_flags_are_the_ones_for_directly_indexed_heaps() {
+        assert_eq!(root_flags(false, true), 0xc01);
+        assert_eq!(root_flags(true, true), 0xc00);
+        // Without the heaps: the standard signature every runtime takes.
+        assert_eq!(root_flags(false, false), 0x1);
+        assert_eq!(root_flags(true, false), 0x0);
+    }
+
+    /// The same two flags on the host's own adapter: through vkd3d-proton
+    /// (Wine) it takes both, and `root_signature` hands back a signature for
+    /// graphics and compute programs. A host that refuses `0xc01`
+    /// (`E_INVALIDARG`, Windows 10 21H2's D3D12 or a driver below SM 6.6)
+    /// cannot run a translated shader at all, which is what the warning in
+    /// `root_signature` says: such a host is reported and skipped, since the
+    /// refusal is its limitation and not a fault of this tree.
+    #[cfg(windows)]
+    #[test]
+    fn root_signature_flags_end_in_a_usable_signature() {
+        let Some(device) = device() else { return };
+        let mut taken = true;
+        for (compute, what) in [(false, "graphics"), (true, "compute")] {
+            let flags = root_flags(compute, true);
+            let made = root_signature_with(&device, flags);
+            taken &= made.is_ok();
+            eprintln!(
+                "{what} root signature flags {flags:#x}: {}",
+                match made {
+                    Ok(()) => "accepted".to_string(),
+                    Err(e) => format!("refused ({e})"),
+                }
+            );
+        }
+        if !taken {
+            eprintln!(
+                "skipped: this host refuses the directly indexed heap flags, so it has no SM 6.6 \
+                 dynamic resources and cannot run a translated shader"
+            );
+            return;
+        }
+        assert!(
+            root_signature(&device, &[], &[], false).is_ok(),
+            "no root signature for a graphics pipeline"
+        );
+        assert!(
+            root_signature(&device, &[], &[], true).is_ok(),
+            "no root signature for a compute pipeline"
         );
     }
 }

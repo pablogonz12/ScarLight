@@ -221,6 +221,7 @@ fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Op
 // Connects.
 
 pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::connect").enter(format_args!(""));
     if !reachable("network connect blocked", name, len) {
         return SOCKET_ERROR;
     }
@@ -236,6 +237,7 @@ pub extern "system" fn WSAConnect(
     sqos: *const c_void,
     gqos: *const c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSAConnect").enter(format_args!(""));
     if !reachable("network connect blocked", name, len) {
         return SOCKET_ERROR;
     }
@@ -261,6 +263,7 @@ pub extern "system" fn WSAConnectByNameA(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSAConnectByNameA").enter(format_args!(""));
     if !reachable_name(narrow(node)) {
         return 0;
     }
@@ -280,6 +283,7 @@ pub extern "system" fn WSAConnectByNameW(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSAConnectByNameW").enter(format_args!(""));
     if !reachable_name(wide(node)) {
         return 0;
     }
@@ -307,11 +311,35 @@ pub extern "system" fn WSAConnectByList(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
-    if !list.is_null() {
-        // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
+    let _stall = victory_gpu::stall_site!("net::WSAConnectByList").enter(format_args!(""));
+    type Native = extern "system" fn(
+        Socket,
+        *const u8,
+        *mut u32,
+        *mut c_void,
+        *mut u32,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> i32;
+    static NATIVE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let native = *NATIVE.get_or_init(|| crate::host::function("ws2_32.dll", "WSAConnectByList"));
+    let entries = if list.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the title passes a SOCKET_ADDRESS_LIST with count readable entries.
         let entries = unsafe {
-            let count = usize::try_from(list.cast::<i32>().read()).unwrap_or(0);
-            std::slice::from_raw_parts(list.add(8).cast::<SocketAddress>(), count)
+            let count = list.cast::<i32>().read();
+            // Retain the compatibility path's list bound without imposing an
+            // artificial cap on a host that implements the native operation.
+            if native.is_none() && !(1..=1024).contains(&count) {
+                wsa_error(WSAEINVAL);
+                return 0;
+            }
+            std::slice::from_raw_parts(
+                list.add(8).cast::<SocketAddress>(),
+                usize::try_from(count).unwrap_or(0),
+            )
         };
         if !entries
             .iter()
@@ -319,10 +347,311 @@ pub extern "system" fn WSAConnectByList(
         {
             return 0;
         }
+        entries
+    };
+
+    if let Some(address) = native {
+        // SAFETY: the host export has the WSAConnectByList ABI.
+        let native = unsafe { std::mem::transmute::<usize, Native>(address) };
+        return native(
+            s, list, local_len, local, remote_len, remote, timeout, reserved,
+        );
     }
-    host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
-        s, list, local_len, local, remote_len, remote, timeout, reserved,
+    by_list::fallback(
+        s, entries, local_len, local, remote_len, remote, timeout, reserved,
     )
+}
+
+// Wine installations without the native export. Connections are attempted only
+// after the *entire* supplied list passes the loopback check above.
+mod by_list {
+    use super::{
+        INVALID_SOCKET, SOCKET_ERROR, Socket, SocketAddress, WSAEINVAL, c_void, host, wsa_error,
+    };
+    use std::time::{Duration, Instant};
+
+    const WSAEWOULDBLOCK: i32 = 10035;
+    const WSAEINPROGRESS: i32 = 10036;
+    const WSAEALREADY: i32 = 10037;
+    const WSAENOTSOCK: i32 = 10038;
+    const WSAEOPNOTSUPP: i32 = 10045;
+    const WSAEISCONN: i32 = 10056;
+    const WSAETIMEDOUT: i32 = 10060;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_TYPE: i32 = 0x1008;
+    const SO_ERROR: i32 = 0x1007;
+
+    #[repr(C)]
+    struct Timeval {
+        seconds: i32,
+        micros: i32,
+    }
+
+    // Winsock FD_SET, not a POSIX bitset. Only one descriptor is ever inserted.
+    #[repr(C)]
+    struct FdSet {
+        count: u32,
+        sockets: [Socket; 64],
+    }
+
+    impl FdSet {
+        fn one(s: Socket) -> Self {
+            let mut sockets = [0; 64];
+            sockets[0] = s;
+            Self { count: 1, sockets }
+        }
+    }
+
+    enum Completion {
+        Connected,
+        Failed(i32),  // the attempt finished; a different address can be tried
+        Unknown(i32), // do not start a second connect on a possibly busy socket
+    }
+
+    fn attempt_list<T>(
+        entries: &[T],
+        budget: Option<Duration>,
+        mut elapsed: impl FnMut() -> Duration,
+        mut connect: impl FnMut(&T) -> Result<(), i32>,
+        mut pending: impl FnMut() -> Completion,
+    ) -> Result<(), i32> {
+        let mut last = WSAEINVAL;
+        for entry in entries {
+            if budget.is_some_and(|d| elapsed() >= d) {
+                return Err(WSAETIMEDOUT);
+            }
+            // Winsock checks the budget at attempt boundaries. In particular a
+            // successful in-flight connect is not retroactively made a timeout.
+            let result = match connect(entry) {
+                Ok(()) => Completion::Connected,
+                Err(WSAEWOULDBLOCK) => pending(),
+                Err(e @ (WSAEALREADY | WSAEINPROGRESS | WSAEISCONN | WSAENOTSOCK)) => {
+                    Completion::Unknown(e)
+                }
+                Err(e) => Completion::Failed(e),
+            };
+            match result {
+                Completion::Connected => return Ok(()),
+                Completion::Failed(e) => last = e,
+                Completion::Unknown(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    // For an already nonblocking socket, wait for that one operation to finish.
+    // select observes its status without changing FIONBIO or the caller's
+    // WSA{Event,Async}Select registration. Do not retry if the wait itself failed.
+    fn finish_pending(s: Socket) -> Completion {
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        let select = host!("ws2_32.dll", "select": extern "system" fn(i32, *mut FdSet, *mut FdSet, *mut FdSet, *const Timeval) -> i32);
+        let mut write = FdSet::one(s);
+        let mut except = FdSet::one(s);
+        let ready = select(
+            0,
+            std::ptr::null_mut(),
+            &mut write,
+            &mut except,
+            std::ptr::null(),
+        );
+        if ready == SOCKET_ERROR {
+            return Completion::Unknown(last_error());
+        }
+        if ready > 0 && except.count != 0 {
+            let get = host!("ws2_32.dll", "getsockopt": extern "system" fn(Socket, i32, i32, *mut i32, *mut i32) -> i32);
+            let mut error = 0;
+            let mut len = std::mem::size_of::<i32>() as i32;
+            return if get(s, SOL_SOCKET, SO_ERROR, &mut error, &mut len) != 0 {
+                Completion::Unknown(last_error())
+            } else if error != 0 {
+                Completion::Failed(error)
+            } else {
+                Completion::Unknown(WSAEINVAL)
+            };
+        }
+        if ready > 0 && write.count != 0 {
+            Completion::Connected
+        } else {
+            Completion::Unknown(WSAEINVAL)
+        }
+    }
+
+    pub(super) fn fallback(
+        s: Socket,
+        entries: &[SocketAddress],
+        local_len: *mut u32,
+        local: *mut c_void,
+        remote_len: *mut u32,
+        remote: *mut c_void,
+        timeout: *const c_void,
+        reserved: *mut c_void,
+    ) -> i32 {
+        if entries.is_empty()
+            || !reserved.is_null()
+            || (!local.is_null() && local_len.is_null())
+            || (!remote.is_null() && remote_len.is_null())
+        {
+            wsa_error(WSAEINVAL);
+            return 0;
+        }
+        if s == 0 || s == INVALID_SOCKET {
+            wsa_error(WSAENOTSOCK);
+            return 0;
+        }
+        // SAFETY: a non-null timeout points to the caller's Win32 TIMEVAL.
+        let budget = match unsafe { timeout.cast::<Timeval>().as_ref() } {
+            None => None,
+            Some(t) if t.seconds >= 0 && (0..1_000_000).contains(&t.micros) => {
+                Some(Duration::new(t.seconds as u64, t.micros as u32 * 1000))
+            }
+            Some(_) => {
+                wsa_error(WSAEINVAL);
+                return 0;
+            }
+        };
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        let get = host!("ws2_32.dll", "getsockopt": extern "system" fn(Socket, i32, i32, *mut i32, *mut i32) -> i32);
+        let mut kind = 0;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        if get(s, SOL_SOCKET, SO_TYPE, &mut kind, &mut len) != 0 {
+            return 0;
+        }
+        // This fallback handles loopback TCP streams, never a datagram "connect".
+        if kind != 1 {
+            wsa_error(WSAEOPNOTSUPP);
+            return 0;
+        }
+        let connect = host!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32);
+        let start = Instant::now();
+        if let Err(e) = attempt_list(
+            entries,
+            budget,
+            || start.elapsed(),
+            |entry| {
+                if connect(s, entry.addr, entry.len) == 0 {
+                    Ok(())
+                } else {
+                    Err(last_error())
+                }
+            },
+            || finish_pending(s),
+        ) {
+            wsa_error(e);
+            return 0;
+        }
+        type GetName = extern "system" fn(Socket, *mut c_void, *mut i32) -> i32;
+        if !local.is_null()
+            && host!("ws2_32.dll", "getsockname": GetName)(s, local, local_len.cast()) != 0
+        {
+            return 0;
+        }
+        if !remote.is_null()
+            && host!("ws2_32.dll", "getpeername": GetName)(s, remote, remote_len.cast()) != 0
+        {
+            return 0;
+        }
+        1
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        #[test]
+        fn completed_refusal_then_success_even_if_second_finishes_late() {
+            let time = Cell::new(0);
+            let mut tried = Vec::new();
+            let result = attempt_list(
+                &[1, 2, 3],
+                Some(Duration::from_millis(20)),
+                || Duration::from_millis(time.get()),
+                |&id| {
+                    tried.push(id);
+                    if id == 1 {
+                        time.set(19);
+                        Err(10061)
+                    } else {
+                        time.set(25);
+                        Ok(())
+                    }
+                },
+                || panic!("blocking operation was already complete"),
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(tried, [1, 2]);
+        }
+
+        #[test]
+        fn expired_budget_stops_before_next_address() {
+            let time = Cell::new(0);
+            let mut tried = Vec::new();
+            let result = attempt_list(
+                &[1, 2],
+                Some(Duration::from_millis(20)),
+                || Duration::from_millis(time.get()),
+                |&id| {
+                    tried.push(id);
+                    time.set(20);
+                    Err(10061)
+                },
+                || panic!("no pending operation"),
+            );
+            assert_eq!(result, Err(WSAETIMEDOUT));
+            assert_eq!(tried, [1]);
+        }
+
+        #[test]
+        fn pending_success_returns_without_reissuing_or_applying_a_late_deadline() {
+            let time = Cell::new(0);
+            let mut tried = Vec::new();
+            let result = attempt_list(
+                &[1, 2],
+                Some(Duration::from_millis(20)),
+                || Duration::from_millis(time.get()),
+                |&id| {
+                    tried.push(id);
+                    Err(WSAEWOULDBLOCK)
+                },
+                || {
+                    time.set(25);
+                    Completion::Connected
+                },
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(tried, [1]);
+        }
+
+        #[test]
+        fn last_completed_error_and_unknown_wait_are_distinct() {
+            let unbounded = || panic!("null timeout must not read the clock");
+            assert_eq!(
+                attempt_list(
+                    &[10061, 10065],
+                    None,
+                    unbounded,
+                    |&e| Err(e),
+                    || panic!("no pending operation"),
+                ),
+                Err(10065)
+            );
+            let mut tried = Vec::new();
+            assert_eq!(
+                attempt_list(
+                    &[1, 2],
+                    None,
+                    unbounded,
+                    |&id| {
+                        tried.push(id);
+                        Err(WSAEWOULDBLOCK)
+                    },
+                    || Completion::Unknown(10004),
+                ),
+                Err(10004)
+            );
+            assert_eq!(tried, [1]);
+        }
+    }
 }
 
 pub extern "system" fn WSAJoinLeaf(
@@ -335,6 +664,7 @@ pub extern "system" fn WSAJoinLeaf(
     gqos: *const c_void,
     flags: u32,
 ) -> Socket {
+    let _stall = victory_gpu::stall_site!("net::WSAJoinLeaf").enter(format_args!(""));
     if !reachable("network connect blocked", name, len) {
         return INVALID_SOCKET;
     }
@@ -360,6 +690,7 @@ extern "system" fn connect_ex(
     sent: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::connect_ex").enter(format_args!(""));
     if !reachable("network connect blocked", name, len) {
         return 0;
     }
@@ -412,6 +743,7 @@ pub extern "system" fn WSAIoctl(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSAIoctl").enter(format_args!(""));
     if code == SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER {
         wsa_error(WSAEINVAL);
         return SOCKET_ERROR;
@@ -445,6 +777,7 @@ pub extern "system" fn sendto(
     to: *const u8,
     to_len: i32,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::sendto").enter(format_args!(""));
     if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
@@ -464,6 +797,7 @@ pub extern "system" fn WSASendTo(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSASendTo").enter(format_args!(""));
     if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
@@ -497,6 +831,7 @@ pub extern "system" fn WSASendMsg(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSASendMsg").enter(format_args!(""));
     // SAFETY: the title passes a `WSAMSG` or null.
     if let Some(m) = unsafe { message.cast::<MessageName>().as_ref() }
         && !m.name.is_null()
@@ -514,6 +849,7 @@ pub extern "system" fn WSASendMsg(
 // shortcut: `[::]` becomes `[::1]`, so a dual-stack listener no longer hears
 // 127.0.0.1; bind both families if a title relies on that.
 pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::bind").enter(format_args!(""));
     let host_bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
@@ -543,6 +879,7 @@ pub extern "system" fn getaddrinfo(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::getaddrinfo").enter(format_args!(""));
     if !resolvable(narrow(node)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -557,6 +894,7 @@ pub extern "system" fn GetAddrInfoW(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::GetAddrInfoW").enter(format_args!(""));
     if !resolvable(wide(node)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -577,6 +915,7 @@ pub extern "system" fn GetAddrInfoExA(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::GetAddrInfoExA").enter(format_args!(""));
     if !resolvable(narrow(name)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -597,6 +936,7 @@ pub extern "system" fn GetAddrInfoExW(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::GetAddrInfoExW").enter(format_args!(""));
     if !resolvable(wide(name)) {
         return WSAHOST_NOT_FOUND;
     }
@@ -606,6 +946,7 @@ pub extern "system" fn GetAddrInfoExW(
 }
 
 pub extern "system" fn gethostbyname(name: *const c_char) -> *mut c_void {
+    let _stall = victory_gpu::stall_site!("net::gethostbyname").enter(format_args!(""));
     if !resolvable(narrow(name)) {
         return std::ptr::null_mut();
     }
@@ -619,6 +960,7 @@ pub extern "system" fn WSAAsyncGetHostByName(
     buf: *mut c_char,
     buf_len: i32,
 ) -> Handle {
+    let _stall = victory_gpu::stall_site!("net::WSAAsyncGetHostByName").enter(format_args!(""));
     if !resolvable(narrow(name)) {
         return std::ptr::null_mut();
     }
@@ -636,6 +978,7 @@ pub extern "system" fn WSALookupServiceBeginA(
     _flags: u32,
     _lookup: *mut Handle,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSALookupServiceBeginA").enter(format_args!(""));
     once("network name-space query blocked", "any".into());
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
@@ -647,12 +990,14 @@ pub extern "system" fn WSALookupServiceBeginW(
     flags: u32,
     lookup: *mut Handle,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WSALookupServiceBeginW").enter(format_args!(""));
     WSALookupServiceBeginA(restrictions, flags, lookup)
 }
 
 // Reverse lookups.
 
 pub extern "system" fn gethostbyaddr(addr: *const c_char, len: i32, kind: i32) -> *mut c_void {
+    let _stall = victory_gpu::stall_site!("net::gethostbyaddr").enter(format_args!(""));
     if !reverse_resolvable(raw_ip(addr, len, kind)) {
         wsa_error(WSAHOST_NOT_FOUND);
         return std::ptr::null_mut();
@@ -671,6 +1016,7 @@ pub extern "system" fn WSAAsyncGetHostByAddr(
     buf: *mut c_char,
     buf_len: i32,
 ) -> Handle {
+    let _stall = victory_gpu::stall_site!("net::WSAAsyncGetHostByAddr").enter(format_args!(""));
     if !reverse_resolvable(raw_ip(addr, len, kind)) {
         wsa_error(WSAHOST_NOT_FOUND);
         return std::ptr::null_mut();
@@ -689,6 +1035,7 @@ pub extern "system" fn getnameinfo(
     serv_len: u32,
     flags: i32,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::getnameinfo").enter(format_args!(""));
     let Some(flags) = name_info_flags(sa, sa_len, !host.is_null(), flags) else {
         return WSAHOST_NOT_FOUND;
     };
@@ -706,6 +1053,7 @@ pub extern "system" fn GetNameInfoW(
     serv_len: u32,
     flags: i32,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::GetNameInfoW").enter(format_args!(""));
     let Some(flags) = name_info_flags(sa, sa_len, !host.is_null(), flags) else {
         return WSAHOST_NOT_FOUND;
     };
@@ -724,6 +1072,7 @@ pub extern "system" fn WinHttpConnect(
     port: u16,
     reserved: u32,
 ) -> Handle {
+    let _stall = victory_gpu::stall_site!("net::WinHttpConnect").enter(format_args!(""));
     if let Some(name) = wide(server)
         && !loopback_name(&name)
     {
@@ -746,6 +1095,7 @@ pub extern "system" fn WinHttpOpen(
     _bypass: *const u16,
     flags: u32,
 ) -> Handle {
+    let _stall = victory_gpu::stall_site!("net::WinHttpOpen").enter(format_args!(""));
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         once("HTTP proxy ignored", format!("access type {access}"));
     }
@@ -765,6 +1115,7 @@ pub extern "system" fn WinHttpSetOption(
     buffer: *const c_void,
     len: u32,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WinHttpSetOption").enter(format_args!(""));
     if option == WINHTTP_OPTION_PROXY {
         once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
         return 1;
@@ -781,6 +1132,7 @@ fn no_auto_proxy() -> u32 {
 }
 
 pub extern "system" fn WinHttpDetectAutoProxyConfigUrl(_flags: u32, _url: *mut *mut u16) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WinHttpDetectAutoProxyConfigUrl").enter(format_args!(""));
     // SAFETY: no pointers.
     unsafe { SetLastError(no_auto_proxy()) };
     0
@@ -792,6 +1144,7 @@ pub extern "system" fn WinHttpGetProxyForUrl(
     _options: *const c_void,
     _info: *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::stall_site!("net::WinHttpGetProxyForUrl").enter(format_args!(""));
     // SAFETY: no pointers.
     unsafe { SetLastError(no_auto_proxy()) };
     0
@@ -803,6 +1156,7 @@ pub extern "system" fn WinHttpGetProxyForUrlEx(
     _options: *const c_void,
     _context: usize,
 ) -> u32 {
+    let _stall = victory_gpu::stall_site!("net::WinHttpGetProxyForUrlEx").enter(format_args!(""));
     no_auto_proxy()
 }
 
@@ -814,6 +1168,7 @@ pub extern "system" fn WinHttpGetProxyForUrlEx2(
     _selection: *const u8,
     _context: usize,
 ) -> u32 {
+    let _stall = victory_gpu::stall_site!("net::WinHttpGetProxyForUrlEx2").enter(format_args!(""));
     no_auto_proxy()
 }
 
@@ -823,6 +1178,7 @@ pub extern "system" fn WinHttpGetProxySettingsEx(
     _params: *const c_void,
     _context: usize,
 ) -> u32 {
+    let _stall = victory_gpu::stall_site!("net::WinHttpGetProxySettingsEx").enter(format_args!(""));
     no_auto_proxy()
 }
 
@@ -1053,6 +1409,11 @@ mod tests {
         // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
         // them only when the host really lacks them.
         const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        let wine = unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        };
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
@@ -1061,6 +1422,10 @@ mod tests {
             };
             let present = crate::host::function(dll, e.name).is_some();
             if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
+                continue;
+            }
+            if !present && wine && ["WSAConnectByList", "GetAddrInfoExA"].contains(&e.name) {
+                eprintln!("skipped export check: Wine does not provide {}", e.name);
                 continue;
             }
             assert!(present, "{dll} lacks {}", e.name);
