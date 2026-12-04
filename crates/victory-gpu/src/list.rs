@@ -305,14 +305,44 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < max_lists && idle.1 + bytes <= max_bytes {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        }
+        reset_before_reuse(host, |host| host.reset(), |host| {
+            let bytes = host.scratch_kept();
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < max_lists && idle.1 + bytes <= max_bytes {
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+            }
+        });
     }
+}
+
+/// A list cannot enter the reusable pool until its reset has returned.
+#[cfg(windows)]
+fn reset_before_reuse<T>(item: T, reset: impl FnOnce(&T), publish: impl FnOnce(T)) {
+    reset(&item);
+    publish(item);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_list_is_not_reused_until_its_background_reset_finishes() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    let idle = Arc::new(Mutex::new(Vec::new()));
+    let (started, waiting) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let pool = idle.clone();
+    let worker = std::thread::spawn(move || {
+        reset_before_reuse(42, |_| {
+            started.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }, |list| pool.lock().unwrap().push(list));
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(idle.lock().unwrap().pop().is_none(), "resetting list became reusable");
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(idle.lock().unwrap().pop(), Some(42));
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -815,6 +845,8 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    #[cfg(not(windows))]
+    let _ = this;
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
@@ -925,6 +957,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
+#[cfg(windows)]
 const UAV_BARRIER: Barrier = Barrier {
     kind: 2,
     flags: 0,
@@ -935,6 +968,8 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(not(windows))]
+    let _ = (this, count, barriers);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1454,6 +1489,13 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
+        // The host does not take the render target use of this texture's
+        // format: its host copy was made without that use
+        // (`resource::taken_flags`), and a view of it would be refused
+        // (`resource::host_use_allowed`): neither is made, nor the clear.
+        if !crate::resource::host_use_allowed(texture, false) {
+            return;
+        }
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -1920,6 +1962,9 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    #[cfg(not(windows))]
+    let _ = (this, counter);
+    #[cfg(windows)]
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -1939,6 +1984,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
+    #[cfg(windows)]
     if ran {
         return;
     }
@@ -1959,6 +2005,7 @@ extern "system" fn execute_indirect(
 }
 
 /// Indirect executions dropped since the last call.
+#[cfg(windows)]
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
@@ -1992,6 +2039,7 @@ pub(crate) struct ValueWait {
 
 /// The comparison code that asks nothing of the value: a wait with it is met
 /// whatever the memory holds, mapped or not.
+#[cfg(windows)]
 const ALWAYS: u32 = 8;
 
 /// Whether a wait on memory that cannot be read yet holds its queue until it
@@ -2001,6 +2049,7 @@ const ALWAYS: u32 = 8;
 /// `ValueWait::holds_for`), and it is taken as met after the bound
 /// (`VICTORY_WAIT_UNREAD_MS`) with a warning, so memory that never reads
 /// cannot hold a queue forever.
+#[cfg(windows)]
 fn unread_holds() -> bool {
     static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HOLD.get_or_init(|| std::env::var("VICTORY_WAIT_UNREAD").as_deref() != Ok("0"))
@@ -2008,6 +2057,7 @@ fn unread_holds() -> bool {
 
 /// How long a wait may stand on memory that cannot be read before it is taken
 /// as met (`VICTORY_WAIT_UNREAD_MS`, 2000 ms; `0` waits forever).
+#[cfg(windows)]
 fn unread_bound() -> std::time::Duration {
     static BOUND: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *BOUND.get_or_init(|| {
@@ -2024,6 +2074,7 @@ fn unread_bound() -> std::time::Duration {
 /// logged. The bytes are part of the key: a 32-bit wait at an address reads
 /// while a 64-bit wait there does not, and one must not restart the other's
 /// bound.
+#[cfg(windows)]
 fn unread_seen() -> &'static std::sync::Mutex<Vec<(u64, usize, std::time::Instant, bool)>> {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, usize, std::time::Instant, bool)>>> =
         std::sync::OnceLock::new();
@@ -2033,6 +2084,7 @@ fn unread_seen() -> &'static std::sync::Mutex<Vec<(u64, usize, std::time::Instan
 /// How many unread waits are tracked at once: far above the five queues the
 /// title submits (one wait per queue at most), so churn is a diagnostic, not
 /// a policy.
+#[cfg(windows)]
 const UNREAD_SEEN_MAX: usize = 64;
 
 impl ValueWait {
@@ -2060,6 +2112,7 @@ impl ValueWait {
     /// 36-49: "between its submissions ... kernel"; 47 of 110 looks at
     /// that thread in run 49 found it in this question).
     /// `VICTORY_WAIT_ASK=1` asks first, as before.
+    #[cfg(windows)]
     pub(crate) fn met(&self) -> bool {
         #[cfg(all(windows, feature = "diagnostics"))]
         let started = std::time::Instant::now();
@@ -2073,7 +2126,7 @@ impl ValueWait {
         met
     }
 
-    /// [`Self::met`] for a line that only reports the wait (the first waits of
+    /// Check the wait for a line that only reports it (the first waits of
     /// a list, a capture): it does not start the unread-wait bound, so a look
     /// taken for the log cannot age a wait the queue has not checked.
     pub(crate) fn met_peek(&self) -> bool {
@@ -2084,6 +2137,7 @@ impl ValueWait {
     /// there for the unit tests and rustdoc only): the wait counts as met.
     #[cfg(not(windows))]
     fn holds(&self, _track: bool) -> bool {
+        let _ = (self.address, self.comparison, self.reference, self.wide);
         true
     }
 
@@ -2126,11 +2180,13 @@ impl ValueWait {
     /// false) finds the entry it has but never starts one, so a diagnostic
     /// look cannot start the bound of the queue's own check
     /// ([`Self::met_peek`]).
+    #[cfg(windows)]
     fn unread_met_tracked(&self, track: bool) -> bool {
         self.unread_met_at(std::time::Instant::now(), unread_bound(), track)
     }
 
     /// `unread_met` with the time, bound and whether to start tracking given.
+    #[cfg(windows)]
     fn unread_met_at(
         &self,
         now: std::time::Instant,
@@ -2191,6 +2247,7 @@ impl ValueWait {
 
     /// The wait reads after standing on unreadable memory: the bound starts
     /// over if it is unreadable again.
+    #[cfg(windows)]
     fn unread_read(&self) {
         let bytes = if self.wide { 8 } else { 4 };
         unread_seen()
@@ -2207,6 +2264,7 @@ impl ValueWait {
 
     /// Whether the wait is met with `value` at its address (its low half
     /// for a 32-bit wait).
+    #[cfg(windows)]
     pub(crate) fn holds_for(&self, value: u64) -> bool {
         let (value, reference) = if self.wide {
             (value, self.reference)
@@ -2237,6 +2295,7 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// buffer and nothing was lit).
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
+#[cfg(windows)]
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();

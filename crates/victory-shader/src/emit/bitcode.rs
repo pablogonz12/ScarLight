@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod opt;
+#[cfg(test)]
+pub(super) mod wave_schedule;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -386,6 +388,12 @@ impl Module {
         }
     }
 
+    /// How many blocks the module has (a test of what lowering made).
+    #[cfg(test)]
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
@@ -498,6 +506,38 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Whether a loop's continuing path can reach a thread-group wait that
+    /// the iteration-limit return skips. This includes waits after a normal
+    /// loop exit and uses the emitted barrier mode to allow memory-only fences.
+    pub(super) fn waits_after_loop_abort(&self, abort: usize) -> bool {
+        let Some(&barrier) = self.func_ids.get("dx.op.barrier") else {
+            return false;
+        };
+        let mut pending: Vec<_> = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block.term {
+                Some(Term::CondBr(_, continues, stops)) if stops == abort => Some(continues),
+                _ => None,
+            })
+            .collect();
+        let mut seen = vec![false; self.blocks.len()];
+        while let Some(b) = pending.pop() {
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            let block = &self.blocks[b];
+            if block.body.iter().any(|&i| {
+                matches!(&self.insts[i as usize].op, Op::Call(f, args) if *f == barrier
+                    && self.int_value(args[1]).is_some_and(|mode| mode & 1 != 0))
+            }) {
+                return true;
+            }
+            pending.extend_from_slice(&successors(block.term));
+        }
+        false
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

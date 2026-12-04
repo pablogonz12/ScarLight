@@ -13,6 +13,265 @@ use crate::{io, ir, resource, structure};
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 #[test]
+fn a_swap_also_depends_on_its_old_destination() {
+    let words = [0x7E02_0280u32, 0x7E00_CB01, S_ENDPGM];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let swap = &p.blocks[0].insts[1];
+    assert_eq!(swap.name(), "v_swap_b32");
+    let new_v1 = swap.write(ir::Reg::V(1)).unwrap();
+    assert!(!super::lane_uniform(&p, &st, &[true], None).contains(&new_v1));
+}
+
+#[test]
+fn wave_index_shift_is_proved_without_accepting_wrapping_counts() {
+    for (shift, expected) in [(6, true), (5, false), (32, false), (64, false)] {
+        let words = [0x2C0E_0080u32 + shift, S_ENDPGM];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let inst = &p.blocks[0].insts[0];
+        let tid = inst.read(ir::Reg::V(0)).unwrap();
+        let shifted = inst.write(ir::Reg::V(7)).unwrap();
+        assert_eq!(
+            super::lane_uniform(&p, &st, &[true], Some(tid)).contains(&shifted),
+            expected
+        );
+        // No other input may be assumed to be the native thread-x value.
+        assert!(!super::lane_uniform(&p, &st, &[true], None).contains(&shifted));
+        // A partial overwrite must retain the old VGPR in inactive lanes.
+        assert!(!super::lane_uniform(&p, &st, &[false], Some(tid)).contains(&shifted));
+    }
+}
+
+#[test]
+fn wave_uniform_running_sum_is_proved_inside_a_loop() {
+    let words: [u32; 35] = [
+        0x2C0E_0086,
+        0x3410_0E82,
+        0x4A12_0E8A,
+        0xD760_0013,
+        0x0201_7F09,
+        0x7E12_0213,
+        0xD834_0000,
+        0x0000_0908,
+        0xBF8C_C07F,
+        0xBF8A_0000,
+        0x7E10_0280,
+        0xBE80_047E,
+        0x7DAA_0E80,
+        0xBF88_0011,
+        0xBE86_047E,
+        0xBE92_0380,
+        0xBE91_0380,
+        0xBF82_0002,
+        0x87FE_0614,
+        0x7E22_0508,
+        0x8F10_8212,
+        0x8112_8112,
+        0x7E10_0210,
+        0xD8D8_0000,
+        0x0800_0008,
+        0xBF8C_C07F,
+        0x4A10_1011,
+        0xBE94_047E,
+        0x7DA4_0E12,
+        0x8A86_7E06,
+        0xBF85_FFF3,
+        0xBEFE_0400,
+        0x3402_0082,
+        0xE070_1000,
+        0x8002_0801,
+    ];
+    for (shift, expected) in [(6, true), (5, false)] {
+        let mut words = words;
+        words[0] = 0x2C0E_0080 + shift;
+        let mut code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        code.extend_from_slice(&S_ENDPGM.to_le_bytes());
+        let p = ir::build(&code, true, 64).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let tid = p.inputs.iter().find(|x| x.0 == ir::Reg::V(0)).unwrap().1;
+        let first = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.name() == "v_readfirstlane_b32")
+            .unwrap();
+        let value = first.read(ir::Reg::V(8)).unwrap();
+        let all = super::all_lane_blocks(&st).expect("ordinary direct control flow");
+        let facts = super::lane_uniform(&p, &st, &all, Some(tid));
+        assert_eq!(facts.contains(&value), expected, "thread-x shift {shift}");
+        // Only the pre-EXEC predicate is uniform. Never treat EXEC as uniform data.
+        for cmp in p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.name().starts_with("v_cmpx"))
+        {
+            assert!(!facts.contains(&cmp.write(ir::Reg::S(ir::EXEC)).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn x_rows_must_not_split_the_wave_index_proof() {
+    let aligned = super::uniform::x_aligned;
+    assert!(aligned(true, [64, 2, 1]));
+    assert!(aligned(true, [96, 1, 1]));
+    assert!(!aligned(true, [96, 2, 1]));
+    assert!(!aligned(true, [96, 1, 2]));
+    assert!(!aligned(false, [64, 1, 1]));
+    assert!(!aligned(true, [0, 1, 1]));
+}
+
+#[test]
+fn early_depth_only_for_eligible_pixel_shaders() {
+    use super::super::container::SigElement;
+    let ps = |db_shader_control| StageIo::Ps {
+        inputs: vec![],
+        input_addr: 0,
+        db_shader_control,
+        patches: vec![],
+    };
+    let output = |kind| SigElement {
+        name: "output".into(),
+        index: 0,
+        kind,
+        comp: 9,
+        interp: 0,
+        row: None,
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    };
+    assert!(super::early_depth(&ps(0x1450), &[]));
+    assert!(super::early_depth(&ps(0x1010), &[output(16)]));
+    assert!(!super::early_depth(&ps(0x450), &[]));
+    for bit in [0, 1, 2, 8] {
+        assert!(!super::early_depth(&ps(0x1000 | (1 << bit)), &[]));
+    }
+    for kind in [14, 17, 18, 19, 20] {
+        assert!(!super::early_depth(&ps(0x1050), &[output(kind)]));
+    }
+    assert!(!super::early_depth(&StageIo::None, &[]));
+}
+
+/// A same-target branch that closes a loop can be cut short exactly as a
+/// plain jump can (`VICTORY_BRANCH_SAME_ARMS`), so a barrier after it
+/// must not wait for the group.
+#[test]
+fn a_same_target_branch_loop_counts_as_a_cut_short_loop() {
+    use super::cuts_short;
+    use crate::structure::LaneExit;
+    let back = |from: usize, to: usize| from > to;
+    let loop_ = |taken, not_taken| LaneExit::Branch {
+        when: crate::structure::Bool::TRUE,
+        taken,
+        not_taken,
+    };
+    // Index is the block the exit belongs to: 2 > 0 closes a loop.
+    assert!(!cuts_short(&[LaneExit::Jump(0)], &back));
+    assert!(cuts_short(&[LaneExit::End, LaneExit::End, LaneExit::Jump(0)], &back));
+    assert!(!cuts_short(&[loop_(0, 0)], &back));
+    assert!(cuts_short(&[LaneExit::End, LaneExit::End, loop_(0, 0)], &back));
+    assert!(!cuts_short(&[LaneExit::End, LaneExit::End, loop_(0, 1)], &back));
+    assert!(!cuts_short(&[LaneExit::End, LaneExit::End, loop_(2, 2)], &back));
+    assert!(!cuts_short(&[LaneExit::End], &back));
+}
+
+#[test]
+fn a_loop_limit_return_can_only_skip_fences_without_a_group_wait() {
+    const NOP: u32 = 0xBF80_0000;
+    const BARRIER: u32 = 0xBF8A_0000;
+    // Every wave exits the source loop after three iterations.
+    let words = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        BARRIER,     // before the loop
+        0xBF06_8300, // header: s_cmp_eq_u32 s0, 3
+        0xBF85_0003, // s_cbranch_scc1 -> after the loop
+        NOP,         // loop body slot
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF82_FFFB, // s_branch -> header
+        NOP,         // after the loop
+        S_ENDPGM,
+    ];
+    lowers_cs(&words, 0, false, [64, 1, 1]).expect("the initial barrier is always reached");
+
+    for slot in [4, 7] {
+        let mut words = words;
+        words[slot] = BARRIER;
+        let result = lowers_cs(&words, 0, false, [64, 1, 1]);
+        if crate::emit::group_sync() == 2 {
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::ShaderError::Unsupported {
+                        what: "a group barrier reachable after a loop-limit branch",
+                        ..
+                    })
+                ),
+                "barrier at word {slot}"
+            );
+        } else {
+            result.expect("a memory-only fence does not wait for the group");
+        }
+    }
+
+    let conditional_latch = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        BARRIER,     // header
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF06_8300, // s_cmp_eq_u32 s0, 3
+        0xBF84_FFFC, // s_cbranch_scc0 -> header
+        S_ENDPGM,
+    ];
+    lowers_cs(&conditional_latch, 0, false, [64, 1, 1])
+        .expect("the conditional latch leaves through the ordinary exit");
+}
+
+#[test]
+fn an_lds_access_in_a_capped_loop_checks_the_emitted_group_wait() {
+    // One console wave. Each lane writes its own LDS dword on each of
+    // three iterations. There is no explicit source barrier.
+    let words = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xBF06_8300, // header: s_cmp_eq_u32 s0, 3
+        0xBF85_0005, // s_cbranch_scc1 -> s_endpgm
+        0xD834_0000,
+        0x0000_0004, // ds_write_b32 v4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF82_FFF9, // s_branch -> header
+        S_ENDPGM,
+    ];
+    let lower = |lanes| {
+        let previous = super::TEST_HOST_WAVE.replace(Some(lanes));
+        let lowered = lowers_cs(&words, 1 << 15, true, [64, 1, 1]);
+        super::TEST_HOST_WAVE.set(previous);
+        lowered
+    };
+    assert_eq!(lower(64).expect("no split LDS wait").wave_size, Some(64));
+    let split = lower(32);
+    if crate::emit::group_sync() == 0 {
+        assert_eq!(
+            split.expect("split LDS uses a fence only").wave_size,
+            Some(32)
+        );
+    } else {
+        assert!(matches!(
+            split,
+            Err(crate::ShaderError::Unsupported {
+                what: "a group barrier reachable after a loop-limit branch",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
     use super::half_input_partners;
@@ -182,7 +441,7 @@ fn lowers_cs(
         io: StageIo::Cs(ComputeIo { rsrc2, threads }),
         code,
     };
-    let p = ir::build(&native.code, false, 256).unwrap();
+    let p = ir::build(&native.code, wave64, 256).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
@@ -422,6 +681,12 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 
 // Descriptor words read as numbers: kept in their own file (lower.rs is at the size limit).
 mod code_table;
+mod formats;
+mod heap_d16;
+mod singles;
+mod switches;
+mod widened_exec;
+mod wave_schedule;
 mod desc_data;
 mod mad_u16_lerp;
 mod vop3p_dot;
@@ -727,4 +992,92 @@ fn a_program_that_reads_its_group_id_gets_the_group_base() {
     TEST_GROUP_SPLIT.set(Some(false));
     assert!(!base(&lowers_cs(&words, group_id_x, false, [1, 1, 1]).expect("group id")));
     TEST_GROUP_SPLIT.set(None);
+}
+
+/// An image store of some of the channels leaves the others as they were:
+/// DXIL's typed stores write all four, so the ones the store leaves are read
+/// from the texel first (SFI0's typed-UAV-load feature bit).
+#[test]
+fn an_image_store_of_some_channels_keeps_the_others() {
+    // An image descriptor loaded from the table at s0, then image_store of
+    // channels `dmask` (data from v1, or v[4:7] for all four) at (0, 0).
+    let store = |dmask: u32| {
+        let vdata = if dmask == 0xF { 4 } else { 1 };
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E08_02F2, // v_mov_b32 v4, 1.0
+            0x7E0A_02F2, // v_mov_b32 v5, 1.0
+            0x7E0C_02F2, // v_mov_b32 v6, 1.0
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0xF020_0008 | dmask << 8,
+            0x0002_0002 | vdata << 8, // image_store v1, v[2:3], s[8:15] dim:2D
+            S_ENDPGM,
+        ];
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }];
+        let l = lower_with(&words, layout, used).unwrap();
+        let c = crate::Container::parse(&l.dxil).unwrap();
+        let sfi0 = c.part(crate::FourCC::SFI0).unwrap().data;
+        u64::from_le_bytes(sfi0.try_into().unwrap())
+    };
+    // DXIL's typed stores write all four channels: the ones the store
+    // leaves are read from the texel first (a typed UAV load).
+    for dmask in [0x1, 0x3, 0x4, 0x7] {
+        let features = store(dmask);
+        assert_ne!(features & 0x800, 0, "dmask {dmask:#x}: SFI0 {features:#x}");
+    }
+    assert_eq!(store(0xF) & 0x800, 0);
+}
+#[test]
+fn uniform_overwrite_requires_all_lanes_and_ignores_only_preservation() {
+    let code: Vec<u8> = [0x7e02_0200u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut program = crate::ir::build(&code, false, 4).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let output = program.blocks[0].insts[0].write(crate::ir::Reg::V(1)).unwrap();
+    assert!(super::lane_uniform(&program, &structured, &[true], None).contains(&output));
+    assert!(!super::lane_uniform(&program, &structured, &[false], None).contains(&output));
+    // The same destination read, when semantic rather than preservation, blocks proof.
+    program.blocks[0].insts[0].preserved.clear();
+    assert!(!super::lane_uniform(&program, &structured, &[true], None).contains(&output));
+}
+
+#[test]
+fn mac_accumulators_are_semantic_reads_not_preservation() {
+    for (opcode, name) in [
+        (0x06, "v_mac_legacy_f32"),
+        (0x1f, "v_mac_f32"),
+        (0x2b, "v_fmac_f32"),
+        (0x36, "v_fmac_f16"),
+        (0x3c, "v_pk_fmac_f16"),
+    ] {
+        // v_mov_b32 v0, 0; MAC v2, 0, v0; s_endpgm.
+        let words = [0x7e00_0280u32, (opcode << 25) | (2 << 17) | 128, 0xbf81_0000];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&code, false, 4).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let inst = &program.blocks[0].insts[1];
+        assert_eq!(inst.name(), name);
+        assert!(inst.read(crate::ir::Reg::V(2)).is_some(), "{name}");
+        assert!(!inst.preserved.contains(&crate::ir::Reg::V(2)), "{name}");
+        let output = inst.write(crate::ir::Reg::V(2)).unwrap();
+        assert!(!super::lane_uniform(&program, &structured, &[true], None).contains(&output), "{name}");
+    }
 }
