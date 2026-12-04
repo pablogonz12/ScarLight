@@ -173,6 +173,9 @@ pub(crate) fn refused() -> bool {
 /// stays low (a floor that never clears would otherwise mean never uploaded).
 const MAX_UPLOAD_DEFERRALS: u64 = 16;
 static UPLOAD_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+// One more than the newest frame in which a staging upload was admitted.
+// Zero means that the startup epoch (frame::current() == 0) is still unused.
+static UPLOAD_FRAME: AtomicU64 = AtomicU64::new(0);
 static GROWTH_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the starvation valve is open after `deferrals` refusals in a row.
@@ -190,10 +193,40 @@ pub(crate) fn take_deferred() -> u64 {
     DEFERRED.swap(0, Ordering::Relaxed)
 }
 
-/// Whether a staging buffer of `bytes` may be made now. A texture the title
-/// keeps sampling is not speculative, so the first one of a frame is always
-/// admitted: a guard that can starve the only upload of a frame is worse than
-/// the OOM it avoids.
+/// The first required staging upload in a frame may spend the soft reserve,
+/// not memory that is unavailable. A driver refusal wins over both the frame
+/// allowance and the existing starvation valve. Do not query commit during
+/// backoff or when the host RAM size is unknown.
+fn upload_allowed(
+    frame_marker: &AtomicU64,
+    frame: u64,
+    total: u64,
+    bytes: u64,
+    deferred: u64,
+    backed_off: bool,
+    commit: impl FnOnce() -> u64,
+) -> bool {
+    if backed_off {
+        return false;
+    }
+    if total == 0 {
+        return true;
+    }
+    let commit = commit();
+    if commit < bytes {
+        return false;
+    }
+    // Count normal admissions too: a later request in this frame is not its
+    // first merely because the available commit just fell. A late observation
+    // of an older frame cannot restore its allowance.
+    let mark = frame.saturating_add(1);
+    let first = frame_marker.load(Ordering::Relaxed) < mark
+        && frame_marker.fetch_max(mark, Ordering::Relaxed) < mark;
+    first || starved(deferred) || admitted(total, commit, bytes, false)
+}
+
+/// Whether a first-use staging buffer may be made now. The frame allowance
+/// covers the soft reserve only; an actual allocation can still fail.
 pub(crate) fn admit_upload(bytes: u64) -> bool {
     if !enabled() {
         UPLOAD_DEFERRALS.store(0, Ordering::Relaxed);
@@ -201,7 +234,15 @@ pub(crate) fn admit_upload(bytes: u64) -> bool {
     }
     let total = crate::total_system_ram_bytes().unwrap_or(0);
     let deferred = UPLOAD_DEFERRALS.load(Ordering::Relaxed);
-    let admit = total == 0 || starved(deferred) || (!refused() && admitted(total, sampled_commit(), bytes, false));
+    let admit = upload_allowed(
+        &UPLOAD_FRAME,
+        crate::frame::current(),
+        total,
+        bytes,
+        deferred,
+        refused(),
+        sampled_commit,
+    );
     if admit {
         UPLOAD_DEFERRALS.store(0, Ordering::Relaxed);
     } else {
@@ -317,6 +358,38 @@ mod tests {
     const SMALL: u64 = 8 * GIB;
     const OURS: u64 = 16 * GIB;
     const BIG: u64 = 32 * GIB;
+
+    #[test]
+    fn first_upload_can_spend_the_reserve_at_startup_and_in_each_new_frame() {
+        let marker = AtomicU64::new(0);
+        let low = || upload_floor(OURS);
+        assert!(upload_allowed(&marker, 0, OURS, MIB, 0, false, low));
+        assert!(!upload_allowed(&marker, 0, OURS, MIB, 0, false, low));
+        assert!(upload_allowed(&marker, 1, OURS, MIB, 0, false, low));
+        assert!(!upload_allowed(&marker, 0, OURS, MIB, 0, false, low));
+        assert!(!upload_allowed(&marker, 1, OURS, MIB, 0, false, low));
+    }
+
+    #[test]
+    fn healthy_admission_consumes_the_frame_turn_but_not_ordinary_headroom() {
+        let marker = AtomicU64::new(0);
+        let floor = upload_floor(OURS);
+        assert!(upload_allowed(&marker, 3, OURS, MIB, 0, false, || floor + MIB));
+        assert!(upload_allowed(&marker, 3, OURS, MIB, 0, false, || floor + MIB));
+        assert!(!upload_allowed(&marker, 3, OURS, MIB, 0, false, || floor));
+        assert!(upload_allowed(&marker, 3, OURS, MIB, MAX_UPLOAD_DEFERRALS, false, || floor));
+    }
+
+    #[test]
+    fn backoff_or_insufficient_commit_does_not_spend_the_frame_turn() {
+        let marker = AtomicU64::new(0);
+        let used = MAX_UPLOAD_DEFERRALS;
+        assert!(!upload_allowed(&marker, 0, OURS, MIB, used, true, || unreachable!()));
+        assert!(!upload_allowed(&marker, 0, 0, MIB, used, true, || unreachable!()));
+        assert!(!upload_allowed(&marker, 0, OURS, 2 * MIB, used, false, || MIB));
+        assert!(upload_allowed(&marker, 0, OURS, 2 * MIB, 0, false, || 2 * MIB));
+        assert!(upload_allowed(&marker, 0, 0, MIB, 0, false, || unreachable!()));
+    }
 
     /// The floor is one sixteenth of the PC, and a small or a huge PC stays
     /// inside the bounds: 256 MiB (no PC we run on keeps less) and 1 GiB.

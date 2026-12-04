@@ -914,14 +914,40 @@ fn title_ranges(slice: &Slice, n: usize, within: usize, len: usize) -> Vec<(usiz
     physical.ranges_for(slice, n, within, len)
 }
 
+/// Identity of a cached view and the range it serves. The weak reference keeps
+/// the section allocation's identity distinct without holding its OS handle open.
+struct WindowKey {
+    section: std::sync::Weak<Section>,
+    index: usize,
+    within: usize,
+    len: usize,
+}
+
+impl WindowKey {
+    fn new(slice: &Slice, within: usize, len: usize) -> Self {
+        Self {
+            section: Arc::downgrade(&slice.section),
+            index: slice.index,
+            within,
+            len,
+        }
+    }
+
+    fn matches(&self, slice: &Slice, within: usize, len: usize) -> bool {
+        self.section.as_ptr() == Arc::as_ptr(&slice.section)
+            && self.index == slice.index
+            && self.within == within
+            && self.len == len
+    }
+}
+
 /// Views a worker keeps for its next page destination: a load sends
 /// thousands of tiny requests, and each new view costs a map, a commit and
 /// an unmap (which flushes every core's TLB, and under Wine is a wineserver
 /// request): 0.2 ms a request when measured, more than the read itself
 /// (perf-ledger.md). A few per thread, since a tile is asked for again.
 struct Cached {
-    /// (section, index of the run's first page, byte in the first page, len).
-    key: (usize, usize, usize, usize),
+    key: WindowKey,
     view: View,
 }
 
@@ -954,13 +980,10 @@ fn cache_bytes() -> usize {
 /// costs no map at all.
 pub(crate) struct PageWindow {
     view: Option<View>,
-    key: (usize, usize, usize, usize),
-    /// The cache slot the view goes back to, and whose old view it replaces.
-    slot: usize,
+    /// Slot and key to return to the cache, or None for a one-shot view.
+    return_to: Option<(usize, WindowKey)>,
     within: usize,
     len: usize,
-    /// Mapped for this window alone: unmapped when it drops.
-    own: bool,
 }
 
 impl PageWindow {
@@ -976,11 +999,9 @@ impl Drop for PageWindow {
         let Some(view) = self.view.take() else {
             return;
         };
-        let (key, slot) = (self.key, self.slot);
-        if self.own {
-            drop(view);
+        let Some((slot, key)) = self.return_to.take() else {
             return;
-        }
+        };
         CACHED.with(|cached| {
             let mut cached = cached.borrow_mut();
             if slot >= cached.len() {
@@ -1004,12 +1025,6 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         return None;
     };
     let within = offset % PAGE;
-    let key = (
-        Arc::as_ptr(&slice.section) as usize,
-        slice.index,
-        within,
-        len,
-    );
     // Before the write, as in `write_physical` (Marvisak/VIctory #2503).
     mark_written(slice, *n, within, len);
     let budget = cache_bytes();
@@ -1018,20 +1033,18 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         if cached.len() < CACHE_SLOTS {
             cached.resize_with(CACHE_SLOTS, || None);
         }
-        let slot = cached
-            .iter()
-            .position(|c| c.as_ref().is_some_and(|c| c.key == key))?;
-        let taken = cached[slot].take()?;
-        Some((slot, taken.view))
+        let slot = cached.iter().position(|c| {
+            c.as_ref()
+                .is_some_and(|c| c.key.matches(slice, within, len))
+        })?;
+        Some((slot, cached[slot].take()?))
     });
-    if let Some((slot, view)) = hit {
+    if let Some((slot, Cached { key, view })) = hit {
         return Some(PageWindow {
             view: Some(view),
-            key,
-            slot,
+            return_to: Some((slot, key)),
             within,
             len,
-            own: false,
         });
     }
     let view = View::map(slice, *n)?;
@@ -1040,11 +1053,9 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     if budget == 0 || len > budget {
         return Some(PageWindow {
             view: Some(view),
-            key,
-            slot: 0,
+            return_to: None,
             within,
             len,
-            own: true,
         });
     }
     let slot = CACHED.with(|cached| {
@@ -1064,11 +1075,9 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     });
     Some(PageWindow {
         view: Some(view),
-        key,
-        slot,
+        return_to: Some((slot, WindowKey::new(slice, within, len))),
         within,
         len,
-        own: false,
     })
 }
 
@@ -2024,6 +2033,42 @@ mod tests {
         );
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn page_window_key_matches_the_section_and_requested_bytes() {
+        let slice = Slice {
+            section: empty_section(),
+            index: 3,
+        };
+        let same = slice.clone();
+        let next = Slice {
+            section: Arc::clone(&slice.section),
+            index: 4,
+        };
+        let other = Slice {
+            section: empty_section(),
+            index: 3,
+        };
+        let key = WindowKey::new(&slice, 7, PAGE);
+        assert!(key.matches(&same, 7, PAGE));
+        assert!(!key.matches(&other, 7, PAGE));
+        assert!(!key.matches(&next, 7, PAGE));
+        assert!(!key.matches(&same, 8, PAGE));
+        assert!(!key.matches(&same, 7, PAGE - 1));
+    }
+
+    #[test]
+    fn page_window_key_does_not_hold_the_section_open() {
+        let slice = Slice {
+            section: empty_section(),
+            index: 0,
+        };
+        let key = WindowKey::new(&slice, 0, 32);
+        assert_eq!(Arc::strong_count(&slice.section), 1);
+        assert_eq!(Arc::weak_count(&slice.section), 1);
+        drop(slice);
+        assert!(key.section.upgrade().is_none());
     }
 
     #[test]

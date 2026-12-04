@@ -233,6 +233,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
+#[cfg(any(windows, test))]
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -257,11 +258,14 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+#[cfg(any(windows, test))]
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
+    #[cfg(not(windows))]
+    let _ = i;
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::*;
@@ -304,13 +308,16 @@ pub(crate) fn target_format(format: u32) -> u32 {
 }
 
 /// The render target use of a resource (`uses_taken`).
+#[cfg(any(windows, test))]
 pub(crate) const TAKES_RENDER_TARGET: u32 = 1;
 /// The typed unordered access use of a resource (`uses_taken`).
+#[cfg(any(windows, test))]
 pub(crate) const TAKES_UNORDERED: u32 = 2;
 
 /// Whether `format` names no format itself: a typeless one, whose views
 /// name theirs, and which `CheckFeatureSupport` reports no use for. DXGI
 /// puts it first in its family.
+#[cfg(any(windows, test))]
 pub(crate) fn typeless(format: u32) -> bool {
     family(format) == format && family(format.saturating_add(1)) == format
 }
@@ -328,6 +335,7 @@ pub(crate) fn typeless(format: u32) -> bool {
 /// its views do -- so it keeps the uses its description has, whatever the
 /// report says of it; the same where the query left it unknown, as the
 /// console makes such textures.
+#[cfg(any(windows, test))]
 pub(crate) fn uses_taken(format: u32, report: Option<(bool, bool)>) -> u32 {
     let Some((render_target, unordered)) = report.filter(|_| !typeless(format)) else {
         return TAKES_RENDER_TARGET | TAKES_UNORDERED;
@@ -340,6 +348,7 @@ pub(crate) fn uses_taken(format: u32, report: Option<(bool, bool)>) -> u32 {
 /// `flags`: a use the host does not take of the format is left away
 /// (`uses_taken`), so the creation is not refused -- nor, on NVIDIA, the
 /// device removed (#2725).
+#[cfg(any(windows, test))]
 pub(crate) fn taken_flags(format: u32, flags: u32, report: Option<(bool, bool)>) -> u32 {
     const TARGET: u32 = 1;
     const UNORDERED: u32 = 4;
@@ -409,14 +418,9 @@ pub(crate) fn host_uses(format: u32) -> Option<(bool, bool)> {
     uses
 }
 
-/// No host without Windows: every use is taken, as the console makes them.
-#[cfg(not(windows))]
-pub(crate) fn host_uses(_format: u32) -> Option<(bool, bool)> {
-    None
-}
-
 /// Whether the texture keeps the uses its format takes:
 /// `VICTORY_FORMAT_USES=0` keeps every use the title asks for, as before.
+#[cfg(windows)]
 pub(crate) fn format_uses_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FORMAT_USES").is_none_or(|v| v != "0"))
@@ -442,6 +446,7 @@ pub(crate) fn stands_in(this: This) -> bool {
 /// cleared as depth, and asked for an unordered access view the host could
 /// not give. Measured to decide what such textures need (a colour twin, or
 /// to be colour textures altogether).
+#[cfg(windows)]
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -702,6 +707,7 @@ fn twin_texture(
 }
 
 /// The typeless format of a format's family (itself if it has none).
+#[cfg(any(windows, test))]
 pub(crate) fn family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [
         (1, 4),
@@ -739,6 +745,7 @@ pub(crate) fn family(format: u32) -> u32 {
 
 /// sRGB formats and their linear twins: 8-bit color, then BC1, BC2, BC3
 /// and BC7.
+#[cfg(windows)]
 pub(crate) const SRGB: [(u32, u32); 7] = [
     (29, 28),
     (91, 87),
@@ -766,6 +773,7 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
 /// The description words a view of a typeless host copy takes: the title's
 /// own format and `dimension`. `None` where the host cannot say what the
 /// host copy is typed as (and for a view of no resource).
+#[cfg(any(windows, test))]
 pub(crate) fn slot_view_words(this: This, dimension: u32) -> Option<[u32; 6]> {
     #[cfg(windows)]
     {
@@ -781,6 +789,7 @@ pub(crate) fn slot_view_words(this: This, dimension: u32) -> Option<[u32; 6]> {
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.
+#[cfg(windows)]
 pub(crate) const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 
 /// Mip levels, the full chain for 0.
@@ -940,6 +949,7 @@ pub(crate) struct PlacedFootprint {
 
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
+    #[cfg(windows)]
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
         let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
@@ -951,6 +961,7 @@ impl PlacedFootprint {
     /// with its rows pitched as the host wants them (multiples of 256
     /// bytes), then the bytes that buffer needs, the bytes of a row, the
     /// rows, and the title's own pitch.
+    #[cfg(windows)]
     pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
         let (element, block) = element(self.format)?;
         let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
@@ -2119,6 +2130,7 @@ fn host_texture(
 }
 
 /// A texture's console memory and description; `None` for buffers.
+#[cfg(windows)]
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;

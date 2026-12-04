@@ -229,9 +229,9 @@ fn a_sum_of_halves_inside_a_lane_branch_is_summed_widened() {
         0xBEFE_040C, // s_mov_b64 exec, s[12:13]
     ]);
     let native = native(&words);
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    // not every lane of the wave runs the sum
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    // The first raw lowering must reject a divergent group wait. Exercise the same
+    // predicated emission retry used by a real split-wave compute program.
+    let shader = super::f16_exchange_tests::translated(&native, 32);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");

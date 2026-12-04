@@ -23,10 +23,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `VICTORY_HEAP_FULL_EVERY` names none: a view of a released resource goes
 /// stale without a write, and a slot written before its memory had a host
 /// copy is only made then.
+#[cfg(windows)]
 const HEAP_ROUND: u64 = 128;
 
 /// The passes between the ones that look at every slot
 /// (`VICTORY_HEAP_FULL_EVERY`, 1..=4096).
+#[cfg(windows)]
 pub(crate) fn full_every() -> u64 {
     std::env::var("VICTORY_HEAP_FULL_EVERY")
         .ok()
@@ -37,6 +39,7 @@ pub(crate) fn full_every() -> u64 {
 
 /// The passes a slot first seen before its memory had a host copy is asked
 /// again for (`VICTORY_HEAP_RETRY=0` waits for the full scan instead).
+#[cfg(windows)]
 pub(crate) fn retry() -> u8 {
     std::env::var("VICTORY_HEAP_RETRY")
         .ok()
@@ -51,6 +54,7 @@ pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static WIDENED: AtomicU64 = AtomicU64::new(0);
 
 /// The counters above, and starts them over.
+#[cfg(windows)]
 pub(crate) fn take() -> [u64; 3] {
     [
         REFRESHED.swap(0, Ordering::Relaxed),
@@ -60,6 +64,7 @@ pub(crate) fn take() -> [u64; 3] {
 }
 
 pub(crate) struct Sweep {
+    #[cfg(windows)]
     passes: u64,
     /// The last frame whose lists refreshed this heap.
     frame: AtomicU64,
@@ -82,6 +87,7 @@ pub(crate) struct Sweep {
 impl Default for Sweep {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
             passes: 0,
             frame: AtomicU64::new(u64::MAX),
             #[cfg(windows)]
@@ -102,6 +108,7 @@ impl Sweep {
 
     /// The next pass number, and whether it looks at every slot (every
     /// `full_every` passes).
+    #[cfg(windows)]
     pub(crate) fn pass(&mut self, full_every: u64) -> (u64, bool) {
         let passes = self.passes;
         self.passes += 1;
