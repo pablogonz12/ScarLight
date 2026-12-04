@@ -1,20 +1,13 @@
-//! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (the BLAKE3 of our executable), so a rebuilt
-//! translator never serves an old translation. Entries go through
-//! `victory-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
-//!
-//! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! Translated shaders cached by container, translator source fingerprint, encoding format,
+//! translation settings and host inputs.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, Target, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -36,13 +29,16 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
-fn build() -> &'static [u8; 32] {
+/// Pipeline directory shared by builds with the same translation identity.
+pub(crate) fn build_name() -> Option<String> {
+    Some(blake3::Hash::from(*build()).to_hex()[..16].to_owned())
+}
+
+/// Translation identity, including source fingerprint, encoding format and settings.
+/// Host-specific inputs are included separately in each shader entry key.
+pub(crate) fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -50,41 +46,57 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                *blake3::hash(&bytes).as_bytes()
-            }
-            Err(e) => {
-                // Without it no entry can be trusted: a fresh key per run.
-                tracing::warn!(error = %e, "cannot read our executable; shader cache unused");
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                *blake3::hash(&now.as_nanos().to_le_bytes()).as_bytes()
-            }
+        // The compute programs' own limit is part of their translation too.
+        let compute = victory_shader::emit::compute_loop_limit();
+        if compute != limit {
+            tracing::warn!(
+                compute,
+                "VICTORY_SHADER_LOOP_LIMIT_CS: translated compute loops stop sooner"
+            );
         }
+        let settings = victory_shader::emit::settings_bytes();
+        build_key(env!("VICTORY_TRANSLATOR_KEY").as_bytes(), &settings)
     })
 }
 
-/// The translation of a console shader container for a host that runs
-/// `target`'s wave sizes, from the cache when there is one.
-pub(crate) fn host_shader(container: &[u8], target: Target) -> Result<HostShader, String> {
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &key(build(), target), container, translate),
-        None => translate(container),
-    }
+/// The key of one translation: the translator fingerprint and switches and the
+/// inputs the host GPU supplies ([`victory_shader::emit::device_bytes`]).
+/// Read at translation time, never cached: the device's limits are probed
+/// after the caches are opened, and a translation made on one host must
+/// never be served to a run of another (its clamp and its wave size are in
+/// the DXIL).
+fn entry_key() -> [u8; 32] {
+    hash_entry_key(build(), &victory_shader::emit::device_key_bytes())
 }
 
-/// The part of an entry's key before the container: the build, and the
-/// host's wave sizes (a translation for one host's waves is not another's).
-fn key(build: &[u8; 32], target: Target) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(build);
-    h.update(&target.key());
-    *h.finalize().as_bytes()
+fn hash_entry_key(
+    build: &[u8; 32],
+    device: &[u8; victory_shader::emit::DEVICE_KEY_BYTES_LEN],
+) -> [u8; 32] {
+    let mut bytes = [0; 32 + victory_shader::emit::DEVICE_KEY_BYTES_LEN];
+    bytes[..32].copy_from_slice(build);
+    bytes[32..].copy_from_slice(device);
+    *blake3::hash(&bytes).as_bytes()
+}
+
+/// The key for a translator fingerprint with `settings` (see [`build`]): pure, so
+/// a test can ask what a switch set would key without touching the process's
+/// environment.
+fn build_key(version: &[u8], settings: &[u8]) -> [u8; 32] {
+    let mut bytes = b"shader-cache-format-1\0".to_vec();
+    bytes.extend_from_slice(version);
+    bytes.extend_from_slice(settings);
+    *blake3::hash(&bytes).as_bytes()
+}
+
+/// The translation of a console shader container, from the cache when
+/// there is one.
+pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => cached(cache, &entry_key(), container, translate),
+        None => translate(container),
+    }
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -141,7 +153,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH1";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -216,11 +228,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs] {
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
-    word(&mut out, u32::from(s.stride_table));
+    word(&mut out, s.root_indexed_views.len() as u32);
+    for view in &s.root_indexed_views {
+        for value in [
+            u32::from(view.table_slot),
+            u32::from(view.constant_slot),
+            view.constant_dword,
+            view.byte_offset,
+            u32::from(view.shift),
+        ] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -277,7 +300,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
-    let stride_table = r.word()? != 0;
+    let root_uavs = r.list()?;
+    let n = r.word()? as usize;
+    let mut root_indexed_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        root_indexed_views.push(RootIndexedView {
+            table_slot: u8::try_from(r.word()?).ok()?,
+            constant_slot: u8::try_from(r.word()?).ok()?,
+            constant_dword: r.word()?,
+            byte_offset: r.word()?,
+            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -286,13 +320,30 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         static_samplers,
         root_cbvs,
         root_srvs,
-        stride_table,
+        root_uavs,
+        root_indexed_views,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_entry_key_keeps_the_legacy_hash() {
+        for (build, device) in [
+            ([0; 32], [0; victory_shader::emit::DEVICE_KEY_BYTES_LEN]),
+            ([0x5a; 32], [0xa5; victory_shader::emit::DEVICE_KEY_BYTES_LEN]),
+            ([0xff; 32], [0x17; victory_shader::emit::DEVICE_KEY_BYTES_LEN]),
+        ] {
+            let mut legacy = build.to_vec();
+            legacy.extend_from_slice(&device);
+            assert_eq!(
+                hash_entry_key(&build, &device),
+                *blake3::hash(&legacy).as_bytes()
+            );
+        }
+    }
 
     fn shader() -> HostShader {
         HostShader {
@@ -313,8 +364,60 @@ mod tests {
             ])],
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
-            stride_table: true,
+            root_uavs: vec![1],
+            root_indexed_views: vec![RootIndexedView {
+                table_slot: 1,
+                constant_slot: 2,
+                constant_dword: 3,
+                byte_offset: 32,
+                shift: 5,
+            }],
         }
+    }
+
+    #[test]
+    fn unchanged_fingerprint_reuses_disk_cache_and_changed_fingerprint_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = b"a console container";
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let before = build_key(b"translator fingerprint one", b"settings");
+        let rebuilt = build_key(b"translator fingerprint one", b"settings");
+        let bumped = build_key(b"translator fingerprint two", b"settings");
+        assert_eq!(before, rebuilt);
+        assert_ne!(before, bumped);
+        assert_eq!(
+            cached(
+                &Cache::open(dir.path()).unwrap(),
+                &before,
+                container,
+                translate
+            ),
+            Ok(shader())
+        );
+        assert_eq!(
+            cached(
+                &Cache::open(dir.path()).unwrap(),
+                &rebuilt,
+                container,
+                translate
+            ),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            cached(
+                &Cache::open(dir.path()).unwrap(),
+                &bumped,
+                container,
+                translate
+            ),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -350,20 +453,59 @@ mod tests {
         assert!(cached(&cache, &build, b"other", fail).is_err());
     }
 
+    /// What this fix was for. The key before it named four switches
+    /// (`VICTORY_WAVE_WIDE`, `VICTORY_WAVE_DEEP_SKIPS`, `VICTORY_WAVE_OWN_BITS`,
+    /// `VICTORY_F16_NEAREST`) and nothing else, so a run with any other one
+    /// changed was served the translation the earlier run had cached: 106 of
+    /// the 751 dumped programs translate to different DXIL with
+    /// `VICTORY_FIRST_HALF=0`, `VICTORY_F16_SUM_WIDE=0` and
+    /// `VICTORY_STRICT_JOINS=1` change or refuse one each. A key that ignores
+    /// the switch is shown here serving that stale entry; the key built from
+    /// `settings_bytes` misses it.
     #[test]
-    fn keys_tell_hosts_wave_sizes_apart() {
-        let build = [7u8; 32];
-        let nvidia = Target {
-            lanes_min: 32,
-            lanes_max: 32,
+    fn a_switch_outside_the_old_key_served_a_stale_translation() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a console container";
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
         };
-        let rdna = Target {
-            lanes_min: 32,
-            lanes_max: 64,
-        };
-        assert_eq!(key(&build, nvidia), key(&build, nvidia));
-        assert_ne!(key(&build, nvidia), key(&build, rdna));
-        assert_ne!(key(&build, nvidia), key(&[8; 32], nvidia));
+        // The old key's settings: the four switches it named, all unset, so
+        // the same bytes whatever any other switch says.
+        let old_settings = victory_shader::emit::settings_bytes_of(|name| {
+            let four = [
+                "VICTORY_WAVE_WIDE",
+                "VICTORY_WAVE_DEEP_SKIPS",
+                "VICTORY_WAVE_OWN_BITS",
+                "VICTORY_F16_NEAREST",
+            ];
+            four.contains(&name).then(|| OsString::from("0"))
+        });
+        let old = build_key(b"our executable", &old_settings);
+        assert_eq!(cached(&cache, &old, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let half = victory_shader::emit::settings_bytes_of(|name| match name {
+            "VICTORY_FIRST_HALF" => Some(OsString::from("0")),
+            _ => None,
+        });
+        assert_ne!(
+            victory_shader::emit::settings_bytes_of(|_| None),
+            half,
+            "VICTORY_FIRST_HALF=0 does not change the settings"
+        );
+        // The old key cannot tell the two runs apart: the stale entry is served.
+        assert_eq!(cached(&cache, &old, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "the old key served it");
+        // The new one does: it translates again.
+        let new = build_key(b"our executable", &half);
+        assert_ne!(old, new);
+        assert_eq!(cached(&cache, &new, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "the new key translated");
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -376,6 +518,51 @@ mod tests {
             }
         }
         files
+    }
+
+    /// Toggling any switch the translation reads must translate again: the
+    /// entry an earlier run cached with the switch unset is not served.
+    #[test]
+    fn a_switch_toggle_misses_the_cache() {
+        use std::ffi::OsString;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a console container";
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        fn keyed(switches: impl Fn(&str) -> Option<OsString>) -> [u8; 32] {
+            build_key(
+                b"our executable",
+                &victory_shader::emit::settings_bytes_of(switches),
+            )
+        }
+        let unset = keyed(|_| None);
+        assert_eq!(cached(&cache, &unset, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        // The same switches again is the entry just written.
+        assert_eq!(cached(&cache, &unset, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "a warm key is a hit");
+
+        for name in victory_shader::emit::SWITCHES {
+            for value in ["0", "1"] {
+                let toggled = keyed(|asked| match asked == *name {
+                    true => Some(OsString::from(value)),
+                    false => None,
+                });
+                assert_ne!(unset, toggled, "{name}={value} keys like unset");
+                let before = runs.load(Ordering::Relaxed);
+                assert_eq!(cached(&cache, &toggled, container, translate), Ok(shader()));
+                assert_eq!(
+                    runs.load(Ordering::Relaxed),
+                    before + 1,
+                    "{name}={value} was served a translation cached without it"
+                );
+            }
+        }
     }
 
     #[test]

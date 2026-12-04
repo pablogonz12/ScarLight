@@ -1,189 +1,113 @@
-# Scarlight
+<div align="center">
 
-Scarlight runs an Xbox Series X|S title's own x86-64 code on a PC, using the files you supply. It
-loads the title's executable, answers its console-only calls, and turns its GPU commands and
-shaders into Direct3D 12 for your graphics card. The focus is **AMD RDNA4 on Linux under
-Wine/Proton**; Windows works too. Scarlight is based on
-[VIctory](https://github.com/Marvisak/VIctory) by Marvis and its contributors (GPL-3.0, history
-kept). It adds tested fixes from VIctory's open
-pull requests and forks, each merged with its author's credit ([INTEGRATION.md](INTEGRATION.md)),
-plus its own. No game files, dumps or screenshots are in this repository.
+<img src="docs/brand/logo.svg" alt="ScarLight logo" width="420">
 
-## Status
+[![CI](https://img.shields.io/github/actions/workflow/status/pablogonz12/Scarlight/ci.yml?branch=main&style=flat-square&labelColor=14072c&label=CI&color=ff2e63)](https://github.com/pablogonz12/ScarLight/actions/workflows/ci.yml)
+[![Linux build](https://img.shields.io/github/actions/workflow/status/pablogonz12/Scarlight/linux.yml?branch=main&style=flat-square&labelColor=14072c&label=linux%20build&color=19d8ff)](https://github.com/pablogonz12/ScarLight/actions/workflows/linux.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-ff7a3d?style=flat-square&labelColor=14072c)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/pablogonz12/Scarlight?style=flat-square&labelColor=14072c&color=ffb347)](https://github.com/pablogonz12/ScarLight/stargazers)
 
-**Not playable yet.** In short:
+</div>
 
-| Works | Does not |
+# ScarLight
+
+**Experimental Xbox Series compatibility layer for Linux, built for Steam and Mesa Vulkan.**
+
+ScarLight is an independent open-source project that implements parts of the Xbox Series runtime.
+It runs as a custom Steam compatibility tool, uses an installed Proton for system calls, and
+renders through vkd3d-proton and Mesa. Current development and testing focus on native Steam
+on Linux and AMD's RADV Vulkan driver.
+
+[Releases](https://github.com/pablogonz12/ScarLight/releases) · [Install](#quick-start) ·
+[Compatibility status](#compatibility-status) · [Contribute](#contribute)
+
+> **Early development.** One title has reached its world on a Radeon RX 9070 XT. Visual artifacts
+> remain, and ScarLight does not claim support for the Xbox Series catalog.
+
+## Quick start
+
+1. Get the versioned ScarLight archive and its checksum from [GitHub Releases](https://github.com/pablogonz12/ScarLight/releases). The release notes identify the required GE-Proton version and any separately supplied dependencies.
+2. [Verify the archive](docs/RELEASES.md#2-install-a-release), then follow the [Steam setup guide](docs/steam.md#1-install) for your native Steam `compatibilitytools.d` directory. Use only inputs and dependencies you have permission to use in this environment.
+3. Restart Steam. For the title you are testing, open **Properties → Compatibility**, enable **Force the use of a specific Steam Play compatibility tool**, and select **Scarlight &lt;version&gt;**. The project is spelled ScarLight; Steam's menu uses Scarlight.
+
+Prefer a script? The [installer source](install.sh) is available to review before you run it.
+Without a pinned version, it can select a pre-release.
+
+```bash
+curl -fsSLo scarlight-install.sh https://raw.githubusercontent.com/pablogonz12/ScarLight/main/install.sh
+# Review the downloaded script first.
+bash scarlight-install.sh
+```
+
+See the [release guide](docs/RELEASES.md#2-install-a-release) for checksums and the
+[Steam log and bind-only check](docs/steam.md#4-logs) if the tool doesn't start. ScarLight
+uses the Wine in your installed Proton; it does not bundle Proton.
+
+## Compatibility status
+
+| Area | Verified so far |
 |---|---|
-| Boots to the menus | The world picture: mostly black |
-| Menus at 30 fps | World frame rate: about 0.5 fps |
-| Loads the world, with audio | Any real gameplay |
+| Hardware | Published game testing is on AMD Radeon RX 9070 XT with Mesa RADV. |
+| Startup and input | Menus, audio, and controller input worked in testing. |
+| Rendering | One title reaches its world, with visual artifacts still present. |
+| Performance | There is no verified current gameplay FPS figure. Offline shader counts and cutscene peaks do not measure sustained gameplay. |
 
-The black picture comes from shaders that Scarlight cannot translate yet, so their draws are
-skipped. The frame rate is limited by copying the title's memory. Both are being worked on
-upstream. Tested setup and measurements: [AMD-LINUX.md](AMD-LINUX.md).
+The current focus is **native Steam on Linux with Mesa RADV**. Native Windows, non-RADV
+drivers, Steam Deck, and Flatpak Steam are outside this validation scope. Check the
+[hardware notes](docs/hardware.md) and [dated progress report](docs/PROGRESS.md)
+for test conditions and known limits.
 
-<!-- state:begin -->
-## Project state
+<!-- progress:start -->
+[![Shader instruction coverage](https://pablogonz12.github.io/Scarlight/progress/shaders.svg)](https://pablogonz12.github.io/Scarlight/progress/)
 
-Last updated: 24 Nov 2026, Scarlight `fe552e4`.
+Counted from the source on every change: which GPU instructions ScarLight can read and translate.
+Live page with history: [pablogonz12.github.io/Scarlight/progress](https://pablogonz12.github.io/Scarlight/progress/).
+Progress in detail — what is measured, how, and where each number comes from: [docs/PROGRESS.md](docs/PROGRESS.md).
+<!-- progress:end -->
 
-### Milestones
+## How it works
 
-| | Milestone | Note |
-|---|---|---|
-| ✅ | Boots | Boots into the title's own menus |
-| ✅ | Menus | 30 fps, drawn and interactive |
-| ✅ | Loads world | World streams in and the title's audio plays |
-| 🟡 | World picture | Mostly black: 59 of 751 world programs still skip their draws |
-| ❌ | Playable | 0.45–0.46 fps and a black picture: no real gameplay |
+```mermaid
+flowchart LR
+    S["Steam"] --> P["ScarLight + installed Proton"]
+    P --> D["Direct3D 12 / DXIL"]
+    D --> V["vkd3d-proton"]
+    V --> R["Vulkan / Mesa RADV"]
+```
 
-### Shader translation
+Proton supplies the Wine system environment. ScarLight implements console-facing interfaces,
+interprets GPU commands, and translates RDNA2 shaders to DXIL. vkd3d-proton translates
+Direct3D 12 to Vulkan for Mesa. The [architecture notes](docs/architecture.md) describe
+the runtime, and the [roadmap](docs/ROADMAP.md) tracks ongoing work on rendering, shader
+correctness, and loading.
 
-| Programs | Translated | Total | Progress |
-|---|---|---|---|
-| Vertex + pixel | 13,146 | 14,234 | `█████████░ 92%` |
-| Compute | 2,404 | 2,582 | `█████████░ 93%` |
-| Mesh | 8,396 | 8,713 | `██████████ 96%` |
-| **All programs** | **23,946** | **26,084** | `█████████░ 92%` |
-| World set, translate → SPIR-V → RADV pipeline | 692 | 751 | `█████████░ 92%` |
+## Project scope and content
 
-*Full archive: 26,084 programs, `translate-main.txt`, 4e7e6a3 (PR #704), 24 Nov 2026. World set: the 751 programs the world actually uses, each run through translation, SPIR-V validation and a real RADV pipeline (`report-20261124-165507.tsv`, 24 Nov 2026) — every program that translates also validates and builds a pipeline, so the whole gap is translation. The 555 programs that are neither vertex/pixel, compute nor mesh are not emitted yet and count as untranslated.*
+ScarLight is a compatibility tool. It does not provide a game or access to one. Use only
+software and files you have permission to use in this environment; owning a copy does not
+by itself establish that permission. Building the project and running its source-based
+tests do not require game files.
 
-### Top remaining shader failures
+Do not upload, request, share, or link to leaked or otherwise unauthorized code, executables,
+SDK material, game data, or screenshots in public project spaces. See the [asset policy](docs/asset-policy.md)
+and [testing without game files](CONTRIBUTING.md#testing-without-game-files).
 
-| Failures | Reason |
-|---|---|
-| 716 | a descriptor's address or format read as data |
-| 298 | a lane mask read as data |
-| 195 | an address in an SGPR that is no root parameter |
-| 166 | a packed input half no element holds |
-| 88 | an SCC the emitter did not compute |
-| 73 | an address not from a root parameter |
-| 61 | an opaque lane mask |
-| 48 | a cross-lane operation outside compute |
+ScarLight is not affiliated with or endorsed by Microsoft, Valve, Rockstar Games, or
+Take-Two Interactive. Xbox, Steam, and other third-party names identify the relevant platforms
+or products; their owners retain their rights.
 
-### Performance
+## Contribute
 
-| Measurement | RX 9070 XT, Linux / Wine (24 Nov 2026) |
-|---|---|
-| Menus | 30 fps |
-| World | 0.45–0.46 fps |
-| Title-memory copies | 628–864 ms/frame |
-| Write-watch checks | 459–573 ms/frame |
+- **Report a bug.** Use the [bug report form](https://github.com/pablogonz12/ScarLight/issues/new?template=bug-report.yml).
+  Include the build or release, Linux distribution, GPU, Mesa and Proton versions, and a sanitized
+  excerpt from `scarlight.log`. Do not attach title files, assets, dumps, or private paths.
+- **Help with code or testing.** Start with [Contributing](CONTRIBUTING.md) and the [open issues](https://github.com/pablogonz12/ScarLight/issues).
+  The project especially welcomes work on Wine/Proton behavior, Mesa RADV, vkd3d-proton, and Rust shader translation.
+- **Follow development.** If the project is useful to you, star it on GitHub so you can find it again.
 
-### Tested hardware
+## Credits and license
 
-| GPU | OS / driver | Furthest stage |
-|---|---|---|
-| RX 9070 XT (RDNA4) | CachyOS, Mesa 26.3.1 RADV; GE-Proton11-14 with vkd3d-proton master | World loads and plays audio, picture mostly black; 692 of 751 world programs build a RADV pipeline |
-
-<!-- state:end -->
-
-## What you need
-
-- **Your own copy of the title.** None is included, and none will be linked or shared.
-- A GPU with Direct3D 12 and shader model 6.6 (mesh shaders for the world), on Windows 10/11 x64
-  or Linux with Wine/Proton.
-- Rust (the version is pinned in `rust-toolchain.toml`) if you build from source.
-
-## Quick start: Windows
-
-1. Install [Rust](https://rustup.rs) and the Visual Studio 2022 Build Tools with "Desktop
-   development with C++".
-2. Get the code and make your config (paths must be outside the repo):
-   ```powershell
-   git clone https://github.com/pablogonz12/Scarlight
-   cd Scarlight
-   cargo xtask install-hooks                # asset-policy check on every commit
-   copy victory.example.toml victory.toml   # then set your paths
-   ```
-3. Check the build and your paths (no game data needed for the tests):
-   ```powershell
-   cargo test --workspace
-   cargo run -p victory -- config
-   ```
-4. Build and run:
-   ```powershell
-   cargo build --release -p victory
-   target\release\victory.exe run <game dir>\<the title's exe> --execute
-   ```
-
-The title needs several GiB of free Windows commit at startup (Task Manager → Performance →
-Memory → Committed). If `crashes.log` reports Windows error 1455, close other apps or raise the
-paging file size.
-
-## Quick start: Linux (Wine / GE-Proton)
-
-1. Install Rust, then build a Windows binary from Linux:
-   ```bash
-   rustup target add x86_64-pc-windows-msvc
-   cargo install cargo-xwin                   # once
-   cargo xwin build --release -p victory --target x86_64-pc-windows-msvc
-   ```
-   Add `--features diagnostics` for per-frame copy and watch statistics.
-2. Install a GE-Proton build (tested: GE-Proton11-14) and run its `wine` binary directly, not the
-   Proton script.
-3. Put **vkd3d-proton master**'s `d3d12.dll` and `d3d12core.dll` next to `victory.exe` (the build
-   output folder). Stock vkd3d-proton 3.1 crashes at world entry.
-4. Set the environment and run:
-   ```bash
-   export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b"
-   export VKD3D_CONFIG=ignore_shared_fence
-   export VICTORY_NO_WATCHDOG=1
-   export VICTORY_GAME_DIR="$HOME/victory-data/game"
-   /path/to/GE-Proton11-14/files/bin/wine \
-     target/x86_64-pc-windows-msvc/release/victory.exe \
-     run "$VICTORY_GAME_DIR/<the title's exe>" --execute
-   ```
-
-Free memory matters: anything that pins GPU memory (a local LLM server, say) pushes the world into
-swap. More platform notes: [AMD-LINUX.md](AMD-LINUX.md).
-
-## Controls
-
-A gamepad works if one is connected. Otherwise the keyboard acts as a pad while the title's window
-has focus:
-
-| Keys | Pad |
-|---|---|
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Esc, Tab | Menu, View |
-| Arrows | D-pad |
-| W A S D | left stick |
-| I J K L | right stick |
-| Q / E | shoulders |
-| Z / C | triggers |
-| F / H | stick clicks |
-
-## Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| Crash at world entry | Your `d3d12.dll`/`d3d12core.dll` are stock vkd3d-proton 3.1; use master's or GE-Proton11-14's instead |
-| Out of memory, or the world crawls | Close apps that pin GPU memory; on Windows also check committed memory (error 1455) |
-| World is black | Known, not fixed yet: shaders that do not translate have their draws skipped |
-| The title waits for the GPU, then quits or restarts | `VICTORY_NO_WATCHDOG=1`; on 32-lane hosts (NVIDIA) also try `VICTORY_SKIP_WAVE64=mesh,compute` |
-| `victory` says no paths, or exits at once | Run `victory config`: a path is unset, wrong, or inside the repo; set `VICTORY_GAME_DIR` |
-
-Logs: `VICTORY_LOG=victory_loader=trace,info`. Crashes and host GPU failures are appended to
-`crashes.log` in the data folder (default `%LOCALAPPDATA%\victory\data`). Diagnostics variables
-and commands: [AMD-LINUX.md](AMD-LINUX.md#diagnostics).
-
-## Contributing
-
-Pull requests go to `main` only. CI runs clippy and the workspace tests on Windows, and CodeRabbit
-reviews each PR. If you are merging someone's upstream fix, keep their commits and their credit:
-[INTEGRATION.md](INTEGRATION.md) lists every merged pull request with its author, so it can be
-sent upstream. Code that also helps Windows or other GPUs should go to
-[Marvisak/VIctory](https://github.com/Marvisak/VIctory) too. Internal crate, binary and
-environment-variable names stay `victory*` so upstream fixes keep merging. Never commit game files;
-the asset-policy hook checks it (`docs/asset-policy.md`).
-
-## License and credits
-
-GPL-3.0-or-later; see [LICENSE](LICENSE). Scarlight is derived from
-[VIctory](https://github.com/Marvisak/VIctory) by Marvis and its contributors, and keeps their
-commit history. Thanks to the authors listed in [INTEGRATION.md](INTEGRATION.md),
-[JMAN730/victory](https://github.com/JMAN730/victory), and everyone whose fixes made the world
-load. Architecture overview: [docs/architecture.md](docs/architecture.md).
+ScarLight is based on [VIctory](https://github.com/Marvisak/VIctory). See [Credits](CREDITS.md)
+for upstream authors, contributors, and third-party notices. ScarLight's code is licensed
+under GPL-3.0-or-later; see [LICENSE](LICENSE). See the [Steam compatibility-tool announcement](ANNOUNCEMENT.md)
+for project history.

@@ -38,6 +38,7 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
+    let _stall = victory_gpu::stall_site!("lifecycle::RegisterAppStateChangeNotification").enter(format_args!(""));
     let Some(routine) = routine else {
         return ERROR_INVALID_PARAMETER;
     };
@@ -53,6 +54,7 @@ pub extern "system" fn RegisterAppStateChangeNotification(
 }
 
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
+    let _stall = victory_gpu::stall_site!("lifecycle::UnregisterAppStateChangeNotification").enter(format_args!(""));
     routines().retain(|&(id, ..)| id != registration);
 }
 
@@ -73,6 +75,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let _stall = victory_gpu::stall_site!("lifecycle::CreateWindowExW").enter(format_args!(""));
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -99,6 +102,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let _stall = victory_gpu::stall_site!("lifecycle::CreateWindowExA").enter(format_args!(""));
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -110,7 +114,8 @@ pub extern "system" fn CreateWindowExA(
     hwnd
 }
 
-/// A console title sizes its window to its render target (the title: 3840x2160 on a Series X), which can exceed the host's screen.
+/// A console title sizes its window to its render target (
+/// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
@@ -167,6 +172,7 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let _stall = victory_gpu::stall_site!("lifecycle::window_proc").enter(format_args!(""));
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -176,7 +182,8 @@ extern "system" fn window_proc(
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
-    // nothing shows it, since the window has no menu bar; the title aborts itself about half a minute later. A console has no window
+    // nothing shows it, since the window has no menu bar;
+    // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
@@ -311,7 +318,9 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    extern "system" fn noop(_: u8, _: *mut c_void) {}
+    extern "system" fn noop(_: u8, _: *mut c_void) {
+    let _stall = victory_gpu::stall_site!("lifecycle::noop").enter(format_args!(""));
+}
 
     #[test]
     fn registrations_come_and_go() {
@@ -387,6 +396,7 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let _stall = victory_gpu::stall_site!("lifecycle::recording").enter(format_args!(""));
         if message == wm::WM_SYSCOMMAND {
             COMMANDS.with(|c| c.borrow_mut().push(wparam & 0xFFF0));
             return 0;

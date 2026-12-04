@@ -52,6 +52,8 @@ type SerializeVersioned =
 
 /// An export of the host's `d3d12.dll` in System32, looked up once.
 fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
+    #[cfg(not(windows))]
+    let _ = name;
     *cache.get_or_init(|| {
         #[cfg(windows)]
         {
@@ -212,13 +214,12 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
     /// One 32-bit constant at b0, serialized by the host, then created.
-    #[cfg(windows)]
     #[test]
     fn host_serialized_blobs_create_root_signatures() {
         use windows::Win32::Graphics::Direct3D12::{
@@ -260,7 +261,6 @@ mod tests {
     }
 
     /// The host's deserializer reads our blobs back (the upscaler's call).
-    #[cfg(windows)]
     #[test]
     fn our_blobs_deserialize_on_the_host() {
         use windows::Win32::Graphics::Direct3D12::ID3D12RootSignatureDeserializer;
@@ -298,7 +298,6 @@ mod tests {
     }
 
     /// Version 1.0 through the versioned entry point, with a console flag.
-    #[cfg(windows)]
     #[test]
     fn versioned_descriptions_serialize_on_the_host() {
         let desc = VersionedDesc {

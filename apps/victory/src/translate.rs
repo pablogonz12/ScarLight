@@ -2,6 +2,7 @@
 //! what it cannot handle yet is tallied (decision 0003).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +12,7 @@ use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
-    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
+    Container, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
 };
 use victory_shader::{io, resource};
 
@@ -21,8 +22,7 @@ use crate::shader::{MAX_FILE, Source, sources};
 struct Tally {
     containers: usize,
     duplicates: usize,
-    programs: usize,
-    translated: usize,
+    lifted: usize,
     instructions: usize,
     structured: usize,
     vector: usize,
@@ -53,22 +53,11 @@ struct Tally {
     exports: BTreeMap<&'static str, usize>,
     /// Exports still packed as f16 pairs after the export patch.
     compressed: usize,
-    /// Vertex and pixel programs every earlier stage handled, and how far
-    /// emission got with them.
-    emit_programs: usize,
-    emitted: usize,
-    validated: usize,
-    pipelines: usize,
-    /// The same for compute programs.
-    cs_programs: usize,
-    cs_emitted: usize,
-    cs_validated: usize,
-    cs_pipelines: usize,
-    /// The same for mesh programs.
-    ms_programs: usize,
-    ms_emitted: usize,
-    ms_validated: usize,
-    ms_pipelines: usize,
+    /// Counts for all discovered native programs, including stages we cannot emit.
+    vertex_pixel: Emission,
+    compute: Emission,
+    mesh: Emission,
+    other: Emission,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -76,7 +65,61 @@ struct Tally {
     lines: Vec<String>,
 }
 
+#[derive(Default)]
+struct Emission {
+    found: usize,
+    attempted: usize,
+    emitted: usize,
+    validated: usize,
+    pipelines: usize,
+}
+
+impl Emission {
+    fn merge(&mut self, other: &Self) {
+        self.found += other.found;
+        self.attempted += other.attempted;
+        self.emitted += other.emitted;
+        self.validated += other.validated;
+        self.pipelines += other.pipelines;
+    }
+
+    fn summary(&self, validate: bool, pipelines: bool) -> String {
+        let mut counts = format!(
+            "{} emitted of {} {} ({} reached emission)",
+            self.emitted,
+            self.found,
+            if self.found == 1 {
+                "program"
+            } else {
+                "programs"
+            },
+            self.attempted
+        );
+        if validate {
+            write!(counts, ", {} of {} validated", self.validated, self.found).unwrap();
+        }
+        if pipelines {
+            write!(
+                counts,
+                ", {} of {} pipelines created",
+                self.pipelines, self.found
+            )
+            .unwrap();
+        }
+        counts
+    }
+}
+
 impl Tally {
+    fn stage(&mut self, stage: HwStage) -> &mut Emission {
+        match stage {
+            HwStage::Vs | HwStage::Ps => &mut self.vertex_pixel,
+            HwStage::Cs => &mut self.compute,
+            HwStage::Ms => &mut self.mesh,
+            _ => &mut self.other,
+        }
+    }
+
     fn fail(&mut self, reason: String, example: impl FnOnce() -> String) {
         if self.list {
             let e = example();
@@ -93,8 +136,7 @@ impl Tally {
     fn merge(&mut self, other: Tally) {
         self.containers += other.containers;
         self.duplicates += other.duplicates;
-        self.programs += other.programs;
-        self.translated += other.translated;
+        self.lifted += other.lifted;
         self.instructions += other.instructions;
         self.structured += other.structured;
         self.vector += other.vector;
@@ -118,18 +160,10 @@ impl Tally {
         self.interpolated += other.interpolated;
         self.vertex_values += other.vertex_values;
         self.compressed += other.compressed;
-        self.emit_programs += other.emit_programs;
-        self.emitted += other.emitted;
-        self.validated += other.validated;
-        self.pipelines += other.pipelines;
-        self.cs_programs += other.cs_programs;
-        self.cs_emitted += other.cs_emitted;
-        self.cs_validated += other.cs_validated;
-        self.cs_pipelines += other.cs_pipelines;
-        self.ms_programs += other.ms_programs;
-        self.ms_emitted += other.ms_emitted;
-        self.ms_validated += other.ms_validated;
-        self.ms_pipelines += other.ms_pipelines;
+        self.vertex_pixel.merge(&other.vertex_pixel);
+        self.compute.merge(&other.compute);
+        self.mesh.merge(&other.mesh);
+        self.other.merge(&other.other);
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -145,8 +179,6 @@ type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
 
 /// The optional checks after emission, one set per thread.
 struct Checks {
-    /// The wave sizes to translate for.
-    target: emit::Target,
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
@@ -163,6 +195,11 @@ pub fn run(
     host_lanes: Option<(u32, u32)>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
+    // at most 32 lanes (as the runtime does on such a card).
+    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_host_max_wave(n);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -172,21 +209,14 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    let mut target = emit::Target::ANY;
-    if pipelines {
-        target = Host::new(false).map_err(anyhow::Error::msg)?.target();
-    }
     if let Some((lanes_min, lanes_max)) = host_lanes {
-        target = emit::Target {
-            lanes_min,
-            lanes_max,
-        };
+        // The fork's emitter takes one host wave size, so the widest lane
+        // count is the one to translate for.
+        victory_shader::emit::set_host_max_wave(lanes_max);
+        println!("host waves   {lanes_min}-{lanes_max} lanes");
     }
-    if target != emit::Target::ANY {
-        println!(
-            "host waves   {}-{} lanes",
-            target.lanes_min, target.lanes_max
-        );
+    if pipelines {
+        Host::new(false).map_err(anyhow::Error::msg)?;
     }
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
@@ -220,7 +250,6 @@ pub fn run(
                             ..Tally::default()
                         };
                         let mut checks = Checks {
-                            target,
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
@@ -243,25 +272,30 @@ pub fn run(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
+    let stages = [
+        ("vertex/pixel", &t.vertex_pixel),
+        ("compute", &t.compute),
+        ("mesh", &t.mesh),
+    ];
+    let mut all = Emission::default();
+    all.merge(&t.other);
+    for (_, counts) in &stages {
+        all.merge(counts);
+    }
+    println!("DXIL         {}", all.summary(validate, pipelines));
     println!(
-        "programs     {} translated of {} ({} IR instructions)",
-        t.translated, t.programs, t.instructions
+        "IR           {} lifted of {} programs ({} IR instructions)",
+        t.lifted, all.found, t.instructions
     );
     println!(
         "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
          branches {} per lane, {} uniform)",
-        t.structured,
-        t.translated,
-        t.vector,
-        t.guarded,
-        t.opaque,
-        t.lane_branches,
-        t.uniform_branches
+        t.structured, t.lifted, t.vector, t.guarded, t.opaque, t.lane_branches, t.uniform_branches
     );
     println!(
-        "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
+        "resources    {} of {} lifted programs tracked (descriptors {} loaded, {} built, {} constant; \
          {} scalar accesses; {} with a computed term)",
-        t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
+        t.tracked, t.lifted, t.loaded, t.built, t.constant, t.scalar, t.dynamic
     );
     println!(
         "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
@@ -275,18 +309,12 @@ pub fn run(
          {} vertex values; exports {:?}, {} still f16 pairs)",
         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
     );
-    println!(
-        "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
-        t.emitted, t.emit_programs, t.validated, t.pipelines
-    );
-    println!(
-        "             {} emitted of {} compute programs; {} validated, {} pipelines",
-        t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
-    );
-    println!(
-        "             {} emitted of {} mesh programs; {} validated, {} pipelines",
-        t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
-    );
+    for (name, counts) in stages {
+        println!("{name:12} {}", counts.summary(validate, pipelines));
+    }
+    if t.other.found != 0 {
+        println!("other stages {}", t.other.summary(validate, pipelines));
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -329,26 +357,88 @@ fn translate(
     let Some(bytes) = source.bytes() else {
         return t.fail("corrupt record".into(), example);
     };
+    // The hash a run's log names the shader by (`hash=` in "first bind",
+    // "shader does not translate", "host pipeline refused").
+    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // Diagnostics: `VICTORY_TRANSLATE_ONLY=<hash prefix>,...` translates
+    // those containers alone.
+    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("VICTORY_TRANSLATE_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if !only.is_empty() && !only.iter().any(|o| hash.starts_with(o.as_str())) {
+        return;
+    }
+    let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
+    let Some(dxil) = victory_shader::program_part(&container) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    if !lock(seen).insert(blake3::hash(dxil)) {
+    // `~`: the hash of the code alone; containers that differ only around
+    // it are translated once, the others listed as duplicates of it.
+    let code = blake3::hash(dxil);
+    let code8 = code.to_hex()[..8].to_owned();
+    let example = || format!("{} ~{code8}", example());
+    // `VICTORY_DUMP_MATCH=<dir>;<text>|<text>...`: the containers whose
+    // line holds one of the texts (a name, `#hash`), as the title has them.
+    if let Ok(spec) = std::env::var("VICTORY_DUMP_MATCH")
+        && let Some((dir, texts)) = spec.split_once(';')
+    {
+        let line = example();
+        if texts.split('|').any(|text| !text.is_empty() && line.contains(text)) {
+            let name: String = source
+                .label()
+                .chars()
+                .skip_while(|c| *c != ' ')
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(70)
+                .collect();
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
+        }
+    }
+    if !lock(seen).insert(code) {
         t.duplicates += 1;
+        if t.list {
+            t.lines.push(format!("{}  duplicate", example()));
+        }
         return;
     }
     let programs = match native_programs(dxil) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
+    // has them (`.cdxil`), to work on a translator gap offline
+    let dump = std::env::var_os("VICTORY_FAIL_DUMP");
+    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    translate_programs(&container, programs, &example, t, checks);
+    if let (Some(dir), Some(before)) = (dump, before) {
+        for (reason, (n, _)) in &t.failed {
+            let was = before.get(reason).copied().unwrap_or(0);
+            if *n > was && was < 3 {
+                let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
+            }
+        }
+    }
+}
+
+fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
     for p in programs {
-        t.programs += 1;
-        match ir::build(&p.patched_code(), p.wave64, p.vgprs) {
+        t.stage(p.stage).found += 1;
+        match victory_shader::spill::build(&p) {
             Ok(program) => {
-                t.translated += 1;
+                t.lifted += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
                 // Per-lane descriptors are traced on the per-lane form; its
                 // failure is listed after the resources' and I/O's.
@@ -406,10 +496,11 @@ fn translate(
                 };
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
-                    *counter(t, p.stage, 0) += 1;
-                    match emit::emit(&container, &p, &program, &s, &i, &r, checks.target) {
+                    t.stage(p.stage).attempted += 1;
+                    match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
-                            *counter(t, p.stage, 1) += 1;
+                            census_line(&label(), &p, &program, &shader);
+                            t.stage(p.stage).emitted += 1;
                             check(shader, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
@@ -429,6 +520,51 @@ fn translate(
             }
         }
     }
+}
+
+/// `VICTORY_SHADER_CENSUS=<file>`: one line per emitted program, appended:
+/// its label, the console program's instructions by encoding class (a
+/// static count of the whole program, not of one thread's path), and the
+/// host module's instructions by kind (`emit::census::KINDS`).
+fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
+    use std::io::Write;
+    use victory_shader::gfx10::Fields;
+    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(Mutex::new(file))
+    }) else {
+        return;
+    };
+    let Some(census) = emit::census::take(&shader.dxil) else {
+        return;
+    };
+    // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
+    let mut console = [0u32; 9];
+    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        console[0] += 1;
+        let k = match &inst.fields {
+            Fields::Valu(_) => 1,
+            Fields::Sop { .. } => 2,
+            Fields::Smem { .. } => 3,
+            Fields::Buffer { .. } | Fields::Flat { .. } => 4,
+            Fields::Image { .. } => 5,
+            Fields::Ds { .. } => 6,
+            Fields::Sopp { .. } => 7,
+            _ => 8,
+        };
+        console[k] += 1;
+    }
+    let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
+    for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
+        line.push_str(&format!("\t{name}={n}"));
+    }
+    for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
+        line.push_str(&format!("\t{name}={n}"));
+    }
+    line.push('\n');
+    let _ = lock(out).write_all(line.as_bytes());
 }
 
 /// Validates an emitted shader if asked to.
@@ -463,7 +599,7 @@ fn check(
         };
         match made {
             Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
+                t.stage(shader.stage).pipelines += 1;
                 if t.list {
                     t.lines.push(format!("{}  pipeline created", label()));
                 }
@@ -476,7 +612,7 @@ fn check(
     };
     match v.validate(&mut shader.dxil) {
         Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
+            t.stage(shader.stage).validated += 1;
             if t.list {
                 t.lines.push(format!("{}  validated", label()));
             }
@@ -505,41 +641,12 @@ fn check(
                     let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
-            // With what the module declares and calls: the validator's
-            // message for an operation the stage or the entry's properties
-            // do not allow names neither.
-            t.fail(
-                format!("validator: {first} [{}]", emit::last_module_summary()),
-                label,
-            );
+            // The fork's emitter keeps no module summary (main's
+            // `emit::last_module_summary` has no equivalent), so the
+            // validator's message stands alone here.
+            t.fail(format!("validator: {first}"), label);
         }
     }
-}
-
-/// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
-/// 3 pipelines.
-fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
-    let [a, b, c, d] = match stage {
-        HwStage::Cs => [
-            &mut t.cs_programs,
-            &mut t.cs_emitted,
-            &mut t.cs_validated,
-            &mut t.cs_pipelines,
-        ],
-        HwStage::Ms => [
-            &mut t.ms_programs,
-            &mut t.ms_emitted,
-            &mut t.ms_validated,
-            &mut t.ms_pipelines,
-        ],
-        _ => [
-            &mut t.emit_programs,
-            &mut t.emitted,
-            &mut t.validated,
-            &mut t.pipelines,
-        ],
-    };
-    [a, b, c, d].into_iter().nth(k).expect("0 to 3")
 }
 
 fn tally_io(r: &io::Io, t: &mut Tally) {
@@ -692,4 +799,44 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emission_coverage_includes_early_failures_and_only_requested_checks() {
+        let mut total = Tally::default();
+        let mut worker = Tally::default();
+        worker.stage(HwStage::Cs).found = 3;
+        worker.lifted = 2;
+        worker.tracked = 1;
+        worker.compute.attempted = 1;
+        worker.compute.emitted = 1;
+        worker.compute.validated = 1;
+        worker.stage(HwStage::Hs).found = 1;
+        total.merge(worker);
+
+        assert_eq!(total.other.found, 1);
+        assert_eq!(total.lifted, 2);
+        assert_eq!(total.tracked, 1);
+        let summary = "1 emitted of 3 programs (1 reached emission)";
+        assert_eq!(total.compute.summary(false, false), summary);
+        assert_eq!(
+            total.compute.summary(true, false),
+            format!("{summary}, 1 of 3 validated")
+        );
+        assert_eq!(
+            total.compute.summary(false, true),
+            format!("{summary}, 0 of 3 pipelines created")
+        );
+        let mut all = Emission::default();
+        all.merge(&total.compute);
+        all.merge(&total.other);
+        assert_eq!(
+            all.summary(true, true),
+            "1 emitted of 4 programs (1 reached emission), 1 of 4 validated, 0 of 4 pipelines created"
+        );
+    }
 }

@@ -17,14 +17,20 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
+    ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter,
+    UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -115,6 +121,8 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    // Read the switch now, not first inside a handler.
+    unwind_checks_enabled();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -147,40 +155,34 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
-        let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+        let (bytes, n) = code_at(context.Rip as usize);
+        let bytes = &bytes[..n];
+        match bytes.get(..3) {
+            Some([0x0f, 0x01, 0xfc]) => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+            Some([0x0f, 0x01, 0xfa]) => {}
+            Some([0x0f, 0x01, 0xfb]) => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
-                    // A whole write-back loop in one exception (see `clwb_loop`).
+                if let Some(pass) = clwb_loop(bytes) {
+                    // A whole write-back loop in one exception (see `clwb_loop`),
+                    // unless its last pass would leave the address space: then
+                    // only the `clwb` is skipped and the loop runs at the
+                    // CPU's own pace, so `base` never wraps.
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
-                    *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
-                    } else {
-                        base.wrapping_add(64)
-                    };
-                    let flags = cmp_flags(*base, limit);
-                    context.EFlags = context.EFlags & !CMP_FLAGS | flags;
-                    context.Rip += pass.len as u64;
-                    return true;
+                    if let Some(end) = loop_exit(*base, limit) {
+                        *base = end;
+                        let flags = cmp_flags(*base, limit);
+                        context.EFlags = context.EFlags & !CMP_FLAGS | flags;
+                        context.Rip += pass.len as u64;
+                        return true;
+                    }
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
+                if let Some(len) = clwb_len(bytes) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(bytes, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -192,14 +194,53 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     true
 }
 
+/// Up to 32 code bytes from `rip` and how many there are: those left in its
+/// page, and the next page's when that page can be read. The faulting
+/// instruction's own bytes are always there (the CPU fetched them), but
+/// reading past a short instruction at the end of a page into an unmapped
+/// one would fault inside this handler.
+///
+/// # Safety
+///
+/// `rip`'s page is readable.
+unsafe fn code_at(rip: usize) -> ([u8; 32], usize) {
+    let mut bytes = [0u8; 32];
+    let room = 0x1000 - (rip & 0xfff);
+    let n = if room < bytes.len() && readable(rip + room) {
+        bytes.len()
+    } else {
+        room.min(bytes.len())
+    };
+    // SAFETY: `n` bytes from `rip` are readable, as above.
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), n) };
+    (bytes, n)
+}
+
+/// Whether the page at `address` is committed and can be read.
+fn readable(address: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_GUARD, PAGE_NOACCESS,
+        VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && info.Protect & 0xff != PAGE_EXECUTE
+}
+
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
+/// Ice Lake lack: its length, or `None` for any other instruction, or one
+/// `code` does not hold whole.
+fn clwb_len(code: &[u8]) -> Option<usize> {
+    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
         return None;
     }
-    let modrm = code[at + 2];
+    let modrm = *code.get(at + 2)?;
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -207,7 +248,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = code[len] & 7;
+        base = *code.get(len)? & 7;
         len += 1;
     }
     len += match mode {
@@ -216,7 +257,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    Some(len)
+    (len <= code.len()).then_some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -277,6 +318,19 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     (limit != base).then_some(ClwbLoop { base, limit, len })
 }
 
+/// Where an emulated write-back loop's last pass leaves `base`: past `limit`
+/// by one line. `None` when that would leave the address space (a `base` or
+/// `limit` within a line of `u64::MAX`), so the loop is left to the CPU
+/// rather than finished with a wrapped `base`.
+fn loop_exit(base: u64, limit: u64) -> Option<u64> {
+    let passes = if base <= limit {
+        (limit - base) / 64 + 1
+    } else {
+        1
+    };
+    base.checked_add(passes.checked_mul(64)?)
+}
+
 /// The general register numbered `n` as instructions encode it.
 fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
@@ -312,10 +366,12 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
+/// the saved XMM registers; returns the instruction's length, or `None` for
+/// any other instruction, or one `code` does not hold whole.
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    // Past `code`, a byte no prefix or opcode checked here matches; a
+    // length past it is refused below, before any register changes.
+    let b = |i: usize| code.get(i).copied().unwrap_or(0);
     let prefix = b(0);
     let (rex, at) = if b(1) & 0xf0 == 0x40 {
         (b(1), 2)
@@ -339,6 +395,9 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
+    if len > code.len() {
+        return None;
+    }
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -500,6 +559,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    // Where every other thread was when the fault happened: an intermittent
+    // fault (the title's own fail-fast at +0x2215c35, say) is usually one
+    // thread deciding another has made no progress, and only the other
+    // threads' stacks say what that one was waiting for.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if to_file {
+        crate::stacks::dump_stacks();
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -521,13 +588,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// Return addresses of the faulting thread's frames, from the faulting
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
-/// thunks, leaf functions) is taken to have its return address at `rsp`.
+/// thunks, leaf functions) is taken to have its return address at `rsp`;
+/// with `VICTORY_UNWIND_CHECKS` on (the default), only at the first frame.
 fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames);
+    unwind_into(context, low, high, &mut frames, unwind_checks_enabled());
     frames
 }
 
@@ -535,10 +603,26 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
+/// Whether the stack walk checks each code address, unwind record and stack
+/// range before it reads them. Read once: [`report_crashes`] reads it before
+/// title code runs, so the exception handler and a walk of a suspended
+/// thread never take the environment's lock.
+pub(crate) fn unwind_checks_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // VICTORY_UNWIND_CHECKS=0 selects the original stack walk for A/B runs.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNWIND_CHECKS").is_none_or(|value| value != "0"))
+}
+
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+pub(crate) fn unwind_into(
+    context: CONTEXT,
+    low: usize,
+    high: usize,
+    frames: &mut Vec<u64>,
+    checks: bool,
+) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -548,19 +632,56 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
+        // With checks, code must be executable. Code outside an image (our
+        // thunks and stubs, made with `VirtualAlloc`) has no unwind data and
+        // is only taken at the first frame, by the leaf rule below.
+        let code_image = if checks {
+            let Some(region) = readable_region(context.Rip as usize) else {
+                break;
+            };
+            let in_image = region.Type == MEM_IMAGE;
+            if !executable(&region) || (!in_image && frames.len() != 1) {
+                break;
+            }
+            in_image.then_some(region.AllocationBase as usize)
+        } else {
+            None
+        };
         let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        let entry = if checks && code_image.is_none() {
+            null_mut()
+        } else {
+            // SAFETY: looks up the function table entry covering `Rip`, if any.
+            unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) }
+        };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            context.Rip = if checks {
+                let mut address = [0; 8];
+                if frames.len() != 1
+                    || readable_range(rsp, rsp + 8, None).is_none()
+                    || !read_memory(rsp, &mut address)
+                {
+                    break;
+                }
+                u64::from_le_bytes(address)
+            } else {
+                // SAFETY: `rsp` is inside this thread's stack.
+                unsafe { (rsp as *const u64).read_unaligned() }
+            };
             context.Rsp += 8;
         } else {
+            if checks
+                && (code_image != Some(image as usize)
+                    || stack_reads_end(context, image as usize, entry, low, high).is_none())
+            {
+                break;
+            }
             let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy.
+            // SAFETY: `entry` belongs to `image` and the context is our aligned copy.
+            // The checked path bounds the stack reads and checks the image ranges above.
             unsafe {
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
@@ -574,11 +695,293 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 )
             };
         }
-        if context.Rip == 0 {
+        if context.Rip == 0 || (checks && (context.Rsp <= rsp as u64 || context.Rsp >= high as u64))
+        {
             break;
         }
         frames.push(context.Rip);
     }
+}
+
+struct UnwindInfo {
+    stack_bytes: usize,
+    save_end: usize,
+    saves_xmm: bool,
+    frame: u8,
+    chained_rva: Option<usize>,
+}
+
+/// Bounds the stack accesses described by one x64 UNWIND_INFO record.
+fn parse_unwind_info(bytes: &[u8]) -> Option<UnwindInfo> {
+    let &[version_flags, prolog, count, frame] = bytes.get(..4)? else {
+        return None;
+    };
+    let flags = version_flags >> 3;
+    let chained = flags == 4;
+    let register = frame & 15;
+    if !matches!(version_flags & 7, 1 | 2)
+        || (!chained && flags > 3)
+        || (register == 0 && frame != 0)
+        || (register != 0 && !nonvolatile(register))
+    {
+        return None;
+    }
+    let count = usize::from(count);
+    let tail = 4 + count.next_multiple_of(2) * 2;
+    let chained_rva = if chained {
+        Some(u32::from_le_bytes(bytes.get(tail + 8..tail + 12)?.try_into().ok()?) as usize)
+    } else {
+        // The handler RVA, when present, follows the padded unwind codes.
+        bytes.get(..tail + usize::from(flags != 0) * 4)?;
+        None
+    };
+    let mut codes = bytes.get(4..4 + count * 2)?;
+    let mut stack_bytes: usize = 0;
+    let mut save_end = 0;
+    let mut saves_xmm = false;
+    let mut sets_frame = false;
+    let mut previous_offset = prolog;
+    // Version 2 starts with a run of epilog descriptors, not prolog offsets.
+    let mut epilogs = version_flags & 7 == 2;
+    while !codes.is_empty() {
+        let offset = codes[0];
+        let (op, info) = (codes[1] & 15, codes[1] >> 4);
+        if epilogs && op == 6 {
+            codes = &codes[2..];
+            continue;
+        }
+        epilogs = false;
+        if offset > previous_offset {
+            return None;
+        }
+        previous_offset = offset;
+        codes = &codes[2..];
+        let (extra, growth) = match op {
+            // Chained records can add saves but cannot move RSP.
+            0 if !chained && nonvolatile(info) && (info != register || sets_frame) => (0, 8),
+            1 if !chained && info == 0 => (2, unwind_operand(codes, 2)? * 8),
+            1 if !chained && info == 1 => (4, unwind_operand(codes, 4)?),
+            2 if !chained => (0, (usize::from(info) + 1) * 8),
+            3 if !chained && info == 0 && register != 0 && !sets_frame => {
+                sets_frame = true;
+                (0, 0)
+            }
+            4 | 5 | 8 | 9 => {
+                let xmm = op >= 8;
+                let valid_register = if xmm {
+                    info >= 6
+                } else {
+                    nonvolatile(info) && (info != register || sets_frame)
+                };
+                if !valid_register {
+                    return None;
+                }
+                let width = if xmm { 16 } else { 8 };
+                let extra = if op & 1 == 0 { 2 } else { 4 };
+                let mut offset = unwind_operand(codes, extra)?;
+                if extra == 2 {
+                    offset *= width;
+                }
+                if !offset.is_multiple_of(width) {
+                    return None;
+                }
+                save_end = save_end.max(offset.checked_add(width)?);
+                saves_xmm |= xmm;
+                (extra, 0)
+            }
+            // The machine frame holds the saved RIP and RSP, with an optional error code.
+            10 if !chained && info <= 1 && codes.is_empty() => (0, 40 + usize::from(info) * 8),
+            _ => return None,
+        };
+        if !growth.is_multiple_of(8) {
+            return None;
+        }
+        stack_bytes = stack_bytes.checked_add(growth)?;
+        codes = codes.get(extra..)?;
+    }
+    if !chained && sets_frame != (register != 0) {
+        return None;
+    }
+    Some(UnwindInfo {
+        stack_bytes,
+        save_end,
+        saves_xmm,
+        frame,
+        chained_rva,
+    })
+}
+
+fn unwind_operand(bytes: &[u8], width: usize) -> Option<usize> {
+    let mut value = [0; 4];
+    value[..width].copy_from_slice(bytes.get(..width)?);
+    Some(u32::from_le_bytes(value) as usize)
+}
+
+fn nonvolatile(register: u8) -> bool {
+    matches!(register, 3 | 5..=7 | 12..=15)
+}
+
+fn frame_register(context: &CONTEXT, register: u8) -> Option<usize> {
+    Some(match register {
+        3 => context.Rbx,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        15 => context.R15,
+        _ => return None,
+    } as usize)
+}
+
+fn readable_region(address: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries metadata for an address and writes only our local buffer.
+    let read = unsafe { VirtualQuery(address as *const _, &mut region, size_of_val(&region)) };
+    let readable = matches!(
+        region.Protect & 0xff,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    (read != 0 && region.State == MEM_COMMIT && region.Protect & PAGE_GUARD == 0 && readable)
+        .then_some(region)
+}
+
+fn executable(region: &MEMORY_BASIC_INFORMATION) -> bool {
+    matches!(
+        region.Protect & 0xff,
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+fn readable_range(mut start: usize, end: usize, image: Option<usize>) -> Option<()> {
+    while start < end {
+        let region = readable_region(start)?;
+        if image
+            .is_some_and(|base| region.Type != MEM_IMAGE || region.AllocationBase as usize != base)
+        {
+            return None;
+        }
+        start = (region.BaseAddress as usize).checked_add(region.RegionSize)?;
+    }
+    Some(())
+}
+
+fn read_memory(address: usize, bytes: &mut [u8]) -> bool {
+    // SAFETY: Windows copies into our slice and reports failure for unreadable memory.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            null_mut(),
+        ) != 0
+    }
+}
+
+fn read_image(image: usize, address: usize, bytes: &mut [u8]) -> Option<()> {
+    readable_range(address, address.checked_add(bytes.len())?, Some(image))?;
+    read_memory(address, bytes).then_some(())
+}
+
+fn stack_reads_end(
+    context: &CONTEXT,
+    image: usize,
+    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+    low: usize,
+    high: usize,
+) -> Option<usize> {
+    let mut function = [0; 12];
+    read_image(image, entry as usize, &mut function)?;
+    let pc = context.Rip as usize;
+    let rva = pc.checked_sub(image)?;
+    let begin = unwind_operand(&function, 4)?;
+    let end = unwind_operand(&function[4..], 4)?;
+    if !(begin..end).contains(&rva) {
+        return None;
+    }
+
+    let mut instruction = [0; 8];
+    read_image(image, pc, &mut instruction)?;
+    // Version 1 can simulate an epilogue directly from code. These prefixes can
+    // move RSP by amounts that the unwind record alone does not establish.
+    let opcode = if matches!(instruction[0], 0x40..=0x4f) {
+        instruction[1]
+    } else {
+        instruction[0]
+    };
+    if matches!(opcode, 0x58..=0x5f)
+        || (matches!(instruction[0], 0x48..=0x4f)
+            && (opcode == 0x8d && instruction[2] & 0x38 == 0x20
+                || matches!(opcode, 0x81 | 0x83) && instruction[2] == 0xc4))
+    {
+        return None;
+    }
+
+    let mut unwind_rva = unwind_operand(&function[8..], 4)?;
+    let rsp = context.Rsp as usize;
+    let mut frame = None;
+    let mut save_end = 0;
+    // A limit also stops cycles in damaged chained records.
+    for _ in 0..32 {
+        if unwind_rva == 0 || !unwind_rva.is_multiple_of(4) {
+            return None;
+        }
+        let address = image.checked_add(unwind_rva)?;
+        let mut header = [0; 4];
+        read_image(image, address, &mut header)?;
+        let flags = header[0] >> 3;
+        let size = 4
+            + usize::from(header[2]).next_multiple_of(2) * 2
+            + match flags {
+                0 => 0,
+                1..=3 => 4,
+                4 => 12,
+                _ => return None,
+            };
+        let mut bytes = [0; 4 + 256 * 2 + 12];
+        let bytes = &mut bytes[..size];
+        read_image(image, address, bytes)?;
+        let info = parse_unwind_info(bytes)?;
+        if *frame.get_or_insert(info.frame) != info.frame {
+            return None;
+        }
+        // Windows subtracts the scaled offset from the register to recover
+        // the fixed frame base. In a partial prologue it may use RSP instead.
+        let base = if info.frame == 0 {
+            rsp
+        } else {
+            let register = frame_register(context, info.frame & 15)?;
+            if !(low..high).contains(&register) {
+                return None;
+            }
+            register.checked_sub(usize::from(info.frame >> 4) * 16)?
+        };
+        if !(low..high).contains(&base)
+            || (info.saves_xmm && (!base.is_multiple_of(16) || !rsp.is_multiple_of(16)))
+        {
+            return None;
+        }
+        save_end = save_end.max(info.save_end);
+        if let Some(next) = info.chained_rva {
+            unwind_rva = next;
+            continue;
+        }
+        let span = info.stack_bytes.checked_add(8)?.max(save_end);
+        let end = rsp.max(base).checked_add(span)?;
+        if end > high {
+            return None;
+        }
+        readable_range(rsp.min(base), end, None)?;
+        return Some(end);
+    }
+    None
 }
 
 /// `module+rva`, or the bare address.
@@ -655,6 +1058,112 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    #[test]
+    fn accepts_v2_epilog_descriptors_before_prolog_codes() {
+        // Epilog length, function-end offset, padding, then an allocation.
+        let info = parse_unwind_info(&[2, 3, 4, 0, 20, 0x16, 0x80, 0x26, 0, 6, 3, 0x32]).unwrap();
+        assert_eq!(info.stack_bytes, 32);
+        // An epilog descriptor cannot appear among prolog operations.
+        assert!(parse_unwind_info(&[2, 3, 2, 0, 3, 0x32, 1, 6]).is_none());
+    }
+
+    #[test]
+    fn bounds_unwind_allocations_and_saves() {
+        // SET_FPREG rbp,16; ALLOC_SMALL 32; PUSH_NONVOL rbp.
+        let info = parse_unwind_info(&[1, 9, 3, 0x15, 9, 3, 5, 0x32, 1, 0x50, 0, 0]).unwrap();
+        assert_eq!(info.frame, 0x15);
+        assert_eq!(info.stack_bytes, 40);
+
+        // SAVE_XMM128 xmm6 at 48; ALLOC_LARGE (scaled) 64.
+        let info = parse_unwind_info(&[1, 9, 4, 0, 9, 0x68, 3, 0, 5, 1, 8, 0]).unwrap();
+        assert_eq!(info.stack_bytes, 64);
+        assert_eq!(info.save_end, 64);
+        assert!(info.saves_xmm);
+
+        // SAVE_NONVOL_FAR rbx at 256; ALLOC_LARGE (unscaled) 128.
+        let info =
+            parse_unwind_info(&[1, 9, 6, 0, 9, 0x35, 0, 1, 0, 0, 5, 0x11, 128, 0, 0, 0]).unwrap();
+        assert_eq!(info.stack_bytes, 128);
+        assert_eq!(info.save_end, 264);
+    }
+
+    #[test]
+    fn bounds_machine_frames_and_reads_chained_rva_after_padding() {
+        for (op, size) in [(0x0a, 40), (0x1a, 48)] {
+            let info = parse_unwind_info(&[1, 0, 1, 0, 0, op, 0, 0]).unwrap();
+            assert_eq!(info.stack_bytes, size);
+        }
+        // One save consumes two slots, and adding a second far save uses
+        // three more slots, so the chained function entry starts after padding.
+        let info = parse_unwind_info(&[
+            0x21, 9, 5, 0, 9, 0x34, 4, 0, 5, 0x65, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x34,
+            0x12, 0, 0,
+        ])
+        .unwrap();
+        assert_eq!(info.save_end, 48);
+        assert_eq!(info.chained_rva, Some(0x1234));
+    }
+
+    #[test]
+    fn rejects_unwind_codes_without_known_stack_bounds() {
+        for bytes in [
+            &[3, 0, 0, 0][..],               // Unsupported version.
+            &[1, 1, 1, 0, 1, 6, 0, 0],       // Unsupported opcode.
+            &[1, 1, 1, 0, 1, 0x11, 0, 0],    // Allocation operand cut short.
+            &[1, 1, 1, 0, 1, 0x34, 0, 0],    // Save operand cut short.
+            &[1, 1, 1, 0x15, 1, 0x02, 0, 0], // Missing frame setup.
+            &[0x21, 0, 0, 0, 0, 0, 0, 0],    // Chained entry cut short.
+        ] {
+            assert!(parse_unwind_info(bytes).is_none(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn stops_at_a_pc_outside_an_image() {
+        let pc = unwinds_like_the_system_walk as *const () as u64;
+        let stack = [pc, pc];
+        let low = stack.as_ptr() as usize;
+        // SAFETY: zeroed is a valid CONTEXT. Only RIP and RSP are used in this test.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = low as u64;
+        context.Rsp = low as u64;
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, low, low + size_of_val(&stack), &mut frames, true);
+        assert_eq!(frames, [low as u64]);
+    }
+
+    #[test]
+    fn takes_the_caller_of_a_first_frame_in_our_own_stub_memory() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+        // Executable memory outside any image, as our thunks and stubs are made.
+        // SAFETY: reserves and commits one fresh page; nothing runs in it.
+        let stub = unsafe {
+            VirtualAlloc(
+                null_mut(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        assert!(!stub.is_null());
+        let pc = unwinds_like_the_system_walk as *const () as u64;
+        let stack = [pc, pc];
+        let low = stack.as_ptr() as usize;
+        // SAFETY: zeroed is a valid CONTEXT. Only RIP and RSP are used in this test.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = stub as u64;
+        context.Rsp = low as u64;
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, low, low + size_of_val(&stack), &mut frames, true);
+        // SAFETY: frees the page reserved above.
+        unsafe { VirtualFree(stub, 0, MEM_RELEASE) };
+        // The caller comes from the leaf rule; the walk may stop after it,
+        // since the rest of the caller's frame is not in `stack`.
+        assert!(frames.starts_with(&[stub as u64, pc]), "{frames:x?}");
+    }
 
     #[test]
     #[inline(never)]
@@ -749,6 +1258,109 @@ mod tests {
         assert_eq!(cmp_flags(0x1000, 0x1000) & 0x40, 0x40);
     }
 
+    /// A `clwb` loop whose last pass would run past `u64::MAX`: `base` is not
+    /// moved, only the `clwb` is emulated, and the loop then runs one
+    /// instruction at a time (#2555).
+    #[test]
+    fn a_write_back_loop_at_the_top_of_the_address_space_is_left_to_the_cpu() {
+        assert_eq!(loop_exit(0x1000, 0x1000), Some(0x1040));
+        assert_eq!(loop_exit(0x1040, 0x1000), Some(0x1080));
+        // One pass or many, the end is past `u64::MAX`: no fast path.
+        assert_eq!(loop_exit(u64::MAX - 0x3f, u64::MAX), None);
+        assert_eq!(loop_exit(u64::MAX, 0), None);
+
+        // clwb [rcx]; add rcx, 0x40; cmp rcx, rax; jbe top, with `rax` at the
+        // top of the address space.
+        let code = [
+            0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3,
+        ];
+        let mut bytes = [0xcc_u8; 32];
+        bytes[..code.len()].copy_from_slice(&code);
+        assert!(clwb_loop(&bytes).is_some());
+        // SAFETY: a zeroed record and context are valid; the emulation reads
+        // only `bytes` and writes only `context` (the loop's `clwb` touches
+        // no memory).
+        unsafe {
+            let mut record: EXCEPTION_RECORD = std::mem::zeroed();
+            record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = bytes.as_ptr() as u64;
+            context.Rax = u64::MAX;
+            context.Rcx = 0x1000;
+            let mut pointers = EXCEPTION_POINTERS {
+                ExceptionRecord: &mut record,
+                ContextRecord: &mut context,
+            };
+            assert!(emulate_amd_only(&mut pointers));
+            // Past the `clwb` only, and `rcx` as it was.
+            assert_eq!(context.Rip - bytes.as_ptr() as u64, 4);
+            assert_eq!(context.Rcx, 0x1000);
+        }
+    }
+
+    /// Gives the bytes at `rip` to the emulation as an illegal instruction
+    /// there, as [`emulate_as`] does; the bytes are not copied, so what
+    /// follows them in memory is what the emulation sees.
+    fn emulate_in_place(rip: *const u8) -> Option<u64> {
+        // SAFETY: as in `emulate_as`; `rip`'s page is readable.
+        unsafe {
+            let mut record: EXCEPTION_RECORD = std::mem::zeroed();
+            record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = rip as u64;
+            let mut pointers = EXCEPTION_POINTERS {
+                ExceptionRecord: &mut record,
+                ContextRecord: &mut context,
+            };
+            let emulated = emulate_amd_only(&mut pointers);
+            emulated.then(|| context.Rip - rip as u64)
+        }
+    }
+
+    /// Instructions at the end of a page, before one that cannot be read and
+    /// before one that can (#924): `clwb` there is emulated, a short
+    /// instruction there is read no further than it reaches, and a `clwb`
+    /// running on into a readable page is emulated whole.
+    #[test]
+    fn instructions_at_a_page_end_are_read_only_as_far_as_memory_allows() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a fresh reservation of two pages, the first committed;
+        // freed at the end.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let page = VirtualAlloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let put = |at: usize, code: &[u8]| {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(at), code.len());
+                page.add(at).cast_const()
+            };
+
+            // The next page reserved only: any read of it would fault.
+            let clwb = put(0xffc, &[0x66, 0x0f, 0xae, 0x30]); // clwb [rax]
+            assert_eq!(emulate_in_place(clwb), Some(4));
+            let ud2 = put(0xffe, &[0x0f, 0x0b]);
+            assert_eq!(emulate_in_place(ud2), None);
+            let last = put(0xfff, &[0x90]);
+            assert_eq!(emulate_in_place(last), None);
+            // A clwb [rax+disp32] cut off by the page end is not one.
+            let cut = put(0xffc, &[0x66, 0x0f, 0xae, 0xb0]);
+            assert_eq!(emulate_in_place(cut), None);
+
+            // The next page readable: an instruction across the boundary is
+            // read whole.
+            let next = base.cast::<u8>().add(0x1000);
+            let next = VirtualAlloc(next.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!next.is_null());
+            next.copy_from_nonoverlapping([0, 1, 0, 0].as_ptr(), 4);
+            assert_eq!(emulate_in_place(cut), Some(8)); // clwb [rax+0x100]
+
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
     #[test]
     fn clwb_lengths() {
         let pad = |b: &[u8]| {
@@ -756,21 +1368,21 @@ mod tests {
             c[..b.len()].copy_from_slice(b);
             c
         };
-        assert_eq!(clwb_len(pad(&[0x66, 0x41, 0x0f, 0xae, 0x31])), Some(5)); // clwb [r9]
-        assert_eq!(clwb_len(pad(&[0x66, 0x0f, 0xae, 0x30])), Some(4)); // clwb [rax]
-        assert_eq!(clwb_len(pad(&[0x66, 0x0f, 0xae, 0x70, 0x40])), Some(5)); // clwb [rax+0x40]
+        assert_eq!(clwb_len(&pad(&[0x66, 0x41, 0x0f, 0xae, 0x31])), Some(5)); // clwb [r9]
+        assert_eq!(clwb_len(&pad(&[0x66, 0x0f, 0xae, 0x30])), Some(4)); // clwb [rax]
+        assert_eq!(clwb_len(&pad(&[0x66, 0x0f, 0xae, 0x70, 0x40])), Some(5)); // clwb [rax+0x40]
         assert_eq!(
-            clwb_len(pad(&[0x66, 0x0f, 0xae, 0xb0, 0, 1, 0, 0])),
+            clwb_len(&pad(&[0x66, 0x0f, 0xae, 0xb0, 0, 1, 0, 0])),
             Some(8)
         ); // [rax+disp32]
-        assert_eq!(clwb_len(pad(&[0x66, 0x0f, 0xae, 0x34, 0x24])), Some(5)); // clwb [rsp]
+        assert_eq!(clwb_len(&pad(&[0x66, 0x0f, 0xae, 0x34, 0x24])), Some(5)); // clwb [rsp]
         assert_eq!(
-            clwb_len(pad(&[0x66, 0x0f, 0xae, 0x35, 0, 0, 0, 0])),
+            clwb_len(&pad(&[0x66, 0x0f, 0xae, 0x35, 0, 0, 0, 0])),
             Some(8)
         ); // [rip+disp32]
-        assert_eq!(clwb_len(pad(&[0x66, 0x0f, 0xae, 0x38])), None); // clflushopt, /7
-        assert_eq!(clwb_len(pad(&[0x0f, 0xae, 0x30])), None); // xsaveopt, no 66
-        assert_eq!(clwb_len(pad(&[0x66, 0x0f, 0xae, 0xf0])), None); // register form
+        assert_eq!(clwb_len(&pad(&[0x66, 0x0f, 0xae, 0x38])), None); // clflushopt, /7
+        assert_eq!(clwb_len(&pad(&[0x0f, 0xae, 0x30])), None); // xsaveopt, no 66
+        assert_eq!(clwb_len(&pad(&[0x66, 0x0f, 0xae, 0xf0])), None); // register form
     }
 
     #[test]

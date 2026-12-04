@@ -119,6 +119,22 @@ struct List {
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
+    /// The parts of the recording before `host`, in order, each closed: the
+    /// list is cut at its waits for memory values ([`cut`]).
+    #[cfg(windows)]
+    earlier: Vec<Part>,
+    /// The waits recorded before the first work of `host`: the queue stands
+    /// at them before it runs `host`.
+    #[cfg(windows)]
+    gate: Vec<ValueWait>,
+}
+
+/// One part of a title list cut at its waits: the waits the queue stands
+/// at, then the host list that runs once they are met.
+#[cfg(windows)]
+struct Part {
+    waits: Vec<ValueWait>,
+    host: crate::host::HostList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -128,9 +144,45 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
+/// As [`with_state`], for a call that reads title memory when its list is
+/// prepared (a draw's vertices, a dispatch's views): a list with pending
+/// texture read-backs is cut first, so this call's reads are prepared with
+/// the read-backs' bytes in title memory.
+#[cfg(windows)]
+fn with_state_after_read_back(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    if host_list_after_read_back(this, None).is_none() {
+        return;
+    }
+    with_state(this, f);
+}
+
+/// The submission of `lists` has run: each gives its descriptor tables'
+/// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
+/// keeps them: its state goes with its last part.
+#[cfg(windows)]
+pub(crate) fn tables_done(lists: &[This]) {
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        if list.earlier.is_empty() {
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+        }
+    }
 }
 
 /// The host list behind a title list, if there is a host GPU.
@@ -141,6 +193,529 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// The host side of a submitted list, taken from it: a queue that waits
+/// for a fence runs it later, and the title may reset the list meanwhile.
+/// With it go the upload memory and the dynamic descriptor slots its
+/// commands name, kept until it has run.
+#[cfg(windows)]
+pub(crate) struct Detached {
+    host: crate::host::HostList,
+    _uploads: Vec<Vec<u8>>,
+    _state: crate::draw::State,
+}
+
+#[cfg(windows)]
+impl Detached {
+    pub(crate) fn host(&self) -> &crate::host::HostList {
+        &self.host
+    }
+}
+
+/// A host list that has run and waits to be used again, and the bytes of
+/// upload memory it keeps.
+#[cfg(windows)]
+struct Idle(crate::host::HostList, u64);
+
+// SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
+// nobody until it is taken out again.
+#[cfg(windows)]
+unsafe impl Send for Idle {}
+
+/// Host lists that have run, reset and ready to record: the host side of
+/// a list a queue held, or of a part of a list cut at a wait, is taken
+/// from the title's list at its submission, and the title's list needs
+/// another. Each was made new and thrown away after its run: a hundred a
+/// frame in gameplay, each two command allocators and two lists, and for
+/// four in ten a budget and an argument buffer (run 61: "104 host lists
+/// made 21.2 ms" a frame, and the graphics kernel's time to free them).
+#[cfg(windows)]
+static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// The most host lists kept idle, and the most upload memory they may keep
+/// between them (a list keeps scratch chunks over a reset only while lists
+/// do not share them, `VICTORY_SCRATCH_POOL=0`), scaled from CPU cores and
+/// total system RAM.
+#[cfg(windows)]
+fn idle_most(total_ram_bytes: Option<u64>, cores: usize) -> (usize, u64) {
+    const GIB: u64 = 1 << 30;
+    let lists = cores.saturating_mul(16).clamp(64, 256);
+    let bytes = match total_ram_bytes {
+        Some(ram) if ram <= 16 * GIB => 128 << 20,
+        // 32 GB Windows systems typically report ~31.7–31.9 GiB in
+        // `ullTotalPhys` after firmware/hardware reservations.
+        Some(ram) if ram >= 30 * GIB => 512 << 20,
+        _ => 256 << 20,
+    };
+    (lists, bytes)
+}
+
+#[cfg(windows)]
+fn idle_limits() -> (usize, u64) {
+    static LIMITS: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(8, usize::from);
+        idle_most(crate::total_system_ram_bytes(), cores)
+    })
+}
+
+/// Whether host lists that have run are used again (on by default;
+/// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
+#[cfg(windows)]
+fn pools() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+}
+
+/// A host list open for recording: one that has run, as a title's list is
+/// after its reset, or a new one.
+#[cfg(windows)]
+fn fresh_list() -> Option<crate::host::HostList> {
+    let idle = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = idle.0.pop();
+        if let Some(Idle(_, bytes)) = &taken {
+            idle.1 -= bytes;
+        }
+        taken
+    };
+    match idle {
+        Some(Idle(list, _)) => Some(list),
+        None => crate::host::host().and_then(|h| h.new_list().ok()),
+    }
+}
+
+/// The host sides of lists whose submission has run (submissions are
+/// waited for; `ran` names the ones it ran, by their place in `lists`):
+/// what they held is let go, as before, and the host lists are reset and
+/// kept for [`fresh_list`].
+#[cfg(windows)]
+pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    if !pools() {
+        return;
+    }
+    let (max_lists, max_bytes) = idle_limits();
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        // The descriptor slots and the upload memory its commands named.
+        drop(_state);
+        drop(_uploads);
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_lists {
+            continue;
+        }
+        // As the title's reset does: what the list kept for its commands
+        // goes, its allocators stay.
+        reset_before_reuse(host, |host| host.reset(), |host| {
+            let bytes = host.scratch_kept();
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < max_lists && idle.1 + bytes <= max_bytes {
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+            }
+        });
+    }
+}
+
+/// A list cannot enter the reusable pool until its reset has returned.
+#[cfg(windows)]
+fn reset_before_reuse<T>(item: T, reset: impl FnOnce(&T), publish: impl FnOnce(T)) {
+    reset(&item);
+    publish(item);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_list_is_not_reused_until_its_background_reset_finishes() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    let idle = Arc::new(Mutex::new(Vec::new()));
+    let (started, waiting) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let pool = idle.clone();
+    let worker = std::thread::spawn(move || {
+        reset_before_reuse(42, |_| {
+            started.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }, |list| pool.lock().unwrap().push(list));
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(idle.lock().unwrap().pop().is_none(), "resetting list became reusable");
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(idle.lock().unwrap().pop(), Some(42));
+}
+
+/// A wait for a memory value recorded into list `this`, with waits cut
+/// into lists (`crate::queue::cuts`). On the console the queue runs the
+/// list up to the wait, stands there until the value is in memory, and
+/// runs on; the list's bottom-of-pipe writes before the wait are done by
+/// then, and other queues may be waiting for exactly those. So the
+/// recording is cut here: the host list so far is closed and kept as a
+/// part of its own ([`Part`]), the title's calls record into a new host
+/// list from here on, and the wait stands before that one. A submission
+/// then gives the queue the parts in order ([`detach_parts`]).
+///
+/// A wait before any work (the first call after a reset, or a wait right
+/// after another) cuts nothing: it joins the waits before the current
+/// host list.
+/// shortcut: a bottom-of-pipe write is done when its part has run, not at
+/// its place in the part: a queue waiting for it starts later than on the
+/// console, never earlier, and nothing can wait for itself that way (a
+/// part has no wait after its first work).
+#[cfg(windows)]
+fn cut(this: This, wait: ValueWait) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.untouched() {
+        list.gate.push(wait);
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        // shortcut: without a new host list the wait stands before the part
+        // it was recorded in.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
+        list.gate.push(wait);
+        return;
+    };
+    current.close();
+    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+    }
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::replace(&mut list.gate, vec![wait]);
+        list.earlier.push(Part { waits, host: done });
+    }
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
+/// Whether list `this` recorded a wait for a memory value (with waits cut
+/// into lists).
+#[cfg(windows)]
+pub(crate) fn cut_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: one of our lists, closed and submitted: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    !list.earlier.is_empty() || !list.gate.is_empty()
+}
+
+/// Whether a list is cut at its texture read-backs ([`read_back`]), so the
+/// part after one runs in a submission of its own.
+///
+/// A read-back's texels reach title memory once the list that copied them
+/// to a host buffer of ours has run ([`crate::host::HostList::defer_read_back`]).
+/// A copy recorded after one in the same submission prepares its reads
+/// before that, so it reads the title bytes from before the read-back: a
+/// buffer the title fills from a texture and then copies within one list
+/// (`CopyTextureRegion` then `CopyBufferRegion`), or across the lists of one
+/// `ExecuteCommandLists`, came out stale. Cutting the recording there (and
+/// running the parts one after the other) makes the later part prepare its
+/// reads with the read-back's bytes in title memory.
+///
+/// On by default; `VICTORY_SPLIT_READBACKS=0` records without the cut, as
+/// before.
+#[cfg(windows)]
+fn read_back_cuts() -> bool {
+    // Only the variable is read once: the queue's own switches can be turned
+    // during a run, and a cut recorded while the queue runs no parts would be
+    // submitted as `host` alone, so those commands would never run.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_READBACKS").is_none_or(|v| v != "0"));
+    // A part of its own needs the queue to run parts ([`crate::queue::cuts`]),
+    // and a submission sent ahead of the wait ([`crate::host::late`]) writes
+    // its read-backs when it is settled, after the next submission's copies
+    // were prepared.
+    on && crate::queue::cuts() && !crate::host::late()
+}
+
+/// Closes the host list `this` records into and records into a fresh one
+/// from here on, keeping the closed one as a part that runs in a submission
+/// of its own ([`read_back_cuts`]). Whether it cut.
+#[cfg(windows)]
+fn cut_read_back(this: This) -> bool {
+    let Some(fresh) = fresh_list() else {
+        // shortcut: recorded on, the copy that reads the read-back's bytes
+        // may find the title's older ones.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("no host list to cut a list at its read back: a copy after it may read stale bytes")
+        });
+        return false;
+    };
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    current.close();
+    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a texture read back");
+    }
+    let Some(done) = list.host.replace(fresh) else {
+        return false;
+    };
+    // The waits before any work so far stand before the part that is done.
+    let waits = std::mem::take(&mut list.gate);
+    list.earlier.push(Part { waits, host: done });
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+    true
+}
+
+/// The host list `this` records into, cut onto a fresh part first when its
+/// pending read-backs write `range` (or anything, with `None`).
+#[cfg(windows)]
+fn host_list_after_read_back<'a>(
+    this: This,
+    range: Option<(usize, usize)>,
+) -> Option<&'a crate::host::HostList> {
+    let current = host_list(this)?;
+    if !read_back_cuts() {
+        return Some(current);
+    }
+    let cut = match range {
+        Some((start, len)) => current.reads_after_read_back(start, len),
+        None => current.has_read_backs(),
+    };
+    if cut && cut_read_back(this) {
+        host_list(this)
+    } else {
+        Some(current)
+    }
+}
+
+/// As [`host_list_after_read_back`] for a copy of `len` bytes at `dst` from
+/// `src` of title memory: either end in a read-back's rows cuts the list.
+#[cfg(windows)]
+fn host_list_after_buffers<'a>(
+    this: This,
+    dst: usize,
+    src: usize,
+    len: usize,
+) -> Option<&'a crate::host::HostList> {
+    let current = host_list(this)?;
+    if !read_back_cuts() {
+        return Some(current);
+    }
+    if (current.reads_after_read_back(src, len) || current.reads_after_read_back(dst, len))
+        && cut_read_back(this)
+    {
+        return host_list(this);
+    }
+    Some(current)
+}
+
+/// As [`host_list_after_read_back`] for a texture copy whose source is
+/// `src`: a buffer of title memory the list reads (an upload) or a texture
+/// the title wrote itself (an upload of title bytes) sees the read-backs.
+#[cfg(windows)]
+fn list_for_texture_copy<'a>(this: This, src: &CopyLocation) -> Option<&'a crate::host::HostList> {
+    const FOOTPRINT: u32 = 1;
+    let current = host_list(this)?;
+    if !read_back_cuts() || !current.has_read_backs() {
+        return Some(current);
+    }
+    let cut = if src.kind == FOOTPRINT {
+        src.footprint
+            .bytes()
+            .and_then(|bytes| {
+                buffer_range(src.resource, src.footprint.offset, bytes)
+                    .map(|data| (data as usize, bytes as usize))
+            })
+            .is_some_and(|(data, bytes)| current.reads_after_read_back(data, bytes))
+    } else {
+        crate::resource::host_resource(src.resource)
+            .is_some_and(crate::texture::title_written)
+    };
+    if cut && cut_read_back(this) {
+        host_list(this)
+    } else {
+        Some(current)
+    }
+}
+
+/// Whether a queue's entry (one submission) starts at a part: the part has
+/// waits of its own, or the part before it wrote title memory once it had
+/// run and so must be waited for first ([`cut_read_back`]).
+#[cfg(any(windows, test))]
+fn starts_entry(waits: bool, flush: bool) -> bool {
+    flush || waits
+}
+
+/// What a queue is given for submitted lists that were cut at their waits:
+/// the waits it stands at, the host lists it runs once they are met, and
+/// the order those run in.
+#[cfg(windows)]
+pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+
+/// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
+/// and leaves each list a new, closed host list for its next reset, as
+/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// new entry starts at every part that has waits; host lists without
+/// waits join the entry before them. The list's upload memory and draw
+/// state (its dynamic descriptor slots) go with its last part, which runs
+/// last.
+/// shortcut: a list the submission names a second time runs again only if
+/// it has one part and that part is in the entry being filled; otherwise
+/// the second naming is dropped (logged once).
+#[cfg(windows)]
+pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    // The lists taken: where its one host list is (entry, place), or none
+    // for a list of several parts.
+    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    // A part whose read-backs write title memory once it has run
+    // ([`cut_read_back`]) runs before what is prepared next: the part after
+    // it starts an entry of its own, so the queue gives it a submission of
+    // its own. Carried across the lists taken, a read-back that ends one
+    // list's last part ends its entry for the next list too.
+    let mut flush = false;
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+            match at {
+                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                _ => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
+                    });
+                }
+            }
+            continue;
+        }
+        let Some(fresh) = fresh_list() else {
+            continue;
+        };
+        // A new host list is open; the title's next call on its list is a
+        // reset, which wants it closed.
+        fresh.close();
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(host) = list.host.replace(fresh) else {
+            continue;
+        };
+        let earlier = std::mem::take(&mut list.earlier);
+        let gate = std::mem::take(&mut list.gate);
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let single = earlier.is_empty() && gate.is_empty();
+        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+            .into_iter()
+            .map(|part| {
+                (
+                    part.waits,
+                    Detached {
+                        host: part.host,
+                        _uploads: Vec::new(),
+                        _state: Default::default(),
+                    },
+                )
+            })
+            .collect();
+        pieces.push((
+            gate,
+            Detached {
+                host,
+                _uploads: uploads,
+                _state: state,
+            },
+        ));
+        let mut last = None;
+        for (waits, detached) in pieces {
+            // The switch ([`read_back_cuts`]) turns every read-back-specific
+            // submission off; a part's waits keep their own boundary.
+            let read_backs = read_back_cuts() && detached.host().has_read_backs();
+            if starts_entry(!waits.is_empty(), flush) {
+                parts.push((waits, Vec::new(), Vec::new()));
+            }
+            let entry = parts.len() - 1;
+            let (_, taken, order) = &mut parts[entry];
+            let place = taken.len();
+            order.push(place);
+            taken.push(detached);
+            last = Some((entry, place));
+            flush = read_backs;
+        }
+        seen.push((this, if single { last } else { None }));
+    }
+    // (The first entry is empty if the first list begins with a wait.)
+    parts.retain(|(_, taken, _)| !taken.is_empty());
+    parts
+}
+
+/// Takes the host sides of submitted lists (each once, however often the
+/// submission names it) and leaves each list a new, closed host list for
+/// its next reset: what was taken, and which of them run in what order.
+#[cfg(windows)]
+pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let mut taken: Vec<(This, Detached)> = Vec::new();
+    let mut order = Vec::new();
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
+            order.push(i);
+            continue;
+        }
+        let Some(fresh) = fresh_list() else {
+            continue;
+        };
+        // A new host list is open; the title's next call on its list is a
+        // reset, which wants it closed.
+        fresh.close();
+        let list = this.cast_mut().cast::<List>();
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let (host, uploads, state) = unsafe {
+            let Some(host) = (*list).host.replace(fresh) else {
+                continue;
+            };
+            let uploads =
+                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let state =
+                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            (host, uploads, state)
+        };
+        order.push(taken.len());
+        taken.push((
+            this,
+            Detached {
+                host,
+                _uploads: uploads,
+                _state: state,
+            },
+        ));
+    }
+    (taken.into_iter().map(|(_, d)| d).collect(), order)
 }
 
 pub(crate) extern "system" fn create_allocator(
@@ -162,11 +737,11 @@ pub(crate) extern "system" fn create_list(
     _nodes: u32,
     kind: u32,
     allocator: This,
-    _pipeline: This,
+    pipeline: This,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    new_list(kind, allocator, iid, out)
+    new_list(kind, allocator, pipeline, iid, out)
 }
 
 /// The console's list creation: type, flags, node mask and barrier batch
@@ -184,7 +759,7 @@ pub(crate) extern "system" fn create_list_x(
     _: This,
     desc: *const ListDesc,
     allocator: This,
-    _pipeline: This,
+    pipeline: This,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -193,10 +768,18 @@ pub(crate) extern "system" fn create_list_x(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "console command list");
-    new_list(desc.kind, allocator, iid, out)
+    new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
-fn new_list(kind: u32, allocator: This, iid: *const Iid, out: *mut This) -> HRESULT {
+/// `pipeline` is the list's initial pipeline (null: none), bound until the
+/// title sets another, as after a reset.
+fn new_list(
+    kind: u32,
+    allocator: This,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -224,8 +807,18 @@ fn new_list(kind: u32, allocator: This, iid: *const Iid, out: *mut This) -> HRES
             }
         }),
         #[cfg(windows)]
-        state: Default::default(),
+        state: {
+            let mut state = crate::draw::State::default();
+            state.set_pipeline(pipeline);
+            std::sync::Mutex::new(state)
+        },
+        #[cfg(windows)]
+        earlier: Vec::new(),
+        #[cfg(windows)]
+        gate: Vec::new(),
     });
+    #[cfg(not(windows))]
+    let _ = pipeline;
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -252,6 +845,8 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    #[cfg(not(windows))]
+    let _ = this;
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
@@ -262,10 +857,25 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // A wait recorded and never submitted goes with the recording.
+    VALUE_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // The parts of a recording that was cut and never submitted go with it
+    // (a submission takes the parts it runs).
+    #[cfg(windows)]
+    {
+        // SAFETY: the title passes one of our lists, and neither records
+        // into it nor submits it during its reset.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.earlier.clear();
+        list.gate.clear();
+    }
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();
@@ -331,7 +941,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             first: if b.first.is_null() {
                 b.first
             } else {
-                host(b.first)?
+                // A depth texture's unordered access is its colour twin's
+                // (the host gives the depth texture none): the barrier is
+                // on the texture shaders write.
+                match crate::resource::twin_resource(b.first) {
+                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    None => host(b.first)?,
+                }
             },
             ..*b
         }),
@@ -341,6 +957,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
+#[cfg(windows)]
 const UAV_BARRIER: Barrier = Barrier {
     kind: 2,
     flags: 0,
@@ -351,6 +968,8 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(not(windows))]
+    let _ = (this, count, barriers);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -367,6 +986,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -416,6 +1037,24 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+/// Whether a title texture's host copy lacks its top mip levels (the host
+/// could not give them, [`crate::resource::dropped_mips`]). A copy or a
+/// resolve names the title's subresources and sizes, so it is skipped on
+/// such a copy.
+#[cfg(windows)]
+fn mip_dropped(texture: This) -> bool {
+    let dropped = crate::resource::dropped_mips(texture);
+    if dropped > 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "a copy or resolve skipped: a host texture lost mips to memory pressure"
+            );
+        });
+    }
+    dropped > 0
+}
+
 /// Buffer to buffer: both are host memory, copied at submission.
 extern "system" fn copy_buffer_region(
     this: This,
@@ -426,9 +1065,9 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        && let Some(list) = host_list_after_buffers(this, to as usize, from as usize, len as usize)
     {
         list.defer_copy(to, from, len as usize);
     }
@@ -436,19 +1075,49 @@ extern "system" fn copy_buffer_region(
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
+/// Whether one of two resources is a target in a stand-in format and the
+/// other is not ([`crate::resource::target_format`]): their texels differ
+/// in size, so the host cannot copy between them (logged once).
+#[cfg(windows)]
+fn unlike(dst: This, src: This) -> bool {
+    let unlike = crate::resource::stands_in(dst) != crate::resource::stands_in(src);
+    if unlike {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")
+        });
+    }
+    unlike
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
-        let Some(list) = host_list(this) else {
-            return;
-        };
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
-            if crate::texture::title_written(from) {
+            if unlike(dst, src) || mip_dropped(dst) || mip_dropped(src) {
+                return;
+            }
+            // A source the title fills itself is uploaded first (upstream
+            // PR #671): a copy read whatever the host texture held, and an
+            // upload reads title bytes a read-back may have written
+            // (`cut_read_back`).
+            let title_src = crate::texture::title_written(from);
+            let Some(list) = (if title_src {
+                host_list_after_read_back(this, None)
+            } else {
+                host_list(this)
+            }) else {
+                return;
+            };
+            if title_src {
                 crate::texture::upload(list, src, from);
             }
+            // Depth textures shaders also write: what they wrote, first.
+            list.twin_use(dst, false, true);
+            list.twin_use(src, false, false);
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             crate::texture::host_written(dst);
@@ -460,7 +1129,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            list.defer_copy(to, from, a.min(b) as usize);
+            let bytes = a.min(b) as usize;
+            if let Some(list) = host_list_after_buffers(this, to as usize, from as usize, bytes) {
+                list.defer_copy(to, from, bytes);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -499,18 +1171,55 @@ extern "system" fn copy_texture_region(
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
-        let (Some(list), Some(&dst), Some(&src)) =
-            (host_list(this), unsafe { dst.as_ref() }, unsafe {
-                src.as_ref()
-            })
-        else {
+        let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+            return;
+        };
+        let Some(list) = list_for_texture_copy(this, &src) else {
             return;
         };
         let Some(to) = crate::resource::host_resource(dst.resource) else {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("texture to buffer copies not implemented"));
+            // Texture to buffer: a read back. The list copies the texels
+            // into a host buffer of ours; once it has run they go to the
+            // title's buffer (`HostList::defer_read_back`).
+            // The title reads two tiny float targets back every frame (5x1
+            // and 1x1 RGBA32F, 80 and 16 bytes: run 90), and read a buffer
+            // nobody wrote. `VICTORY_READ_BACK=0` leaves them unmade, as
+            // before.
+            if src.kind != FOOTPRINT && mip_dropped(src.resource) {
+                return;
+            }
+            static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let made = read_back(list, dst, x, y, z, src, source_box);
+            if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+                    return;
+                }
+                let source = crate::resource::host_resource(src.resource).map(|r| {
+                    // SAFETY: a live resource.
+                    let d = unsafe { r.GetDesc() };
+                    format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
+                });
+                tracing::info!(
+                    copies = n,
+                    made = ?made,
+                    source = ?source,
+                    source_kind = src.kind,
+                    destination_kind = dst.kind,
+                    destination_offset = dst.footprint.offset,
+                    destination_bytes = ?dst.footprint.bytes(),
+                    "a texture to buffer copy (a read back)"
+                );
+            }
             return;
         };
+        if unlike(dst.resource, src.resource)
+            || mip_dropped(dst.resource)
+            || (src.kind != FOOTPRINT && mip_dropped(src.resource))
+        {
+            return;
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
@@ -540,12 +1249,16 @@ extern "system" fn copy_texture_region(
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
             ensure_state(list, src.resource, COPY_SOURCE);
             from.resource = texture.as_raw().cast_const().cast();
         }
+        // A depth texture shaders also write: what they wrote, first (the
+        // source above too).
+        list.twin_use(dst.resource, false, true);
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_written(dst.resource);
         let mut to_location = dst;
@@ -592,6 +1305,73 @@ extern "system" fn copy_texture_region(
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
+/// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
+/// into `list`, or says why not.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+fn read_back(
+    list: &crate::host::HostList,
+    dst: CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: CopyLocation,
+    source_box: *const [u32; 6],
+) -> Result<(), &'static str> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
+    use windows::core::Interface;
+    const FOOTPRINT: u32 = 1;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
+        return Err("switched off");
+    }
+    if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
+        return Err("not a texture subresource into a placed footprint");
+    }
+    if (x, y, z) != (0, 0, 0) {
+        return Err("a destination corner other than the footprint's");
+    }
+    let host = crate::host::host().ok_or("no host")?;
+    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
+    // The title's buffer holds every row at its own pitch.
+    let bytes = pitch * (rows - 1) + row;
+    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    // As a texture source of any copy: what shaders wrote to a depth twin
+    // and what the title wrote itself first, then the state.
+    list.twin_use(src.resource, false, false);
+    if crate::texture::title_written(texture) {
+        crate::texture::upload(list, src.resource, texture);
+    }
+    ensure_state(list, src.resource, COPY_SOURCE);
+    let mut from = src;
+    from.resource = texture.as_raw().cast_const().cast();
+    let mut to = dst;
+    to.resource = buffer.as_raw().cast_const().cast();
+    to.footprint = footprint;
+    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| {
+        format!(
+            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
+            src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
+        )
+    });
+    // SAFETY: an open list; both locations in the host's layout (asserted
+    // in `copy_texture_region`), naming a live texture and our buffer, which
+    // the list keeps until it is reset; the box is the title's.
+    unsafe {
+        list.list
+            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+    };
+    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    // The title's buffer holds these rows once the list has run: what a
+    // later command copies from here would read before then is stale.
+    list.note_read_back(data as usize, bytes as usize);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
     this: This,
@@ -629,6 +1409,12 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
+        if unlike(dst, src) || mip_dropped(dst) || mip_dropped(src) {
+            return;
+        }
+        // Depth textures shaders also write: what they wrote, first.
+        list.twin_use(dst, false, true);
+        list.twin_use(src, false, false);
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -637,7 +1423,7 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = DXGI_FORMAT(format as i32);
+            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
@@ -703,7 +1489,14 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(texture, record.desc().as_ref());
+        // The host does not take the render target use of this texture's
+        // format: its host copy was made without that use
+        // (`resource::taken_flags`), and a view of it would be refused
+        // (`resource::host_use_allowed`): neither is made, nor the clear.
+        if !crate::resource::host_use_allowed(texture, false) {
+            return;
+        }
+        let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
@@ -750,7 +1543,13 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        // A depth texture shaders also write: what they wrote, first (the
+        // clear may be of one slice or of some rectangles).
+        list.twin_use(record.resource, false, true);
         ensure_state(list, record.resource, DEPTH_WRITE);
+        if crate::resource::depth_and_unordered(record.resource) {
+            crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -766,9 +1565,9 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && dst != 0
+    if dst != 0
         && src != 0
+        && let Some(list) = host_list_after_buffers(this, dst as usize, src as usize, len as usize)
     {
         let len = len as usize;
         list.defer(move || {
@@ -905,15 +1704,15 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth bounds, depth order and shading rate hints): any
-/// arguments, nothing returned.
+/// the pipeline; depth order and shading rate hints): any arguments,
+/// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, host_list, with_state};
+    use super::{This, with_state, with_state_after_read_back};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -935,25 +1734,24 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        if let Some(list) = host_list(this) {
-            crate::draw::viewports(list, items(viewports, count));
-        }
+        // (Through the draw state, which keeps them for the host list
+        // that continues this one after a cut: `State::replay`.)
+        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        if let Some(list) = host_list(this) {
-            crate::draw::scissors(list, items(rects, count));
-        }
+        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        if let Some(list) = host_list(this) {
+        with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
-            crate::draw::blend_factor(list, unsafe { factor.as_ref() });
-        }
+            s.set_blend_factor(list, unsafe { factor.as_ref() })
+        });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        if let Some(list) = host_list(this) {
-            crate::draw::stencil_ref(list, reference);
-        }
+        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+    }
+    pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
@@ -1050,23 +1848,22 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_after_read_back(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z));
+        with_state_after_read_back(this, |list, s| s.dispatch(list, x, y, z));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_after_read_back(this, |list, s| s.dispatch_mesh(list, x, y, z));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -1084,7 +1881,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_after_read_back(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -1095,7 +1892,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_after_read_back(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -1122,6 +1919,7 @@ mod state {
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
+    pub(super) use super::ignored_state as depth_bounds;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -1164,6 +1962,9 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    #[cfg(not(windows))]
+    let _ = (this, counter);
+    #[cfg(windows)]
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -1172,7 +1973,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_state_after_read_back(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -1183,6 +1984,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
+    #[cfg(windows)]
     if ran {
         return;
     }
@@ -1203,6 +2005,7 @@ extern "system" fn execute_indirect(
 }
 
 /// Indirect executions dropped since the last call.
+#[cfg(windows)]
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
@@ -1224,10 +2027,352 @@ pub(crate) fn take_counts() -> (u64, u64) {
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 
-/// A GPU wait for a memory value `(address, comparison, reference, ...)`.
-/// Lists run one after another and to completion, so a value another queue
-/// or the CPU has to write first cannot be waited for; nothing to do.
-extern "system" fn wait_value(_: This, _address: u64, _comparison: u32, _reference: u64) {}
+/// A GPU wait for a memory value: the list's commands after it run when
+/// the 32 or 64 bits at `address` compare as asked with `reference`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValueWait {
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    wide: bool,
+}
+
+/// The comparison code that asks nothing of the value: a wait with it is met
+/// whatever the memory holds, mapped or not.
+#[cfg(windows)]
+const ALWAYS: u32 = 8;
+
+/// Whether a wait on memory that cannot be read yet holds its queue until it
+/// reads, rather than running on at once (`VICTORY_WAIT_UNREAD=0`, as before).
+/// Memory that is not mapped is taken as not holding what is waited for
+/// unless the comparison does not look at the value (1..=7 do,
+/// `ValueWait::holds_for`), and it is taken as met after the bound
+/// (`VICTORY_WAIT_UNREAD_MS`) with a warning, so memory that never reads
+/// cannot hold a queue forever.
+#[cfg(windows)]
+fn unread_holds() -> bool {
+    static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| std::env::var("VICTORY_WAIT_UNREAD").as_deref() != Ok("0"))
+}
+
+/// How long a wait may stand on memory that cannot be read before it is taken
+/// as met (`VICTORY_WAIT_UNREAD_MS`, 2000 ms; `0` waits forever).
+#[cfg(windows)]
+fn unread_bound() -> std::time::Duration {
+    static BOUND: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let ms = std::env::var("VICTORY_WAIT_UNREAD_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+/// The unread waits seen: address, the bytes waited for there, when a look
+/// first found it unreadable, and whether the bound's warning has been
+/// logged. The bytes are part of the key: a 32-bit wait at an address reads
+/// while a 64-bit wait there does not, and one must not restart the other's
+/// bound.
+#[cfg(windows)]
+fn unread_seen() -> &'static std::sync::Mutex<Vec<(u64, usize, std::time::Instant, bool)>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, usize, std::time::Instant, bool)>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// How many unread waits are tracked at once: far above the five queues the
+/// title submits (one wait per queue at most), so churn is a diagnostic, not
+/// a policy.
+#[cfg(windows)]
+const UNREAD_SEEN_MAX: usize = 64;
+
+impl ValueWait {
+    /// Whether the memory holds what is waited for now.
+    /// shortcut: the comparison codes are taken to be the comparison
+    /// functions' (1 never .. 8 always, value against reference); one not
+    /// known counts as met.
+    ///
+    /// Memory that cannot be read yet (a page not mapped, say) is taken as
+    /// not holding, and the queue waits until it reads: running on at once
+    /// sent the work after the wait to the card before the work that writes
+    /// the value, and the wait was reported as an unknown comparison in the
+    /// frame's summary. `ALWAYS` asks nothing of the value, so it is met.
+    /// `VICTORY_WAIT_UNREAD=0` reads unreadable memory as met, as before.
+    ///
+    /// The value is read through the kernel, which reports memory that is
+    /// not there instead of faulting (as the copies of title memory are
+    /// read, `crate::host::copy_mapped`). Asking Windows first whether the
+    /// memory is committed (`VirtualQuery`) walks the page tables to the
+    /// end of the region: the title keeps these values in a 1.1 GB
+    /// allocation (0xd00000000), where one question took about 8 ms, and a
+    /// queue asks at every submission and every signal, for each queue that
+    /// stands at a wait (the title has five queues). That was
+    /// 1.0-2.2 s of every cutscene frame on the thread that submits (runs
+    /// 36-49: "between its submissions ... kernel"; 47 of 110 looks at
+    /// that thread in run 49 found it in this question).
+    /// `VICTORY_WAIT_ASK=1` asks first, as before.
+    #[cfg(windows)]
+    pub(crate) fn met(&self) -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let started = std::time::Instant::now();
+        let met = self.holds(true);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            use crate::copystat::{C, add};
+            add(C::WaitChecks, 1);
+            add(C::WaitCheckNs, started.elapsed().as_nanos() as u64);
+        }
+        met
+    }
+
+    /// Check the wait for a line that only reports it (the first waits of
+    /// a list, a capture): it does not start the unread-wait bound, so a look
+    /// taken for the log cannot age a wait the queue has not checked.
+    pub(crate) fn met_peek(&self) -> bool {
+        self.holds(false)
+    }
+
+    /// Off Windows there is no title memory to read (this crate is built
+    /// there for the unit tests and rustdoc only): the wait counts as met.
+    #[cfg(not(windows))]
+    fn holds(&self, _track: bool) -> bool {
+        let _ = (self.address, self.comparison, self.reference, self.wide);
+        true
+    }
+
+    #[cfg(windows)]
+    fn holds(&self, track: bool) -> bool {
+        let bytes = if self.wide { 8 } else { 4 };
+        if self.address == 0 {
+            return true;
+        }
+        static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Asking first is the same question the read answers: memory that is
+        // not committed is not readable, and is held as below.
+        if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
+            && !crate::texture::committed(self.address as *const u8, bytes)
+        {
+            return self.unread_met_tracked(track);
+        }
+        // The low `bytes` bytes; the rest stays zero.
+        let mut raw = [0u8; 8];
+        if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+            return self.unread_met_tracked(track);
+        }
+        if unread_holds() && (1..ALWAYS).contains(&self.comparison) {
+            self.unread_read();
+        }
+        self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    /// Whether a wait is met while its memory cannot be read: only a
+    /// comparison that does not look at the value is (`holds_for` says what
+    /// the 1..=7 codes compare), or, with `VICTORY_WAIT_UNREAD=0`, every one,
+    /// as before.
+    ///
+    /// Otherwise it is not met until it has stood on that address longer than
+    /// the bound (`VICTORY_WAIT_UNREAD_MS`, 2 s), then it is taken as met with
+    /// one warning: memory that never reads would hold its queue forever
+    /// (nothing releases a held queue on a timer, only a submission, a signal
+    /// or a present).
+    /// [`Self::unread_met`]; a look that only reports the wait (`track`
+    /// false) finds the entry it has but never starts one, so a diagnostic
+    /// look cannot start the bound of the queue's own check
+    /// ([`Self::met_peek`]).
+    #[cfg(windows)]
+    fn unread_met_tracked(&self, track: bool) -> bool {
+        self.unread_met_at(std::time::Instant::now(), unread_bound(), track)
+    }
+
+    /// `unread_met` with the time, bound and whether to start tracking given.
+    #[cfg(windows)]
+    fn unread_met_at(
+        &self,
+        now: std::time::Instant,
+        bound: std::time::Duration,
+        track: bool,
+    ) -> bool {
+        if !unread_holds() || !(1..ALWAYS).contains(&self.comparison) {
+            return true;
+        }
+        if bound.is_zero() {
+            return false;
+        }
+        let bytes = if self.wide { 8 } else { 4 };
+        let mut seen = unread_seen().lock().unwrap_or_else(|e| e.into_inner());
+        let i = match seen
+            .iter()
+            .position(|&(at, n, ..)| at == self.address && n == bytes)
+        {
+            Some(i) => i,
+            None => {
+                if !track {
+                    return false;
+                }
+                if seen.len() >= UNREAD_SEEN_MAX {
+                    // Room for one more: the newest entry goes, so the oldest
+                    // waits keep the time they have already stood on. (Taking
+                    // out every expired entry would restart a wait that is
+                    // close to its bound each time another address arrives.)
+                    let newest = seen
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, entry)| entry.2)
+                        .map(|(i, _)| i);
+                    if let Some(i) = newest {
+                        seen.swap_remove(i);
+                    }
+                }
+                seen.push((self.address, bytes, now, false));
+                return false;
+            }
+        };
+        let (_, _, first, warned) = seen[i];
+        if now.duration_since(first) < bound {
+            return false;
+        }
+        if !warned {
+            seen[i].3 = true;
+            tracing::warn!(
+                address = format_args!("{:#x}", self.address),
+                comparison = self.comparison,
+                reference = format_args!("{:#x}", self.reference),
+                ms = bound.as_millis() as u64,
+                "a wait on memory that cannot be read was taken as met at the bound (VICTORY_WAIT_UNREAD_MS)"
+            );
+        }
+        true
+    }
+
+    /// The wait reads after standing on unreadable memory: the bound starts
+    /// over if it is unreadable again.
+    #[cfg(windows)]
+    fn unread_read(&self) {
+        let bytes = if self.wide { 8 } else { 4 };
+        unread_seen()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(at, n, ..)| !(at == self.address && n == bytes));
+    }
+
+    /// Where the value waited for is: address and bytes.
+    #[cfg(windows)]
+    pub(crate) fn place(&self) -> (usize, usize) {
+        (self.address as usize, if self.wide { 8 } else { 4 })
+    }
+
+    /// Whether the wait is met with `value` at its address (its low half
+    /// for a 32-bit wait).
+    #[cfg(windows)]
+    pub(crate) fn holds_for(&self, value: u64) -> bool {
+        let (value, reference) = if self.wide {
+            (value, self.reference)
+        } else {
+            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+        };
+        match self.comparison {
+            1 => false,
+            2 => value < reference,
+            3 => value == reference,
+            4 => value <= reference,
+            5 => value > reference,
+            6 => value != reference,
+            7 => value >= reference,
+            _ => true,
+        }
+    }
+}
+
+/// The waits lists recorded since their last reset, by list.
+static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+
+/// The waits of the submitted `lists` that are not met yet (taken from
+/// them): what the console's GPU would stop at. The title orders work
+/// between its queues this way (the title: the compute queue's
+/// lighting passes wait for a value the graphics queue's depth pass writes
+/// at the bottom of the pipe; run at once, they read a cleared depth
+/// buffer and nothing was lit).
+/// shortcut: a wait holds its whole list (and submission) back, not only
+/// the commands after it.
+#[cfg(windows)]
+pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut unmet = Vec::new();
+    waits.retain(|&(list, wait)| {
+        if !lists.iter().any(|&l| l as usize == list) {
+            return true;
+        }
+        if !wait.met() {
+            unmet.push(wait);
+        }
+        false
+    });
+    unmet
+}
+
+/// The waits each of the submitted `lists` recorded (taken from them),
+/// met or not, at the list's first place in the submission.
+#[cfg(windows)]
+pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by = vec![Vec::new(); lists.len()];
+    waits.retain(|&(list, wait)| {
+        match lists.iter().position(|&l| l as usize == list) {
+            Some(i) => {
+                by[i].push(wait);
+                false
+            }
+            None => true,
+        }
+    });
+    by
+}
+
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    let wait = ValueWait {
+        address,
+        comparison,
+        reference,
+        wide,
+    };
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+        tracing::info!(
+            address = format_args!("{address:#x}"),
+            comparison,
+            reference,
+            wide,
+            met = wait.met_peek(),
+            "a list waits for a memory value"
+        );
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(host) = host_list(this) {
+        crate::capture::op(std::ptr::from_ref(host) as usize, || {
+            format!(
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                wait.met_peek()
+            )
+        });
+    }
+    // The list is cut here, and the wait stands before what follows.
+    #[cfg(windows)]
+    if crate::queue::cuts() {
+        cut(this, wait);
+        return;
+    }
+    VALUE_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((this as usize, wait));
+}
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    wait_for(this, address, comparison, reference, false);
+}
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    wait_for(this, address, comparison, reference, true);
+}
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
@@ -1235,6 +2380,14 @@ extern "system" fn wait_value(_: This, _address: u64, _comparison: u32, _referen
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if count > 0 {
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        if crate::copystat::barrier_test() & 1 != 0 {
+            return;
+        }
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -1254,6 +2407,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     defer_write(this, address, Written::Value(u64::from(value)), 4);
+    value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
@@ -1264,6 +2418,65 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         _ => Written::Value(value),
     };
     defer_write(this, address, what, 8);
+    if let Written::Value(value) = what {
+        value_written(this, address, value);
+    }
+}
+
+/// The title wrote a value at the bottom of the pipe (not a timestamp, not
+/// a query result): listed (diagnostics), and with `VICTORY_CUT_WRITES=1`
+/// the host list is cut right behind it, so that the value is stored when
+/// the card has run the list up to there, as on the console, and not when
+/// the whole list has run. Lists of other queues wait for these values
+/// (the title: the compute list that builds the depth pyramid
+/// waits for one, and the meshlet culling of the same frame reads that
+/// pyramid). Off by default: every such write then ends a host list, and
+/// each part is a submission of its own.
+fn value_written(this: This, address: u64, value: u64) {
+    #[cfg(windows)]
+    {
+        if address == 0 || this.is_null() {
+            return;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = value;
+        #[cfg(feature = "diagnostics")]
+        if let Some(host) = host_list(this) {
+            crate::capture::op(std::ptr::from_ref(host) as usize, || {
+                format!("WRITE VALUE at {address:#x} value {value:#x}")
+            });
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1"))
+            || !crate::queue::cuts()
+        {
+            return;
+        }
+        // SAFETY: the title passes one of our lists; a list is recorded by
+        // one thread at a time and is not submitted while it records.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(current) = list.host.as_ref() else {
+            return;
+        };
+        let Some(fresh) = fresh_list() else {
+            return;
+        };
+        current.close();
+        if let Some(done) = list.host.replace(fresh) {
+            // The part so far keeps its waits; nothing stands before the
+            // next one but this part itself.
+            let waits = std::mem::take(&mut list.gate);
+            list.earlier.push(Part { waits, host: done });
+        }
+        if let Some(host) = list.host.as_ref() {
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replay(host);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, address, value);
 }
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
@@ -1327,11 +2540,11 @@ const METHODS: [(usize, *const ()); 52] = [
     (52, clear_rtv as *const ()),                 // 0x1a0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
-    (68, ignored_state as *const ()),             // 0x220 depth bounds
+    (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
     (69, write32 as *const ()),                   // 0x228
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
-    (72, wait_value as *const ()),                // 0x240, 64 bits
+    (72, wait_value64 as *const ()),              // 0x240, 64 bits
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
@@ -1400,6 +2613,20 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
+/// Resolve an original slot against the table chosen when a test list was made.
+#[cfg(all(test, windows))]
+pub(crate) fn slot_offset_for_test(list: This, offset: usize) -> usize {
+    let slot = offset / 8;
+    let expected = LIST_FUNCTIONS.0[slot];
+    if object::slot::<*const ()>(list, offset) == expected {
+        offset
+    } else {
+        let offset = newer_slot(slot) * 8;
+        assert_eq!(object::slot::<*const ()>(list, offset), expected);
+        offset
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,5 +2672,263 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// A wait on memory that cannot be read yet is not met: its queue waits
+    /// for the value instead of sending the work after it to the card first
+    /// (#2604). On the old code the wait was met at once. Bounded, so a look
+    /// that never returns fails the test instead of hanging the run.
+    #[cfg(windows)]
+    #[test]
+    fn a_wait_on_memory_not_mapped_yet_is_not_met() {
+        use windows_sys::Win32::System::Memory::*;
+        // EQUAL 5 holds once the page reads.
+        let wait = |address: u64, comparison: u32| ValueWait {
+            address,
+            comparison,
+            reference: 5,
+            wide: false,
+        };
+        // SAFETY: a private page, committed, protected and freed here only.
+        let page = unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                .cast::<u32>();
+            assert!(!at.is_null());
+            at.write(5);
+            at
+        };
+        let mut old = 0;
+        // SAFETY: the page is ours and is read through the kernel, which
+        // reports an unreadable page instead of faulting.
+        assert_ne!(
+            unsafe { VirtualProtect(page.cast(), 4096, PAGE_NOACCESS, &mut old) },
+            0
+        );
+        // The look is a kernel call that does not block; the deadline only
+        // bounds a look that would not return at all.
+        let look = |w: ValueWait| {
+            let (send, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(w.met());
+            });
+            got.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a wait's look returns")
+        };
+        let equal = wait(page as u64, 3);
+        assert!(
+            !look(equal),
+            "memory that cannot be read yet does not hold: the queue waits"
+        );
+        assert!(
+            look(wait(page as u64, ALWAYS)),
+            "ALWAYS asks nothing of the value"
+        );
+        assert!(
+            look(wait(page as u64, 0)),
+            "a comparison we do not know counts as met, readable or not"
+        );
+        // SAFETY: readable again, and ours.
+        assert_ne!(
+            unsafe { VirtualProtect(page.cast(), 4096, PAGE_READWRITE, &mut old) },
+            0
+        );
+        assert!(look(equal), "met once the value reads");
+        // SAFETY: ours, freed once.
+        assert_eq!(unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) }, 1);
+    }
+
+    /// A wait on memory that never reads is taken as met at the bound, with
+    /// one warning: nothing else releases a held queue (only a submission, a
+    /// signal or a present does), so without it the queue would stand there.
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_wait_is_met_at_the_bound() {
+        let wait = ValueWait {
+            address: 0x7FF0_0000_0000,
+            comparison: 3,
+            reference: 5,
+            wide: false,
+        };
+        let bound = std::time::Duration::from_millis(2000);
+        let first = std::time::Instant::now();
+        assert!(!wait.unread_met_at(first, bound, true), "held at the first look");
+        assert!(
+            !wait.unread_met_at(first + std::time::Duration::from_millis(1999), bound, true),
+            "still held below the bound"
+        );
+        assert!(
+            wait.unread_met_at(first + bound, bound, true),
+            "met at the bound, so the queue runs"
+        );
+        let warned = unread_seen()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(at, .., warned)| at == wait.address && warned)
+            .count();
+        assert_eq!(warned, 1, "one warning for the address");
+        assert!(
+            wait.unread_met_at(first + bound, bound, true),
+            "still met after the bound"
+        );
+        wait.unread_read();
+        assert!(
+            !wait.unread_met_at(first + bound, bound, true),
+            "the bound starts over once it reads"
+        );
+        assert!(
+            !wait.unread_met_at(first, std::time::Duration::ZERO, true),
+            "VICTORY_WAIT_UNREAD_MS=0 waits forever"
+        );
+    }
+
+    /// A look taken for a log line (`met_peek`) does not start the bound: the
+    /// queue's own first check still has the whole bound to stand on.
+    #[cfg(windows)]
+    #[test]
+    fn a_peek_does_not_start_the_unread_bound() {
+        let wait = ValueWait {
+            address: 0x7FF0_0000_2000,
+            comparison: 3,
+            reference: 5,
+            wide: false,
+        };
+        let bound = std::time::Duration::from_millis(2000);
+        let first = std::time::Instant::now();
+        assert!(!wait.met_peek(), "a peek reports the wait as held");
+        assert!(
+            !wait.unread_met_at(first + bound, bound, true),
+            "the queue's first check starts the bound, the peek did not"
+        );
+        assert!(
+            wait.unread_met_at(first + bound + bound, bound, true),
+            "met a bound after the queue's first check"
+        );
+        wait.unread_read();
+    }
+
+    /// The bound is tracked per address and width: a 32-bit wait reads where
+    /// a 64-bit wait there does not, and its read does not restart the wider
+    /// wait's bound.
+    #[cfg(windows)]
+    #[test]
+    fn a_narrower_wait_does_not_restart_a_wider_bound() {
+        let wide = ValueWait {
+            address: 0x7FF0_0000_3000,
+            comparison: 3,
+            reference: 5,
+            wide: true,
+        };
+        let narrow = ValueWait { wide: false, ..wide };
+        let bound = std::time::Duration::from_millis(2000);
+        let first = std::time::Instant::now();
+        assert!(!wide.unread_met_at(first, bound, true));
+        narrow.unread_read();
+        let entries = unread_seen()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(at, ..)| at == wide.address)
+            .count();
+        assert_eq!(entries, 1, "one entry for the address, the wide wait's");
+        assert!(
+            wide.unread_met_at(first + bound, bound, true),
+            "met at the bound it started before the narrow wait read"
+        );
+        wide.unread_read();
+    }
+
+    /// At the cap the newest entry makes room, so an old wait keeps the time
+    /// it has stood on and still reaches its bound.
+    #[cfg(windows)]
+    #[test]
+    fn a_full_table_keeps_the_oldest_waits() {
+        let bound = std::time::Duration::from_millis(2000);
+        let first = std::time::Instant::now();
+        // This test owns the table while it runs (the suite runs one test at
+        // a time, `--test-threads=1`): what it finds goes back afterwards.
+        let reused = std::mem::take(&mut *unread_seen().lock().unwrap_or_else(|e| e.into_inner()));
+        let waits: Vec<ValueWait> = (0..UNREAD_SEEN_MAX)
+            .map(|i| ValueWait {
+                address: 0x7FF0_0001_0000 + i as u64 * 8,
+                comparison: 3,
+                reference: 5,
+                wide: false,
+            })
+            .collect();
+        for w in &waits {
+            assert!(!w.unread_met_at(first, bound, true));
+        }
+        let newcomer = ValueWait {
+            address: 0x7FF0_0002_0000,
+            ..waits[0]
+        };
+        assert!(
+            !newcomer.unread_met_at(first + bound, bound, true),
+            "a new address at the cap starts its own bound"
+        );
+        assert!(
+            waits[0].unread_met_at(first + bound, bound, true),
+            "the first wait is still tracked and reaches its bound"
+        );
+        assert_eq!(
+            unread_seen().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            UNREAD_SEEN_MAX,
+            "the table stays at its cap"
+        );
+        *unread_seen().lock().unwrap_or_else(|e| e.into_inner()) = reused;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_most_scales_with_ram_and_cores() {        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(idle_most(None, 8), (128, 256 * MIB));
+        assert_eq!(idle_most(Some(8 * GIB), 4), (64, 128 * MIB));
+        assert_eq!(idle_most(Some(16 * GIB), 8), (128, 128 * MIB));
+        assert_eq!(idle_most(Some(24 * GIB), 12), (192, 256 * MIB));
+        assert_eq!(idle_most(Some(31 * GIB), 16), (256, 512 * MIB));
+        assert_eq!(idle_most(Some(32 * GIB), 16), (256, 512 * MIB));
+        assert_eq!(idle_most(Some(64 * GIB), 32), (256, 512 * MIB));
+    }
+}
+
+/// The parts a submission of several lists is run in
+/// ([`detach_parts`], [`starts_entry`]): which part lands in which entry, as
+/// the queues run them one entry at a time.
+#[cfg(test)]
+mod part_entry_tests {
+    use super::starts_entry;
+
+    /// The entries the parts (`(waits, read-backs)`, lists one after
+    /// another) are given, as how many parts each holds.
+    fn entries(parts: &[(bool, bool)]) -> Vec<usize> {
+        let mut entries = vec![0];
+        let mut flush = false;
+        for &(waits, read_back) in parts {
+            if starts_entry(waits, flush) {
+                entries.push(0);
+            }
+            *entries.last_mut().expect("an entry") += 1;
+            flush = read_back;
+        }
+        entries.retain(|&held| held > 0);
+        entries
+    }
+
+    #[test]
+    fn a_read_back_that_ends_one_list_ends_its_entry_for_the_next() {
+        // List A ends with a read-back, list B (the same submission) copies
+        // what it wrote: B's copy must be prepared after A's read-back has
+        // run, so it starts an entry of its own.
+        let two = [(false, false), (false, true), (false, false)];
+        assert_eq!(entries(&two), [2, 1], "B's part waits for A's read-back");
+        // Without the read-back the lists share the entry, as before.
+        let one = [(false, false), (false, false), (false, false)];
+        assert_eq!(entries(&one), [3], "nothing to wait for: one submission");
+        // Waits still start an entry of their own, and a read-back before a
+        // wait does not add a second one.
+        assert_eq!(entries(&[(true, false)]), [1]);
+        assert_eq!(entries(&[(false, true), (true, false)]), [1, 1]);
     }
 }
