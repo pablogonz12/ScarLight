@@ -243,6 +243,9 @@ if [ "$INCLUDE_DXC" = 1 ]; then
     "$STAGE/files/licenses/"
 fi
 install -m 644 "$HERE/licenses/README.md" "$STAGE/files/licenses/README.md"
+mkdir -p "$STAGE/files/licenses/crates"
+install -m 644 "$HERE"/licenses/crates/*.txt "$STAGE/files/licenses/crates/"
+install -m 644 "$HERE/licenses/crates/PROVENANCE.md" "$STAGE/files/licenses/crates/"
 
 if [ "$INCLUDE_DXC" = 1 ]; then
   DXC_NOTE="DXC ${DXC_VERSION:-unknown}
