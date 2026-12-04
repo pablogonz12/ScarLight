@@ -7,14 +7,32 @@
 
 use std::collections::HashMap;
 
+pub mod census;
+pub mod opt;
+#[cfg(test)]
+pub(super) mod wave_schedule;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
+
+/// What the lowering made an instruction for, where it says so (counted by
+/// [`census`], nothing else reads it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tag {
+    /// The select that keeps a register's old value in lanes a guard masks.
+    Guard,
+    /// An index clamp the translation adds (the console has none).
+    Clamp,
+    /// The iteration counter and limit test the translation adds to a loop.
+    Counter,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeDef {
     Void,
     Int(u32),
     Float,
+    Double,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -208,6 +226,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// See [`Tag`]: by instruction.
+    tags: HashMap<u32, Tag>,
 }
 
 impl Module {
@@ -229,6 +249,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub fn double(&mut self) -> Ty {
+        self.ty(TypeDef::Double)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -263,16 +286,6 @@ impl Module {
     pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
         self.constant(ty, Const::Int(v))
     }
-
-    /// The value of an integer constant (`None`: not one).
-    pub fn int_value(&self, v: V) -> Option<i64> {
-        let V::Const(i) = v else { return None };
-        match self.consts.get(i as usize) {
-            Some((_, Const::Int(x))) => Some(*x),
-            _ => None,
-        }
-    }
-
     pub fn i32(&mut self, v: u32) -> V {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
@@ -302,6 +315,17 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// The value of an integer constant; `None` for anything else.
+    pub fn int_value(&self, v: V) -> Option<i64> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -352,6 +376,22 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// Notes what instruction `v` is for (see [`Tag`]); only when modules
+    /// are counted.
+    pub fn tag(&mut self, v: V, tag: Tag) {
+        if let V::Inst(i) = v
+            && census::enabled()
+        {
+            self.tags.insert(i, tag);
+        }
+    }
+
+    /// How many blocks the module has (a test of what lowering made).
+    #[cfg(test)]
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -468,6 +508,38 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Whether a loop's continuing path can reach a thread-group wait that
+    /// the iteration-limit return skips. This includes waits after a normal
+    /// loop exit and uses the emitted barrier mode to allow memory-only fences.
+    pub(super) fn waits_after_loop_abort(&self, abort: usize) -> bool {
+        let Some(&barrier) = self.func_ids.get("dx.op.barrier") else {
+            return false;
+        };
+        let mut pending: Vec<_> = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block.term {
+                Some(Term::CondBr(_, continues, stops)) if stops == abort => Some(continues),
+                _ => None,
+            })
+            .collect();
+        let mut seen = vec![false; self.blocks.len()];
+        while let Some(b) = pending.pop() {
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            let block = &self.blocks[b];
+            if block.body.iter().any(|&i| {
+                matches!(&self.insts[i as usize].op, Op::Call(f, args) if *f == barrier
+                    && self.int_value(args[1]).is_some_and(|mode| mode & 1 != 0))
+            }) {
+                return true;
+            }
+            pending.extend_from_slice(&successors(block.term));
+        }
+        false
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -550,6 +622,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1013,6 +1086,47 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view slot the title made itself, on a host heap whose dynamic slots
+    /// follow the title's, reads the heap's null slot instead of one of the
+    /// host's tables (upstream PR #2628, moe-miau).
+    #[test]
+    fn title_view_indices_past_the_title_slots_read_the_null_slot() {
+        use crate::emit::DYNAMIC_VIEWS;
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        let index = s.m.undef(s.t.i32);
+        // No host heap probed: an index is left as the title made it.
+        assert_eq!(s.clamp_title_heap_index(s.entry, index), index);
+        // A heap of 1,000,000 slots (NVIDIA's cap): the title's slots, then
+        // the host's dynamic ones, then the null slot.
+        let limit = 1_000_000 - 1;
+        s.view_limit = limit;
+        let V::Inst(selected) = s.clamp_title_heap_index(s.entry, index) else {
+            panic!("a select")
+        };
+        // A constant's value, as the module holds it.
+        fn value(m: &Module, v: V) -> i64 {
+            match v {
+                V::Const(i) => match m.consts[i as usize].1 {
+                    Const::Int(x) => x,
+                    _ => panic!("an integer constant"),
+                },
+                _ => panic!("a constant"),
+            }
+        }
+        let Op::Select(over, t, f) = s.m.insts[selected as usize].op else {
+            panic!("a select")
+        };
+        assert_eq!((value(&s.m, t), f), (i64::from(limit as i32), index));
+        let V::Inst(over) = over else { panic!("a compare") };
+        let Op::Cmp(pred, a, b) = s.m.insts[over as usize].op else {
+            panic!("a compare")
+        };
+        assert_eq!((pred, a), (pred::IUGT, index));
+        assert_eq!(value(&s.m, b), i64::from((limit - DYNAMIC_VIEWS - 1) as i32));
+    }
 
     #[test]
     fn vbr_and_blocks() {
