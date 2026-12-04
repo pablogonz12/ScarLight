@@ -4,11 +4,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(windows)]
+use crate::fence::FenceRef;
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
-
-#[cfg(windows)]
-mod behind;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -47,46 +46,35 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(crate::fence::FenceRef, u64),
+    Signal(FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// Serializes releases of legacy held work, including fence-progress requests.
-#[cfg(windows)]
-static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A queue taken from WAITING under its lock. Final Release unpublishes
-/// before destruction, and a retiring queue cannot be resurrected.
+/// A scheduler reference taken with the waiting registry locked.
 #[cfg(windows)]
 struct WaitingQueue(usize);
 
 #[cfg(windows)]
 impl Drop for WaitingQueue {
-    fn drop(&mut self) { release(self.0 as This); }
-}
-
-#[cfg(windows)]
-fn waiting_queues() -> Vec<WaitingQueue> {
-    lock(&WAITING).iter().copied()
-        .filter(|&q| object::try_retain_live(q as This))
-        .map(WaitingQueue)
-        .collect()
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
 }
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+    crate::stall::guard(crate::stall::Lock::Queue, mutex)
 }
 
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
@@ -94,7 +82,10 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(windows)]
 fn waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
+    crate::switches::b(
+        "VICTORY_QUEUE_WAIT",
+        *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0")),
+    )
 }
 
 /// Whether a submission is held list by list: the lists before the first
@@ -113,7 +104,10 @@ fn waits() -> bool {
 #[cfg(windows)]
 fn split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
+    crate::switches::b(
+        "VICTORY_SPLIT_WAITS",
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0")),
+    )
 }
 
 /// Whether a list is cut into host lists at its waits for memory values
@@ -332,24 +326,25 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    if behind::on() {
-        // What queues stand at is looked at by the thread that runs them.
-        behind::wake();
-        return;
-    }
     // One caller at a time, so a queue's submissions keep their order.
+    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
-    let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
     loop {
-        let queues = waiting_queues();
+        let queues: Vec<_> = lock(&WAITING)
+            .iter()
+            .copied()
+            // SAFETY: WAITING is locked, and final release unpublishes
+            // the queue from WAITING before freeing it.
+            .filter(|&q| unsafe { object::try_retain_live(q as This) })
+            .map(WaitingQueue)
+            .collect();
         let mut moved = false;
         for owned in queues {
             let q = owned.0;
-            // SAFETY: owned retains this queue until after the held lock
-            // and every reference to its state have been released.
+            // `owned` remains live through every access to this queue.
             let held = &queue(q as This).held;
             let mut held = lock(held);
             loop {
@@ -438,7 +433,7 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.this() as usize, value) {
+                        if !crate::host::late_signal(fence.this(), value) {
                             crate::fence::set(fence.this(), value);
                         }
                     }
@@ -452,49 +447,6 @@ pub(crate) fn release_held(all: bool) {
         if !moved {
             break;
         }
-    }
-}
-
-/// Before a submission of ours that is waited for, or a wait for flights by
-/// a thread of the title's: what the title gave its queues before goes to the
-/// card first ([`behind`]).
-#[cfg(windows)]
-pub(crate) fn before_sync() {
-    if behind::on() {
-        behind::drain();
-    }
-}
-
-/// Whether submissions go into the line of a thread of ours ([`behind`]).
-#[cfg(windows)]
-pub(crate) fn line_on() -> bool {
-    behind::on()
-}
-
-/// Lists in the line may have been translated ([`crate::list::thin`]).
-#[cfg(windows)]
-pub(crate) fn line_moved() {
-    behind::wake();
-}
-
-/// This thread does work the line waits for: it does not wait for the line.
-#[cfg(windows)]
-pub(crate) fn no_drain_here() {
-    behind::no_drain_here();
-}
-
-/// Submissions the title made that the host has not begun ([`behind`]).
-#[cfg(windows)]
-pub(crate) fn queued() -> u64 {
-    behind::queued()
-}
-
-/// For the frame-rate line.
-#[cfg(windows)]
-pub(crate) fn behind_line(frames: f64) {
-    if behind::on() {
-        crate::list::thin::line(frames);
-        behind::line(frames);
     }
 }
 
@@ -579,11 +531,15 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     #[cfg(windows)]
-    { object::release_boxed_with::<Queue>(this, |retiring| {
-        lock(&WAITING).retain(|&q| q != retiring as usize);
-    }) }
+    {
+        object::release_boxed_with::<Queue>(this, |retiring| {
+            lock(&WAITING).retain(|&q| q != retiring as usize);
+        })
+    }
     #[cfg(not(windows))]
-    { object::release_boxed::<Queue>(this) }
+    {
+        object::release_boxed::<Queue>(this)
+    }
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -592,17 +548,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    let _called = crate::timeline::span("the title's ExecuteCommandLists");
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::title_thread();
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        if behind::on() && !this.is_null() {
-            behind::submit(this, lists);
-            return;
-        }
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -674,62 +623,6 @@ pub(crate) struct Plane {
     count: u32,
     resources: *const This,
 }
-/// Retail PresentX adds source-rectangle and destination pointers, a color
-/// space and seven option words after the common prefix. Older callers pass
-/// only the prefix for single-plane presents.
-#[cfg(windows)]
-#[repr(C)]
-struct RetailPlane {
-    prefix: Plane,
-    source_rects: *const (),
-    destination: *const (),
-    color_space: u32,
-    options: [u32; 7],
-}
-#[cfg(windows)]
-const _: () = assert!(size_of::<RetailPlane>() == 72);
-
-/// Whether the second plane of a present is shown over the first
-/// (`VICTORY_PLANES=1`, [`crate::compose::on`]). Says once, either way, that
-/// the title presents more than one plane and what the second one is.
-#[cfg(windows)]
-fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    let on = crate::compose::on();
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        let second = overlay_resource(parameters);
-        tracing::info!(
-            planes,
-            second = ?second,
-            second_known = second.is_some_and(|r| crate::resource::host_resource(r).is_some()),
-            composed = on,
-            "the title presents more than one plane (VICTORY_PLANES=1: the second is composed over the first)"
-        );
-    }
-    on
-}
-
-#[cfg(windows)]
-fn overlay_resource(parameters: *const Plane) -> Option<This> {
-    // Read only the second prefix at the 72-byte retail PresentX stride. A
-    // caller using a different layout can still present its base plane safely.
-    let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
-    let mut prefix = [0; size_of::<Plane>()];
-    if !crate::host::read_into(second, &mut prefix) {
-        return None;
-    }
-    // SAFETY: the prefix has the C layout above and its bytes were copied.
-    let plane = unsafe { prefix.as_ptr().cast::<Plane>().read_unaligned() };
-    let mut pointer = [0; size_of::<This>()];
-    if plane.count == 0
-        || plane.resources.is_null()
-        || !crate::host::read_into(plane.resources.cast(), &mut pointer)
-    {
-        return None;
-    }
-    let resource = usize::from_ne_bytes(pointer) as This;
-    crate::resource::is_resource(resource).then_some(resource)
-}
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -752,21 +645,15 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let _called = crate::timeline::span("the title's queue Signal");
-    #[cfg(windows)]
-    if behind::on() && !this.is_null() {
-        behind::signal(this, fence, value);
-        return S_OK;
-    }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(crate::fence::FenceRef::new(fence), value)) {
+    if hold(this, || Held::Signal(FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -783,7 +670,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let _called = crate::timeline::span("the title's queue Wait");
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
@@ -796,15 +682,11 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        if behind::on() && waits() {
-            behind::wait(this, fence, value);
-            return S_OK;
-        }
         let behind = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(crate::fence::FenceRef::new(fence), value));
+                held.push(Held::Wait(FenceRef::new(fence), value));
             }
             behind
         };
@@ -864,15 +746,10 @@ impl Written {
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
-                #[cfg(all(windows, feature = "diagnostics"))]
-                crate::host::spans::stamped(at as usize, now);
-                as_loaded(now, at as usize, gpu_load())
+                (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
             }
             Written::SystemTimestamp => system_timestamp(),
         };
-        #[cfg(all(windows, feature = "diagnostics"))]
-        crate::timeline::told("written when its list had run", at as usize, value);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -881,31 +758,6 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
-    }
-}
-
-/// What the title's GPU time is made to look like, in ticks
-/// (`VICTORY_GPU_LOAD_MS`; unset: as it is).
-///
-/// The title asks for four GPU timestamps a frame, in pairs of 16 bytes, the
-/// start in the second eight and the end in the first. All of them are written
-/// when the frame's last submissions land, within microseconds, so every pair
-/// says the card did nothing.
-fn gpu_load() -> u64 {
-    static LOAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LOAD.get_or_init(|| {
-        let ms = std::env::var("VICTORY_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-        ms * (TIMESTAMP_FREQUENCY / 1000)
-    })
-}
-
-/// The timestamp written at `at` when the clock says `now`, if a pair's start
-/// is to lie `load` ticks before its end.
-fn as_loaded(now: u64, at: usize, load: u64) -> u64 {
-    if at & 8 != 0 {
-        now.saturating_sub(load).max(1)
-    } else {
-        now
     }
 }
 
@@ -924,34 +776,30 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
 /// Shows the first plane's first resource in our window.
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: only the opt-in Series S two-plane layout adds an overlay.
 extern "system" fn present(
-    this: This,
+    _: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    #[cfg(not(windows))]
-    let _ = this;
+    #[cfg(feature = "diagnostics")]
+    let _frame_end = crate::trace::FrameEnd(FRAMES.load(Ordering::Relaxed) + 1);
+    #[cfg(feature = "diagnostics")]
+    let _trace = crate::trace::span("present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
-    let called = crate::timeline::span("the title's Present");
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
-    if behind::on() {
-        // The present goes into the line of what the queues were given.
-    } else if crate::host::late() && !crate::host::late_free_present() {
+    if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
         release_held(false);
         crate::host::settle_for_present();
@@ -963,9 +811,12 @@ extern "system" fn present(
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
-    if !behind::on() {
-        release_held(forces());
-    }
+    release_held(forces());
+    // The one poll of the debug tool's control folder at this frame boundary
+    // (`victory_core::ctl` owns the folder and the throttles): a shot or key
+    // request is taken for the frame's capture, and switches changed in
+    // `<ctl>/switches` are applied here, logged as `switches changed: K=V ...`.
+    crate::switches::poll(FRAMES.load(Ordering::Relaxed));
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -998,52 +849,22 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
+        let shown = crate::capture::shown(frame);
         if crate::capture::listed(frame) {
-            before_sync();
             crate::capture::dump_targets(frame);
         }
-    }
-    #[cfg(windows)]
-    if behind::on() && !this.is_null() {
-        const COPY_SOURCE: u32 = 0x800;
-        let base_res = if planes > 0
-            // SAFETY: the title passes `planes` plane descriptions.
-            && let Some(plane) = unsafe { plane_parameters.as_ref() }
-            && plane.count > 0
-            && !plane.resources.is_null()
+        if let (Some(copy), Some(host)) = (&shown, crate::host::host())
+            && host.present(std::ptr::null_mut(), copy, frame, false).is_some()
         {
-            // SAFETY: the plane lists `count` resources.
-            Some(unsafe { *plane.resources })
-        } else {
-            None
-        };
-        let take_copy = |resource: This| {
-            crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
-                (resource as usize, copy, state)
-            })
-        };
-        let texture = base_res.and_then(take_copy);
-        let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
-        let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(
-            this,
-            texture.map(|(_, copy, state)| (copy, state)),
-            overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
-        );
-        called.end();
-        #[cfg(feature = "diagnostics")]
-        frame_ends();
-        return S_OK;
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                // SAFETY: the presented texture is retained for this frame.
+                let desc = unsafe { copy.texture.GetDesc() };
+                tracing::info!(frame, width=desc.Width, height=desc.Height, format=desc.Format.0,
+                    "presented the first render target preview");
+            });
+            return S_OK;
+        }
     }
     #[cfg(windows)]
     if planes > 0
@@ -1053,91 +874,134 @@ extern "system" fn present(
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
+        && let Some(source) = crate::resource::host_copy(resource)
         && let Some(host) = crate::host::host()
     {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let overlay = (planes > 1 && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| over_res != resource)
-            .and_then(|over_res| {
-                crate::resource::host_resource(over_res).map(|over_tex| {
-                    let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
-                        .map_or(COPY_SOURCE, |(_, before)| before);
-                    (over_res, over_tex, over_state)
-                })
-            });
-        show_planes(
-            texture,
-            state,
-            overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
-        );
-        crate::resource::host_transition(resource, state);
-        if let Some((over_res, _, over_state)) = overlay {
-            crate::resource::host_transition(over_res, over_state);
+        // Diagnostics: whether the frame shown is our copy as the title left
+        // it, or one whose newest bytes no submitted list uploaded yet.
+        #[cfg(feature = "diagnostics")]
+        if let Some(pending) = crate::texture::present_pending(resource) {
+            crate::copystat::add(crate::copystat::C::PresentFilled, 1);
+            if pending {
+                crate::copystat::add(crate::copystat::C::PresentPending, 1);
+            }
         }
-        let _ = host;
+        // The present puts up the title's newest content of a texture from
+        // title memory itself, in its own list and before its copy
+        // (`texture::present_fill_pending`): what a list that recorded
+        // before its refresh found the newest bytes uploaded is a frame
+        // behind, and two textures taking turns then show frames out of
+        // order.
+        let fill = crate::texture::present_fill_pending(resource);
+        // The Series S menu presents a second plane (the HUD over the
+        // picture). It is composed into the frame when its host copy is
+        // there already: one that is not yet must not be made just to be
+        // looked at, and the frame whose content must be filled in first
+        // shows the base alone.
+        let overlay = (!fill)
+            .then(|| series_s_overlay(planes, plane_parameters, resource))
+            .flatten()
+            .and_then(|overlay| crate::resource::existing_host_copy(overlay as usize));
+        let shown = match overlay {
+            Some(overlay) => {
+                let overlay_state = overlay.state.load(Ordering::Relaxed);
+                host.present_overlay(&source, &overlay.texture, overlay_state, frame)
+            }
+            None => host.present(resource, &source, frame, fill),
+        };
+        #[cfg(feature = "diagnostics")]
+        if let Some(o) = crate::texture::present_order(resource, fill) {
+            use crate::copystat::{C, add};
+            if o.content < o.staged {
+                add(C::PresentBehind, 1);
+            }
+            if o.overwritten > 0 {
+                add(C::PresentOverwritten, 1);
+            }
+            if o.back {
+                add(C::PresentReorder, 1);
+            }
+            if crate::texture::order_on() {
+                tracing::info!(
+                    frame,
+                    resource = format_args!("{resource:?}"),
+                    content = o.content,
+                    queued_in = o.queued_in,
+                    content_bytes = format_args!("{:#018x}", o.label),
+                    staged = o.staged,
+                    staged_in = o.staged_in,
+                    overwritten = o.overwritten,
+                    presents = o.presents,
+                    filled = fill,
+                    back = o.back,
+                    "presented content of a texture from title memory"
+                );
+            }
+        }
+        // Diagnostics: whether the frame shown is black or skipped.
+        #[cfg(feature = "diagnostics")]
+        blinks(
+            frame,
+            resource,
+            source.state.load(Ordering::Relaxed),
+            shown,
+        );
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shown;
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
-    called.end();
-    #[cfg(all(windows, feature = "diagnostics"))]
-    frame_ends();
     S_OK
 }
 
-/// Diagnostics: the title's present is over.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn frame_ends() {
-    crate::timeline::presented();
-    crate::faultbook::frame();
-    crate::ab::presented(|switch, was, will| {
-        if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
-            behind::leave();
-        }
-    });
-    if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
-        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
-            crate::cores::settle();
-        }
-    }
-    if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {
-        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
-            crate::cores::settle();
-        }
-    }
+/// `VICTORY_PRESENT_TWO_PLANES=1` (opt-in): compose a second present plane
+/// over the first, for the Series S menu. `=0` or unset leaves the base
+/// alone.
+#[cfg(windows)]
+fn two_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_TWO_PLANES").is_some_and(|v| v == "1"))
 }
 
-/// The frame a present shows, and the title's resource it shows.
+/// The second plane's first resource, for the two-plane present the Series S
+/// profile makes with the switch on: `None` for any other presentation.
 #[cfg(windows)]
-#[derive(Clone, Copy)]
-struct Shown {
-    frame: u64,
-    resource: usize,
+fn series_s_overlay(planes: u32, plane_parameters: *const Plane, primary: This) -> Option<This> {
+    if planes != 2
+        || crate::console::current() != crate::console::Console::SeriesS
+        || !two_planes()
+    {
+        return None;
+    }
+    second_plane_resource(plane_parameters, primary)
 }
 
-/// Shows `texture` (with optional `overlay` plane blended over it) in our window.
+/// The second plane's first resource, when that plane holds exactly one and
+/// it is not the first plane's. Only the common prefix of [`Plane`] is
+/// documented, and the console's plane carries more after it, so the second
+/// one is read at its own stride.
 #[cfg(windows)]
-fn show_planes(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    state: u32,
-    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
-    what: Shown,
-) {
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
-    #[cfg(feature = "diagnostics")]
-    blinks(what.frame, what.resource as This, state, shown);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (shown, what.resource);
+fn second_plane_resource(plane_parameters: *const Plane, primary: This) -> Option<This> {
+    const SERIES_S_PLANE_STRIDE: usize = 0x48;
+    let plane = (plane_parameters as usize).checked_add(SERIES_S_PLANE_STRIDE)?;
+    let count_at = plane.checked_add(std::mem::offset_of!(Plane, count))?;
+    let mut count = [0; size_of::<u32>()];
+    if !crate::host::read_into(count_at as *const u8, &mut count) || u32::from_ne_bytes(count) != 1
+    {
+        return None;
+    }
+    let resources_at = plane.checked_add(std::mem::offset_of!(Plane, resources))?;
+    let mut resources = [0; size_of::<usize>()];
+    if !crate::host::read_into(resources_at as *const u8, &mut resources) {
+        return None;
+    }
+    let resources = usize::from_ne_bytes(resources);
+    let mut overlay = [0; size_of::<usize>()];
+    if resources == 0 || !crate::host::read_into(resources as *const u8, &mut overlay) {
+        return None;
+    }
+    let overlay = usize::from_ne_bytes(overlay);
+    (overlay != primary as usize).then_some(overlay as This)
 }
 
 /// Diagnostics: logs a presented frame that is black after one that was
@@ -1215,21 +1079,11 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
-    let _called = crate::timeline::span("the title's CopyPageMappings");
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
-    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
-        }
-        None => map(to, from, len),
-    };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1250,9 +1104,6 @@ extern "system" fn copy_page_mappings(
             };
             at += len;
         }
-    }
-    if let Some(many) = many {
-        ok &= many(&gathered);
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1360,147 +1211,52 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
-    // The synthetic legacy fixtures share a process-wide queue registry.
+    /// The Series S present puts its second plane at its own stride, after
+    /// the prefix this tree documents, and refuses anything else.
     #[cfg(windows)]
-    static FENCE_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[cfg(windows)]
-    fn fence_fixture() -> (This, This, This) {
-        let null = std::ptr::null();
-        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
-        let mut q = null;
-        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
-        let mut gate = null;
-        let mut done = null;
-        for out in [&mut gate, &mut done] {
-            assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], out), S_OK);
+    #[test]
+    fn series_s_overlay_reads_the_second_plane_at_its_stride() {
+        #[repr(C)]
+        struct FullPlane {
+            prefix: Plane,
+            reserved: [u64; 6],
         }
-        (q, gate, done)
-    }
 
-    #[cfg(windows)]
-    fn wait_null(f: This, value: u64) -> HRESULT {
-        slot::<extern "system" fn(This, u64, *mut std::ffi::c_void) -> HRESULT>(f, 0x48)(
-            f, value, std::ptr::null_mut())
-    }
-
-    #[cfg(windows)]
-    fn release_fixture(f: This) -> u32 {
-        slot::<extern "system" fn(This) -> u32>(f, 0x10)(f)
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn null_wait_does_not_block_on_stalled_held_work() {
-        let _fixture = lock(&FENCE_FIXTURES);
-        use std::time::{Duration, Instant};
-        assert!(!behind::on() && waits(), "legacy held-work fixture");
-        let (q, gate, done) = fence_fixture();
-        assert_eq!(wait(q, gate, 1), S_OK);
-        assert_eq!(signal(q, done, 9), S_OK);
-        assert_eq!(crate::fence::completed(done), 0);
-        let (ready, received) = std::sync::mpsc::channel();
-        let (resume, blocked) = std::sync::mpsc::channel();
-        let stalled = std::thread::spawn(move || {
-            let _one = lock(&RELEASING);
-            ready.send(()).unwrap();
-            // A broken implementation fails the deadline assertion, not
-            // a permanent deadlock in the test harness.
-            let _ = blocked.recv_timeout(Duration::from_secs(3));
-        });
-        received.recv().unwrap();
-        crate::fence::set(gate, 1); // no synchronous release on this thread
-        let began = Instant::now();
-        let result = wait_null(done, 9);
-        let elapsed = began.elapsed();
-        let during = crate::fence::completed(done);
-        let _ = resume.send(());
-        stalled.join().unwrap();
-        assert_eq!(result, object::E_NOTIMPL);
-        assert_eq!(during, 0, "never claim a signal before the queued work runs");
-        let budget = std::env::var("VICTORY_FENCE_BLOCK_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(250);
-        assert!(elapsed < Duration::from_millis(budget.saturating_add(600)), "wait blocked for {elapsed:?}");
-        assert!(elapsed >= Duration::from_millis(budget.saturating_sub(30)), "returned before deadline");
-        assert_eq!(wait_null(done, 9), S_OK, "timed-out work must still be serviced");
-        // Let the worker leave its release loop and drop its queue pin.
-        release_held(false);
-        let _finished = lock(&RELEASING);
-        assert_eq!(release(q), 0);
-        assert_eq!(release_fixture(gate), 0);
-        assert_eq!(release_fixture(done), 0);
-        eprintln!("stalled queue returned in {} ms; later signal preserved", elapsed.as_millis());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn held_work_owns_its_fences_and_queue_lookup_pins_the_queue() {
-        let _fixture = lock(&FENCE_FIXTURES);
-        assert!(!behind::on() && waits(), "legacy held-work fixture");
-        let (q, gate, done) = fence_fixture();
-        assert_eq!(wait(q, gate, 1), S_OK);
-        assert_eq!(signal(q, done, 9), S_OK);
-        let pins = waiting_queues();
-        assert!(pins.iter().any(|p| p.0 == q as usize));
-        // Both original fence owners can leave; the queue's held entries
-        // retain them. The scan's pin likewise keeps the queue alive.
-        assert_eq!(release_fixture(gate), 1);
-        assert_eq!(release_fixture(done), 1);
-        assert_eq!(release(q), 1);
-        assert_eq!(crate::fence::completed(gate), 0);
-        assert_eq!(crate::fence::completed(done), 0);
-        drop(pins);
-        assert!(!lock(&WAITING).contains(&(q as usize)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn null_wait_services_held_gpu_copy_before_signaling() {
-        let _fixture = lock(&FENCE_FIXTURES);
-        let host = crate::host::host().expect("real D3D12 device");
-        let (q, gate, done) = fence_fixture();
-        let null = std::ptr::null();
-        let mut allocator = null;
-        let mut list = null;
-        assert_eq!(crate::list::create_allocator(null, 0, &object::IUNKNOWN, &mut allocator), S_OK);
-        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &object::IUNKNOWN, &mut list), S_OK);
-        let recording = crate::list::host_list(list).unwrap();
-        let (upload, data) = host.upload_buffer(64).unwrap();
-        let back = host.read_back_buffer(64).unwrap();
-        let expected: Vec<u8> = (0..64).map(|i| (i * 13 + 17) as u8).collect();
-        let actual = std::sync::Arc::new(std::sync::Mutex::new([0xa5u8; 64]));
-        // SAFETY: the upload mapping and live buffers belong to this fixture.
-        unsafe {
-            std::ptr::copy_nonoverlapping(expected.as_ptr(), data, 64);
-            recording.list.CopyBufferRegion(&back, 0, &upload, 0, 64);
-        }
-        recording.keep(&upload);
-        recording.defer_test_read_back(back, actual.clone());
-        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
-        assert_eq!(wait(q, gate, 1), S_OK);
-        execute(q, 1, &list);
-        assert_eq!(signal(q, done, 9), S_OK);
-        assert_eq!(crate::fence::completed(done), 0);
-        assert_eq!(*actual.lock().unwrap(), [0xa5; 64], "held copy must not run before its wait");
-        // The title's original list/allocator ownership ends before the
-        // queue can proceed; the detached work retains its GPU resources.
-        assert_eq!(release_fixture(list), 0);
-        assert_eq!(release_fixture(allocator), 0);
-        crate::fence::set(gate, 1);
-        assert_eq!(wait_null(done, 9), S_OK);
-        assert_eq!(&actual.lock().unwrap()[..], expected.as_slice());
-        // SAFETY: live host device.
-        unsafe { host.device.GetDeviceRemovedReason().unwrap(); }
-        // Finish the worker's scan and late landing before expecting
-        // the last references; the value alone may be visible a little
-        // before the owning signal entry has been dropped.
-        before_sync();
-        release_held(false);
-        drop(lock(&RELEASING));
-        crate::host::settle_for_fence();
-        assert_eq!(release(q), 0);
-        assert_eq!(release_fixture(gate), 0);
-        assert_eq!(release_fixture(done), 0);
-        eprintln!("held GPU copy landed all 64 bytes before the fence signal");
+        let primary = 0x1_0000usize as This;
+        let first = [primary];
+        let second = [0x2_0000usize as This];
+        let mut planes = [
+            FullPlane {
+                prefix: Plane {
+                    token: 1,
+                    count: 1,
+                    resources: first.as_ptr(),
+                },
+                reserved: [0; 6],
+            },
+            FullPlane {
+                prefix: Plane {
+                    token: 1,
+                    count: 1,
+                    resources: second.as_ptr(),
+                },
+                reserved: [0; 6],
+            },
+        ];
+        let read = |planes: &[FullPlane; 2]| {
+            let parameters = std::hint::black_box(planes.as_ptr().cast::<Plane>());
+            second_plane_resource(parameters, primary)
+        };
+        assert_eq!(read(&planes), Some(0x2_0000usize as This));
+        planes[1].prefix.count = 2;
+        assert_eq!(read(&planes), None, "a plane of two is not composed");
+        planes[1].prefix.count = 1;
+        planes[1].prefix.resources = std::ptr::null();
+        assert_eq!(read(&planes), None);
+        planes[1].prefix.resources = first.as_ptr();
+        assert_eq!(read(&planes), None, "the same plane twice is not two");
+        planes[1].prefix.resources = second.as_ptr();
+        assert_eq!(read(&planes), Some(0x2_0000usize as This));
     }
 
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
@@ -1527,14 +1283,6 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
-    }
-
-    #[test]
-    fn a_pair_of_timestamps_shows_the_load_it_is_given() {
-        let (start, end) = (0xd_0419_6698, 0xd_0419_6690);
-        assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
-        assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
-        assert_eq!(as_loaded(5, start, 100), 1);
     }
 
     #[test]

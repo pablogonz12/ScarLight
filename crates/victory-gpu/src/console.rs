@@ -26,7 +26,8 @@ impl Console {
         }
     }
 
-    /// Pipe configuration for the guest's texture address equations.
+    /// The GPU's pipe configuration, which the addresses of the XOR swizzle
+    /// modes follow (textures the title's CPU reads or writes in one).
     pub const fn pipes(self) -> victory_formats::texture::Pipes {
         match self {
             Console::SeriesX => victory_formats::texture::Pipes::SERIES_X,

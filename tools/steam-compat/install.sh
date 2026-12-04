@@ -47,9 +47,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Native Steam first, then the Flatpak build (its data lives under ~/.var/app).
+# Prefer Steam's active native root over a possibly stale default data folder.
+# The fallback order still puts native Steam ahead of the Flatpak build.
 if [ -z "$DEST" ]; then
-  for d in "$HOME/.local/share/Steam" "$HOME/.steam/root" \
+  for d in "$HOME/.steam/root" "$HOME/.local/share/Steam" \
     "$HOME/.var/app/com.valvesoftware.Steam/data/Steam"; do
     if [ -d "$d" ]; then DEST="$d/compatibilitytools.d"; break; fi
   done
@@ -75,14 +76,11 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
+is_wine_executable() { [ -f "$1/files/bin/wine" ] && [ -x "$1/files/bin/wine" ]; }
+
 mkdir -p "$DEST"
-# Only a Proton named with --proton is written into scarlight.conf; otherwise the
-# tool picks on every launch (the paired build when the fast path can run, else
-# the stock GE-Proton on the safe settings), and the one found here only
-# supplies the DXVK DLLs.
-CONF_PROTON="$PROTON"
 if [ -n "$PROTON" ] && [ "${PROTON#/}" != "$PROTON" ]; then
-  [ -x "$PROTON/files/bin/wine" ] || { echo "no Wine at $PROTON/files/bin/wine" >&2; exit 1; }
+  is_wine_executable "$PROTON" || { echo "no Wine at $PROTON/files/bin/wine" >&2; exit 1; }
 else
   if [ -z "$PROTON" ]; then
     # The GE-Proton this checkout is built for (the BASE file next to this
@@ -90,7 +88,7 @@ else
     BASE="$(sed -n '1{s/[[:space:]]*$//;p;}' "$HERE/BASE" 2>/dev/null || true)"
     if [ -n "$BASE" ]; then
       for name in "$BASE-x86_64" "$BASE"; do
-        if [ -x "$DEST/$name/files/bin/wine" ]; then
+        if is_wine_executable "$DEST/$name"; then
           PROTON="$name"
           break
         fi
@@ -98,9 +96,18 @@ else
     fi
   fi
   if [ -z "$PROTON" ]; then
-    PROTON="$(cd "$DEST" && { ls -d GE-Proton* Proton* 2>/dev/null || true; } | sort -V | tail -1)"
+    # Rank only usable installations; an incomplete upgrade must not hide
+    # an older Proton. Keep directory names intact, including whitespace.
+    PROTON="$(
+      cd "$DEST"
+      for name in GE-Proton* Proton*; do
+        if is_wine_executable "$name"; then
+          printf '%s\0' "$name"
+        fi
+      done | sort -zV | tail -z -n 1 | tr -d '\000'
+    )"
   fi
-  [ -n "$PROTON" ] && [ -x "$DEST/$PROTON/files/bin/wine" ] || {
+  [ -n "$PROTON" ] && is_wine_executable "$DEST/$PROTON" || {
     echo "no Proton with Wine in $DEST; install GE-Proton or pass --proton" >&2
     exit 1
   }
@@ -140,7 +147,6 @@ fi
 
 mkdir -p "$T/files"
 install -m 755 "$HERE/scarlight" "$T/scarlight"
-install -m 755 "$HERE/sys-sampler.py" "$T/sys-sampler.py"
 # The GE-Proton this checkout is built for: the entry script reads it from here.
 install -m 644 "$HERE/BASE" "$T/BASE"
 install -m 644 "$EXE" "$T/files/victory-default.exe"
@@ -194,9 +200,8 @@ BUILD=default
 
 # The Proton whose Wine Scarlight runs on: a folder name in this
 # compatibilitytools.d, or a full path to a Proton folder (shell-quoted here,
-# because it is sourced as shell). Empty: the newest paired GE-Proton<base>-victory<N> when
-# /dev/udmabuf is usable (the fast path), else the stock GE-Proton (safe path).
-PROTON=$(if [ -n "$CONF_PROTON" ]; then printf '%q' "$CONF_PROTON"; fi)
+# because it is sourced as shell).
+PROTON=$(printf '%q' "$PROTON")
 
 # Microsoft's d3dcompiler_47.dll is optional and not shipped. If you have one
 # you are licensed to use, put its path here; empty means use Wine's built-in.

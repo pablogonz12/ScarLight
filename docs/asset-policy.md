@@ -35,19 +35,16 @@ limit and the forbidden-signature list still apply, and nothing else in the tree
 gets this exemption. A recording is of our own interface, never of a title:
 no frames, no shaders, no game assets.
 
-## BCPack decoder
+## The one exception
 
-The old unverified binary table and third-party SDK decoder libraries are
-not bundled. The source-built standalone decoder uses licensed public
-codec code and documented synthetic format reconstruction, with the original
-notices retained. See the standalone decoder vendor README for provenance.
-This implementation is not a legal opinion or permission to bundle
-title data. Explicit local providers remain optional overrides; their files
-stay outside the repository and the operator must have permission to use them.
-
-The built-in path supports all seven BC block formats and rejects malformed
-requests without publishing partial output. The legacy explicit providers
-retain their original supported-format limits.
+`crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the constant
+tables of the BCPack format (entropy models, index rank tables, control
+codes, per-format dictionaries). A BCPack stream cannot be decoded without
+exactly these tables and they cannot be derived, so they ship here
+by the project owner's decision (2026-11-23), entered as an exception in
+`xtask/src/policy.rs`. They are part of the format, not our work, and the
+repository's licence does not cover them. Nothing else of this kind is
+accepted.
 
 ## Where data lives
 
@@ -60,9 +57,11 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 1. `.gitignore` keeps common data types out of `git status`.
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
-   type, be under 640 KiB, contain no binary data or known binary
+   type, be under 512 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
-   with a reason in `xtask/src/policy.rs`.
+   with a reason in `xtask/src/policy.rs`: a path for one file
+   (`EXTENSION_EXCEPTIONS`) or a folder for our own recordings
+   (`RECORDING_PREFIXES`).
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables

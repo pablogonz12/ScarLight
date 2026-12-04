@@ -28,7 +28,8 @@ the host instead; nothing else changes.
 ### Option A: from a release tarball (no build)
 
 1. Download `Scarlight-<version>.tar.gz` from the [releases page](https://github.com/pablogonz12/Scarlight/releases).
-2. Extract the `Scarlight/` folder into Steam's compatibility tools folder:
+2. Extract the archive into native Steam's compatibility tools folder. It creates
+   `Scarlight-<version>/`; leave that folder name intact so it matches the manifest.
 
    ```bash
    mkdir -p ~/.local/share/Steam/compatibilitytools.d/
@@ -112,8 +113,12 @@ it could not load.
 
 If the title is not in your library yet, add its executable first: *Games → Add a Non-Steam Game to My
 Library → Browse…*, and pick it. Either way, then: *Library → right-click the title → Properties →
-Compatibility →* tick **Force the use of a specific
-Steam Play compatibility tool**, then choose **Scarlight <version>** (for example *Scarlight 11.14.1*). Press Play.
+Compatibility →* tick **Force the use of a specific Steam Play compatibility tool**.
+Select the name you actually see: **Scarlight <version>** for a release, or
+**Scarlight (Xbox Series)** for a source install. A manifest on disk alone does not
+show that Steam discovered it. For an install check, verify the bind-only settings
+[below](#4-logs) **before pressing Play**. If bind-only mode is not in effect, Play
+can start the title.
 
 Each game gets its own Wine prefix and its own Mesa shader cache, both under Steam's
 `steamapps/compatdata/<appid>/`, so titles do not share state. Untick the box to go back to your
@@ -127,16 +132,16 @@ then press Play again; changes apply on the next launch. An empty value means "t
 | Key | Default | What it does |
 |---|---|---|
 | `BUILD` | `default` | which build to run: `files/victory-<BUILD>.exe` |
-| `PROTON` | empty: the newest paired `GE-Proton11-14-victory<N>` when the fast path can run (see docs/linux-proton.md), else the GE-Proton the release is built for (`GE-Proton11-14`, from the `BASE` file), else the newest `GE-Proton11-*` found | the Proton whose Wine to run on: a folder name in the same `compatibilitytools.d`, or a full path to a Proton folder |
-| `FAST` | `auto` | `0` always runs the safe path, even on the paired Proton |
+| `PROTON` | empty: the GE-Proton the release is built for (`GE-Proton11-14`, from the `BASE` file), else the newest `GE-Proton11-*` found | the Proton whose Wine to run on: a folder name in the same `compatibilitytools.d`, or a full path to a Proton folder |
 | `D3DCOMPILER` | empty | path to Microsoft's `d3dcompiler_47.dll` you are licensed to use; empty uses Wine's built-in compiler |
 | `PROFILE_DIR` | `~/.config/victory/titles` | where the title profiles are read from (`~` is expanded) |
 | `MESA_CACHE_MAX_SIZE` | `16G` | cap for the per-game Mesa shader cache |
 | `VKD3D_CONFIG` | `ignore_shared_fence` | options handed to vkd3d-proton |
 | `EXTRA_ENV` | empty | extra environment for the run, space separated; keep it quoted, e.g. `EXTRA_ENV="VICTORY_LOG=debug RUST_LOG=info"` (the conf is read as shell) |
 
-Environment variables set on the Steam launch (`VAR=1 %command%` in Launch Options) also reach the
-tool and win over the conf for `VICTORY_LOG`, `WINEDEBUG` and `SCARLIGHT_DRY_RUN`.
+Environment variables set in Steam's Launch Options (`VAR=1 %command%`) reach the tool.
+The wrapper applies `EXTRA_ENV` from `scarlight.conf` afterward, so an assignment there
+overrides the same variable from Steam, including `SCARLIGHT_DRY_RUN`.
 
 ## 4. Logs
 
@@ -146,17 +151,38 @@ Everything goes to one file, in the game's own prefix:
 $STEAM_COMPAT_DATA_PATH/scarlight.log      # e.g. ~/.local/share/Steam/steamapps/compatdata/<appid>/scarlight.log
 ```
 
-The tool's own lines (verb, build, Proton, game, exit code) and the whole run's output are appended
+The tool's own lines and the whole run's output are appended
 there; the Mesa shader cache sits beside it in `mesa_cache/`. For a bug report, the last ~50 lines of
-that file plus `vulkaninfo --summary` are what we need.
+that file plus `vulkaninfo --summary` are useful; share only sanitized excerpts.
+
+The run header records the build, version, package commit label, UTC time, session PID, Proton and
+whether the wrapper selected bind or runtime mode. The package commit is read from the installed
+VERSION file, not verified against the executable. Missing or malformed commit labels are reported
+as unknown. The header omits the input path, but other local output may still include private paths.
 
 `SCARLIGHT_DRY_RUN=1` runs the tool without `--execute`: it resolves and binds the title's imports and
 stops, without touching the GPU. That is the quickest way to check that a prefix, a Proton and the
 DLLs are wired up:
 
-```bash
-SCARLIGHT_DRY_RUN=1 %command%        # in the game's Launch Options, after clearing them again afterwards
+In the title's *Properties → General → Launch Options*, use:
+
+```text
+SCARLIGHT_DRY_RUN=1 %command%
 ```
+
+For a native Steam install check, use an approved build and test input. Before pressing
+**Play**, check the test tool's `scarlight.conf`: its `EXTRA_ENV` must not contain a
+`SCARLIGHT_DRY_RUN` assignment. An empty assignment there overrides the Launch Option
+and disables bind-only mode. If you cannot verify the test config, stop without pressing Play.
+
+Record the chooser name and the installed executable's verified SHA-256 separately; the
+`VERSION` label is not a checksum. After the bind-only check, use only the new
+session in this prefix's `scarlight.log`. For current wrappers, confirm `mode=bind`
+using that run's UTC time and session PID. Record its Proton name, import-binding
+result with no missing required DLLs, and final `exit 0`. Redact local paths. An
+existing prefix, a manifest or a header alone is not a successful bind, and a
+successful bind does not establish GPU output or FPS. Restore your previous
+Launch Options when you're done; don't press Play again as part of this check.
 
 ## 5. Uninstall
 

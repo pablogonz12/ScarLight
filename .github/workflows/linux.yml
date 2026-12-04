@@ -11,8 +11,6 @@ name: Linux
 # the target OS. This workflow proves the Linux side of the same story.
 
 on:
-  # Verify an exact candidate branch without creating a release tag.
-  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -55,14 +53,14 @@ jobs:
       # The launcher and the tooling are shell we ship; lint them where they run.
       - name: Shellcheck the shell under tools/
         run: |
-          mapfile -t scripts < <(git ls-files 'tools/*.sh' 'tools/**/*.sh' 'tools/scarlight-launcher/scarlight' 'tools/steam-compat/scarlight' 'tests/steam-compat-pick.sh')
+          mapfile -t scripts < <(git ls-files 'tools/*.sh' 'tools/**/*.sh' 'tools/scarlight-launcher/scarlight' 'tools/steam-compat/scarlight' 'tests/steam-compat-log-identity.sh')
           printf 'shellcheck %s\n' "${scripts[*]}"
           shellcheck --version | head -2
           shellcheck -x -S warning "${scripts[@]}"
-      # Which Proton the Steam tool picks, and whether the fast-only settings go
-      # on, against fake compatibilitytools.d folders (no Wine runs).
-      - name: Steam tool Proton choice
-        run: bash tests/steam-compat-pick.sh
+      - name: Steam tool package and run identity
+        run: bash tests/steam-compat-log-identity.sh
+      - name: Source installer Proton discovery
+        run: bash tests/source-proton-discovery.sh
       - uses: actions/upload-artifact@v7
         with:
           name: victory-windows-x86_64

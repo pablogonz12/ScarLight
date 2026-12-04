@@ -1,7 +1,7 @@
-use std::fs::File;
-use std::io::{self, Write};
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -30,6 +30,30 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    active_misses: Arc<Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>>,
+}
+
+/// A caller keeps the per-key lock alive until publication or failure.
+struct CacheMiss<'a> {
+    cache: &'a Cache,
+    key: CacheKey,
+    turn: Option<Arc<Mutex<()>>>,
+}
+
+impl Drop for CacheMiss<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .cache
+            .active_misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Drop this ticket while holding the registry lock, so the final
+        // caller observes the map as the only remaining owner.
+        drop(self.turn.take());
+        if active.get(&self.key).is_some_and(|gate| Arc::strong_count(gate) == 1) {
+            active.remove(&self.key);
+        }
+    }
 }
 
 impl Cache {
@@ -38,12 +62,25 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            active_misses: Arc::default(),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    fn begin_miss(&self, key: CacheKey) -> CacheMiss<'_> {
+        let mut active = self.active_misses.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = Arc::clone(active.entry(key).or_default());
+        CacheMiss {
+            cache: self,
+            key,
+            turn: Some(turn),
+        }
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -54,13 +91,22 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        let miss = self.begin_miss(key);
+        let _turn = miss.turn.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+        if path.is_file() {
+            return Ok(path);
+        }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
-        let (tmp, mut file) = tempfile_in(dir)?;
+        let tmp = tempfile_in(dir);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
@@ -72,31 +118,11 @@ impl Cache {
     }
 }
 
-fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
+fn tempfile_in(dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    create_tempfile_in(dir, &COUNTER)
-}
-
-fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, File)> {
-    // An interrupted writer can leave a file behind, and process IDs are
-    // reused. Keep it intact and try a new name rather than failing a miss.
-    for _ in 0..128 {
-        let n = counter.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".tmp-{}-{n}", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not create a unique cache staging file after 128 attempts",
-    ))
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".tmp-{}-{n}", std::process::id()))
 }
 
 #[cfg(test)]
@@ -138,6 +164,127 @@ mod tests {
     }
 
     #[test]
+    fn cloned_caches_share_a_miss_without_blocking_other_keys() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Controlled {
+            conversions: AtomicUsize,
+            entered: mpsc::Sender<()>,
+            finish: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Converter for Controlled {
+            fn id(&self) -> &'static str {
+                "test.controlled"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                if input == b"same" && self.conversions.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.entered.send(())?;
+                    self.finish
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))?;
+                }
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let clone = cache.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let converter = Controlled {
+            conversions: AtomicUsize::new(0),
+            entered: entered_tx,
+            finish: Mutex::new(finish_rx),
+        };
+        let key = CacheKey::new(&converter, b"same");
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| cache.get_or_convert(&converter, b"same"));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| clone.get_or_convert(&converter, b"same"));
+            let limit = Instant::now() + Duration::from_secs(5);
+            let joined_gate = loop {
+                if cache
+                    .active_misses
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .is_some_and(|gate| Arc::strong_count(gate) == 3)
+                {
+                    break true;
+                }
+                if Instant::now() >= limit {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            let (other_tx, other_rx) = mpsc::channel();
+            let cache_ref = &cache;
+            let converter_ref = &converter;
+            scope.spawn(move || {
+                let result = cache_ref.get_or_convert(converter_ref, b"other");
+                let _ = other_tx.send(result);
+            });
+            let other = other_rx.recv_timeout(Duration::from_secs(5));
+            // Release the first converter before asserting, even on failure.
+            let _ = finish_tx.send(());
+            assert!(
+                joined_gate,
+                "the second request must join the same-key gate"
+            );
+            assert_eq!(std::fs::read(other.unwrap().unwrap()).unwrap(), b"OTHER");
+            let first = first.join().unwrap().unwrap();
+            assert_eq!(first, second.join().unwrap().unwrap());
+            assert_eq!(std::fs::read(first).unwrap(), b"SAME");
+        });
+        assert_eq!(converter.conversions.load(Ordering::Relaxed), 1);
+        assert!(cache.active_misses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn miss_tickets_keep_gate_until_last_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&conv, b"same");
+        let first = cache.begin_miss(key);
+        let second = cache.begin_miss(key);
+        assert!(Arc::ptr_eq(first.turn.as_ref().unwrap(), second.turn.as_ref().unwrap()));
+        drop(first);
+        {
+            let active = cache.active_misses.lock().unwrap();
+            assert_eq!(Arc::strong_count(active.get(&key).unwrap()), 2);
+        }
+        drop(second);
+        assert!(cache.active_misses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_ticket_drops_remove_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let key = CacheKey::new(&conv, b"same");
+        for _ in 0..1000 {
+            let first = cache.begin_miss(key);
+            let second = cache.begin_miss(key);
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                scope.spawn(|| { barrier.wait(); drop(first); });
+                scope.spawn(|| { barrier.wait(); drop(second); });
+                barrier.wait();
+            });
+            assert!(cache.active_misses.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn failed_publication_removes_the_staging_file() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
@@ -154,65 +301,11 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
-    }
-
-    #[test]
-    fn staging_retries_collisions_without_changing_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let counter = AtomicU64::new(0);
-        for n in 0..2 {
-            std::fs::write(
-                dir.path().join(format!(".tmp-{}-{n}", std::process::id())),
-                b"stale",
-            )
-            .unwrap();
-        }
-
-        let (path, mut file) = create_tempfile_in(dir.path(), &counter).unwrap();
-        file.write_all(b"fresh").unwrap();
-        drop(file);
-        assert_eq!(
-            path.file_name().unwrap(),
-            format!(".tmp-{}-2", std::process::id()).as_str()
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
-        for n in 0..2 {
-            assert_eq!(
-                std::fs::read(dir.path().join(format!(".tmp-{}-{n}", std::process::id()))).unwrap(),
-                b"stale"
-            );
-        }
-        assert_eq!(counter.load(Ordering::Relaxed), 3);
-    }
-
-    #[test]
-    fn staging_collision_retries_are_bounded() {
-        let dir = tempfile::tempdir().unwrap();
-        let counter = AtomicU64::new(0);
-        for n in 0..128 {
-            std::fs::write(
-                dir.path().join(format!(".tmp-{}-{n}", std::process::id())),
-                b"stale",
-            )
-            .unwrap();
-        }
-
-        let error = create_tempfile_in(dir.path(), &counter).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(counter.load(Ordering::Relaxed), 128);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 128);
-    }
-
-    #[test]
-    fn staging_does_not_retry_other_io_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let counter = AtomicU64::new(0);
-        let missing = dir.path().join("missing");
-
-        let error = create_tempfile_in(&missing, &counter).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert_eq!(counter.load(Ordering::Relaxed), 1);
-        assert!(!missing.exists());
+        assert!(cache.active_misses.lock().unwrap().is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(cache.get_or_convert(&conv, b"abc").unwrap(), path);
+        assert_eq!(std::fs::read(path).unwrap(), b"ABC");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]

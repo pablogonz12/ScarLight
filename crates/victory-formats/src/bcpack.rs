@@ -9,8 +9,8 @@
 //! back references (to one of the last 256 blocks, or to a per-format
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
-//! the BC7 control codes and the dictionaries are constants of the format.
-//! This local build does not bundle those tables; callers must supply them.
+//! the BC7 control codes and the dictionaries are constants of the format,
+//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
 use std::fmt;
 
@@ -77,25 +77,131 @@ struct Bc7Ix {
     ix: [[i16; 16]; 2],
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Symbol {
+    value: u8,
+    freq: u16,
+    start: u16,
+}
+
+#[derive(Clone, Copy)]
+enum Window {
+    Single(Symbol),
+    Mixed(u8),
+}
+
+/// One bit at each transition to the next symbol. Rank the slot within its
+/// 64-bit word to resolve a mixed window without scanning or dividing.
+#[derive(Clone, Copy, Default)]
+struct MixedWindow {
+    /// Symbol before each word's first transition.
+    before: [u8; 4],
+    transitions: [u64; 4],
+}
+
+struct Model {
+    windows: [Window; 256],
+    mixed: Box<[MixedWindow]>,
+    symbols: Box<[Symbol]>,
+}
+
+impl Model {
+    fn new(frequencies: &[u16]) -> Result<Self, Error> {
+        if frequencies.contains(&0) {
+            return Err(Error("a model has an empty bucket"));
+        }
+        let total: u32 = frequencies
+            .iter()
+            .enumerate()
+            .map(|(bucket, &f)| u32::from(f) << bucket.saturating_sub(1))
+            .sum();
+        if total != 1 << 16 {
+            return Err(Error("a model does not tile 65536"));
+        }
+
+        let mut pages = [MixedWindow::default(); 256];
+        let mut symbols = Vec::with_capacity(1 << (frequencies.len() - 1));
+        let mut start = 0usize;
+        for (bucket, &freq) in frequencies.iter().enumerate() {
+            for _ in 0..1 << bucket.saturating_sub(1) {
+                let value = symbols.len() as u8;
+                if value != 0 {
+                    pages[start >> 8].transitions[start >> 6 & 3] |= 1 << (start & 63);
+                }
+                // Slot 0 maps to symbol zero, but its rANS range starts at 1.
+                let skip = u16::from(value == 0);
+                symbols.push(Symbol {
+                    value,
+                    freq: freq - skip,
+                    start: start as u16 + skip,
+                });
+                start += usize::from(freq);
+            }
+        }
+
+        let mut value = 0;
+        let mut mixed = Vec::new();
+        let windows = pages.map(|mut page| {
+            let first = value + (page.transitions[0] & 1) as u8;
+            for (before, transitions) in page.before.iter_mut().zip(page.transitions) {
+                *before = value;
+                value += transitions.count_ones() as u8;
+            }
+            if value == first {
+                Window::Single(symbols[usize::from(value)])
+            } else {
+                // At most 255 transitions, hence at most 255 mixed windows per model.
+                let index = mixed.len() as u8;
+                mixed.push(page);
+                Window::Mixed(index)
+            }
+        });
+        Ok(Self {
+            windows,
+            mixed: mixed.into_boxed_slice(),
+            symbols: symbols.into_boxed_slice(),
+        })
+    }
+
+    fn lookup(&self, slot: u16) -> Symbol {
+        match self.windows[usize::from(slot >> 8)] {
+            Window::Single(symbol) => symbol,
+            Window::Mixed(index) => {
+                let page = &self.mixed[usize::from(index)];
+                let word = usize::from(slot >> 6 & 3);
+                let through_slot = page.transitions[word] << (63 - (slot & 63));
+                self.symbols[usize::from(page.before[word]) + through_slot.count_ones() as usize]
+            }
+        }
+    }
+
+    /// The symbol owning `slot`, found by scanning the model's ranges: the
+    /// buckets as they were laid out before the windows above
+    /// (`VICTORY_BCPACK_WINDOWS=0`).
+    fn lookup_scan(&self, slot: u16) -> Symbol {
+        let slot = u32::from(slot);
+        self.symbols
+            .iter()
+            .copied()
+            .find(|s| {
+                let start = u32::from(s.start);
+                start <= slot && slot < start + u32::from(s.freq)
+            })
+            // Slot 0 is never encoded; the old path read it as symbol 0 too.
+            .unwrap_or(self.symbols[0])
+    }
+}
+
+/// `VICTORY_BCPACK_WINDOWS=0` resolves slots by scanning the model's ranges
+/// instead of through the window table.
+fn scan_lookups() -> bool {
+    static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCAN.get_or_init(|| std::env::var_os("VICTORY_BCPACK_WINDOWS").is_some_and(|v| v == "0"))
+}
+
 /// The format's constant tables.
 pub struct Tables {
-    freq: [[u32; BUCKETS]; MODELS],
-    /// Each bucket's first slot; 65536 past the model's last, and one more
-    /// 65536 at the end so a bucket always has a next start.
-    start: [[u32; BUCKETS + 1]; MODELS],
-    /// Per model, the bucket of the first slot of each 256-slot window: the
-    /// search for a slot's bucket starts there and seldom moves on.
-    bucket: Box<[[u8; 256]; MODELS]>,
-    /// For [`lanes_avx2`], per model and 256-slot window: the start and
-    /// frequency of the bucket of the window's first slot (bits 0-15, 16-31),
-    /// the next bucket's frequency (32-47), the first bucket (48-51), where
-    /// in the window the next bucket starts (52-60; 256: not in it), and
-    /// whether a third bucket starts in it too (61).
-    window: Box<[u64]>,
-    /// For [`lanes_avx2`], per model and bucket: start | frequency << 16.
-    span: Box<[u32]>,
-    /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
-    recip: [[u64; BUCKETS]; MODELS],
+    models: Vec<Model>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -127,65 +233,28 @@ impl Reader<'_> {
 }
 
 impl Tables {
+    /// The tables VIctory ships with.
+    pub fn builtin() -> Result<Tables, Error> {
+        Tables::parse(include_bytes!("bcpack-tables.bin"))
+    }
+
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, then 32
+    /// i16 in the first entry, the 2 u8 again and 16 + 15 i16 in the
+    /// others). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
         let mut r = Reader(bytes);
-        let mut freq = [[0u32; BUCKETS]; MODELS];
-        let mut start = [[0u32; BUCKETS + 1]; MODELS];
-        let mut bucket = Box::new([[0u8; 256]; MODELS]);
-        let mut recip = [[0u64; BUCKETS]; MODELS];
+        let mut models = Vec::with_capacity(MODELS);
         for m in 0..MODELS {
-            for f in &mut freq[m] {
-                *f = u32::from(r.u16());
-            }
-            // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
-            let used = m / 16 + 2;
-            let mut at = 0u32;
-            for b in 0..used {
-                if freq[m][b] == 0 {
-                    return Err(Error("a model has an empty bucket"));
-                }
-                start[m][b] = at;
-                recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
-                at += freq[m][b] << b.saturating_sub(1);
-            }
-            if at != 1 << 16 {
-                return Err(Error("a model does not tile 65536"));
-            }
-            start[m][used..].fill(1 << 16);
-            for (window, b) in bucket[m].iter_mut().enumerate() {
-                let first = (window as u32) << 8;
-                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
-            }
-        }
-        let mut window = vec![0u64; MODELS * 256];
-        let mut span = vec![0u32; MODELS * BUCKETS];
-        for m in 0..MODELS {
-            for b in 0..BUCKETS {
-                span[m * BUCKETS + b] = (start[m][b] & 0xffff) | freq[m][b] << 16;
-            }
-            for (w, &b0) in bucket[m].iter().enumerate() {
-                let (b0, first) = (usize::from(b0), (w as u32) << 8);
-                // Buckets in use start below 65536 and have frequencies below it.
-                let next = start[m][b0 + 1];
-                let (o, f1) = if next < first + 256 {
-                    (next - first, freq[m][b0 + 1])
-                } else {
-                    (256, 0)
-                };
-                let third = b0 + 2 <= BUCKETS && start[m][b0 + 2] < first + 256;
-                window[m * 256 + w] = u64::from(start[m][b0] | freq[m][b0] << 16)
-                    | u64::from(f1 | (b0 as u32) << 16 | o << 20 | u32::from(third) << 29) << 32;
-            }
+            let frequencies: [u16; BUCKETS] = std::array::from_fn(|_| r.u16());
+            models.push(Model::new(&frequencies[..m / 16 + 2])?);
         }
         let rank1 = r.bytes();
         let rank3a = r.bytes();
@@ -233,7 +302,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|entry| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -245,22 +314,23 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // The first entry's 32 indices follow its widths; every other
+                // repeats the widths first (unused), which leaves 15 slots for
+                // set 1: no entry uses it (0 bits).
+                let slots = if entry == 0 {
+                    ix.ix.as_flattened_mut().len()
+                } else {
+                    r.u16();
+                    31
+                };
+                for v in &mut ix.ix.as_flattened_mut()[..slots] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
             })
             .collect();
         Ok(Tables {
-            freq,
-            start,
-            window: window.into(),
-            span: span.into(),
-            bucket,
-            recip,
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -281,10 +351,6 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_impl(bc, src, dst, tables, false)
-}
-
-fn decode_impl(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, scalar: bool) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -304,12 +370,8 @@ fn decode_impl(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, scalar: bool
     };
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
-    if scalar {
-        let mut next = src.iter().copied();
-        lanes_scalar(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    } else {
-        lanes(tables, widths, per, blocks, src, &mut records)?;
-    }
+    let mut next = src.iter().copied();
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -385,24 +447,17 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
-            let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
+            let slot = x as u16;
+            let model = &t.models[usize::from(self.model)];
+            let sym = if scan_lookups() {
+                model.lookup_scan(slot)
             } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
+                model.lookup(slot)
             };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
+            self.x = ((x >> 16) * u32::from(sym.freq))
+                .wrapping_add(u32::from(slot))
+                .wrapping_sub(u32::from(sym.start));
+            self.out = Some(sym.value);
         } else if self.left != 0 {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
@@ -419,67 +474,11 @@ impl Lane {
     }
 }
 
-/// The bucket holding `slot` (below 65536): the last whose start is at or
-/// below it. The window table gives the bucket of the window's first slot;
-/// later buckets that start inside the window are stepped over.
-#[inline]
-fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
-    while start[b + 1] <= slot {
-        b += 1;
-    }
-    b
-}
-
-/// Whether [`lanes_avx2`] can run: the CPU's features, one or two records a block.
-#[cfg(target_arch = "x86_64")]
-fn vector_lanes(per: usize) -> bool {
-    per <= 2
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("popcnt")
-        && std::is_x86_feature_detected!("lzcnt")
-}
-
-/// Whether this CPU can use the vector decoder for the supported BC formats.
-pub fn uses_vector_lanes() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    { vector_lanes(2) }
-    #[cfg(not(target_arch = "x86_64"))]
-    { false }
-}
-
-/// [`lanes_scalar`] from `src`, through [`lanes_avx2`] where it can run: the
-/// same symbols from the same bytes either way.
-fn lanes(
-    t: &Tables,
-    widths: &[u8],
-    per: usize,
-    blocks: usize,
-    src: &[u8],
-    records: &mut [u8],
-) -> Result<(), Error> {
-    #[cfg(target_arch = "x86_64")]
-    if vector_lanes(per) {
-        let mut next = records.chunks_exact_mut(widths.len() * per);
-        // SAFETY: the CPU has the features.
-        return unsafe {
-            lanes_avx2(t, widths, per, blocks, src, |s| {
-                next.next().unwrap().copy_from_slice(s)
-            })
-        };
-    }
-    let mut next = src.iter().copied();
-    lanes_scalar(t, widths, per, blocks, |_| next.next(), records)
-}
-
 /// Decodes `per` symbols per block on every lane into `records` (one record
-/// of `widths.len() * per` symbols per block), one lane step at a time, taking
-/// each byte from `fetch` (given the lane that takes it) in the order of the
-/// schedule: each round the lanes step in order and take at most 8 bytes
-/// between them. BC1 roughly 30-60 MB/s, BC7 15-20 MB/s on one core; the
-/// tests' encoder schedules its lanes' bytes through it.
-fn lanes_scalar(
+/// of `widths.len() * per` symbols per block), taking input from `fetch`
+/// (given the lane that takes the byte) in the order of the schedule: each
+/// round the lanes step in order and take at most 8 bytes between them.
+fn lanes(
     t: &Tables,
     widths: &[u8],
     per: usize,
@@ -540,343 +539,6 @@ fn lanes_scalar(
         }
     }
     Ok(())
-}
-
-/// Per mask of 8 lanes: each lane's rank among those in it (a byte shuffle
-/// index), 0x80 (a zero) for the others.
-#[cfg(target_arch = "x86_64")]
-const RANK: [u64; 256] = {
-    let mut table = [0u64; 256];
-    let mut m = 0;
-    while m < 256 {
-        let (mut j, mut rank, mut v) = (0, 0u64, 0u64);
-        while j < 8 {
-            if m >> j & 1 != 0 {
-                v |= rank << (8 * j);
-                rank += 1;
-            } else {
-                v |= 0x80 << (8 * j);
-            }
-            j += 1;
-        }
-        table[m] = v;
-        m += 1;
-    }
-    table
-};
-
-/// [`lanes_scalar`] eight lanes to a vector, for one or two records a block,
-/// handing each block's records (`widths.len() * per` bytes, laid out as
-/// there) to `block` as soon as they are complete. A round's steps come first,
-/// every lane at once, then its bytes and symbols are handed out by lane masks
-/// in lane order. That is the same as there: a lane's step reads only its own
-/// state, which no other lane's fetch or delivery in the round touches.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt,lzcnt")]
-unsafe fn lanes_avx2(
-    t: &Tables,
-    widths: &[u8],
-    per: usize,
-    blocks: usize,
-    src: &[u8],
-    mut block: impl FnMut(&[u8]),
-) -> Result<(), Error> {
-    use std::arch::x86_64::*;
-    let n = widths.len();
-    let full = (1u32 << n) - 1;
-    let mut lane_width = [0u32; 16];
-    for (w, &v) in lane_width.iter_mut().zip(widths) {
-        *w = v.into();
-    }
-    // SAFETY: the CPU has the features; the loads and stores are of 8 lanes
-    // from 0 or 8 in arrays of 16; the gathers stay in their tables (models
-    // below 128, windows below 256, buckets below 9).
-    unsafe {
-        let lane_bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
-        let sign = _mm256_set1_epi32(i32::MIN);
-        let zero = _mm256_setzero_si256();
-        let ones = _mm256_set1_epi32(-1);
-        let one = _mm256_set1_epi32(1);
-        let two = _mm256_set1_epi32(2);
-        let three = _mm256_set1_epi32(3);
-        let low = _mm256_set1_epi32(LOW as i32);
-        let k_ffff = _mm256_set1_epi32(0xffff);
-        let k_10 = _mm256_set1_epi32(0x10);
-        let k_20 = _mm256_set1_epi32(0x20);
-        let order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
-        let k_ff = _mm256_set1_epi32(0xff);
-        let pack_order = _mm256_setr_epi32(0, 4, 1, 5, 0, 0, 0, 0);
-        let windows = t.window.as_ptr().cast::<i64>();
-        let spans = t.span.as_ptr().cast::<i32>();
-        let starts = t.start.as_ptr().cast::<i32>();
-        // a > b, unsigned.
-        macro_rules! above {
-            ($a:expr, $b:expr) => {
-                _mm256_cmpgt_epi32(_mm256_xor_si256($a, sign), _mm256_xor_si256($b, sign))
-            };
-        }
-        // Half `h` of a lane mask as a vector mask, and back.
-        macro_rules! sel {
-            ($bits:expr, $h:expr) => {{
-                let m = _mm256_set1_epi32((($bits >> (8 * $h)) & 0xff) as i32);
-                _mm256_cmpeq_epi32(_mm256_and_si256(m, lane_bits), lane_bits)
-            }};
-        }
-        macro_rules! back {
-            ($v:expr, $h:expr) => {
-                ((_mm256_movemask_ps(_mm256_castsi256_ps($v)) as u32) & 0xff) << (8 * $h)
-            };
-        }
-        let width = [
-            _mm256_loadu_si256(lane_width.as_ptr().cast()),
-            _mm256_loadu_si256(lane_width.as_ptr().add(8).cast()),
-        ];
-        let mut x = [zero; 2];
-        let mut left = [zero; 2];
-        let mut model = [zero; 2];
-        let mut phase = [zero; 2];
-        // The latched bytes, the decoded symbols, the record's delivered ones.
-        let mut byte = [zero; 2];
-        let mut sym = [zero; 2];
-        let mut rec = [zero; 2];
-        let (mut need, mut latch, mut out, mut stalled) = (full, 0u32, 0u32, 0u32);
-        let (mut long, mut reset, mut p3) = (0u32, 0u32, 0u32);
-        let (mut pos, mut read, mut done, mut idle) = (0, 0, 0u32, 0);
-        // The record's symbols as bytes, in lane order.
-        macro_rules! packed {
-            () => {{
-                let p = _mm256_packus_epi32(
-                    _mm256_and_si256(rec[0], k_ff),
-                    _mm256_and_si256(rec[1], k_ff),
-                );
-                let p = _mm256_packus_epi16(p, p);
-                _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(p, pack_order))
-            }};
-        }
-        // With two records a block the first waits for the second: lane j's
-        // two symbols sit side by side.
-        let mut first_rec = _mm_setzero_si128();
-        while pos < blocks * per {
-            let active = full & !stalled;
-            // Headers and lengths: a step only with a byte latched.
-            let head = active & !p3 & latch;
-            let pay = active & p3;
-            for h in 0..2 {
-                if (head >> (8 * h)) & 0xff != 0 {
-                    let hm = sel!(head, h);
-                    let (b, ph, l) = (byte[h], phase[h], left[h]);
-                    let ph0 = _mm256_and_si256(hm, _mm256_cmpeq_epi32(ph, zero));
-                    let ph1 = _mm256_and_si256(hm, _mm256_cmpeq_epi32(ph, one));
-                    let ph2 = _mm256_and_si256(hm, _mm256_cmpeq_epi32(ph, two));
-                    let lg = sel!(long, h);
-                    let ph1l = _mm256_and_si256(ph1, lg);
-                    let ph1s = _mm256_andnot_si256(lg, ph1);
-                    let to3 = _mm256_or_si256(ph1s, ph2);
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = _mm256_sub_epi32(width[h], _mm256_srli_epi32(b, 6));
-                    let m = _mm256_or_si256(
-                        _mm256_slli_epi32(group, 4),
-                        _mm256_and_si256(b, _mm256_set1_epi32(15)),
-                    );
-                    model[h] = _mm256_blendv_epi8(model[h], m, ph0);
-                    let mut nl = _mm256_blendv_epi8(l, zero, ph0);
-                    nl = _mm256_blendv_epi8(nl, b, ph1l);
-                    nl = _mm256_blendv_epi8(nl, _mm256_add_epi32(b, one), ph1s);
-                    let long_len = _mm256_add_epi32(
-                        _mm256_or_si256(_mm256_slli_epi32(b, 8), l),
-                        _mm256_set1_epi32(257),
-                    );
-                    left[h] = _mm256_blendv_epi8(nl, long_len, ph2);
-                    let np = _mm256_blendv_epi8(ph, one, ph0);
-                    phase[h] = _mm256_blendv_epi8(_mm256_blendv_epi8(np, two, ph1l), three, to3);
-                    let first = back!(ph0, h);
-                    let r = back!(_mm256_cmpeq_epi32(_mm256_and_si256(b, k_10), k_10), h);
-                    let g = back!(_mm256_cmpeq_epi32(_mm256_and_si256(b, k_20), k_20), h);
-                    reset = (reset & !first) | (r & first);
-                    long = (long & !first) | (g & first);
-                    p3 |= back!(to3, h);
-                }
-                if (pay >> (8 * h)) & 0xff == 0 {
-                    continue;
-                }
-                let p = sel!(pay, h);
-                let lat = sel!(latch, h);
-                let xo = x[h];
-                // Below 2^24 with a byte latched: the byte goes in.
-                let rn = _mm256_and_si256(_mm256_and_si256(above!(low, xo), lat), p);
-                let x2 =
-                    _mm256_blendv_epi8(xo, _mm256_or_si256(_mm256_slli_epi32(xo, 8), byte[h]), rn);
-                let l2 = _mm256_add_epi32(left[h], rn);
-                let lat2 = _mm256_andnot_si256(rn, lat);
-                let lnz = _mm256_xor_si256(_mm256_cmpeq_epi32(l2, zero), ones);
-                let need_v = _mm256_andnot_si256(lat2, lnz);
-                let dec = _mm256_and_si256(above!(x2, low), p);
-                let store = _mm256_and_si256(_mm256_andnot_si256(dec, lnz), p);
-                let end = _mm256_andnot_si256(dec, _mm256_andnot_si256(lnz, p));
-                // The symbol, for every lane; kept where `dec`. The window
-                // entries come in lanes 0 1 4 5 and 2 3 6 7; the shuffles undo that.
-                let slot = _mm256_and_si256(x2, k_ffff);
-                let w =
-                    _mm256_add_epi32(_mm256_slli_epi32(model[h], 8), _mm256_srli_epi32(slot, 8));
-                let wp = _mm256_permutevar8x32_epi32(w, order);
-                let g0 = _mm256_castsi256_ps(_mm256_i32gather_epi64::<8>(
-                    windows,
-                    _mm256_castsi256_si128(wp),
-                ));
-                let g1 = _mm256_castsi256_ps(_mm256_i32gather_epi64::<8>(
-                    windows,
-                    _mm256_extracti128_si256::<1>(wp),
-                ));
-                let lo = _mm256_castps_si256(_mm256_shuffle_ps::<0b10_00_10_00>(g0, g1));
-                let hi = _mm256_castps_si256(_mm256_shuffle_ps::<0b11_01_11_01>(g0, g1));
-                let b0 = _mm256_and_si256(_mm256_srli_epi32(hi, 16), _mm256_set1_epi32(15));
-                let o = _mm256_and_si256(_mm256_srli_epi32(hi, 20), _mm256_set1_epi32(0x1ff));
-                let up = _mm256_xor_si256(
-                    _mm256_cmpgt_epi32(o, _mm256_and_si256(slot, _mm256_set1_epi32(0xff))),
-                    ones,
-                );
-                let mut b = _mm256_sub_epi32(b0, up);
-                let next_start =
-                    _mm256_add_epi32(_mm256_and_si256(slot, _mm256_set1_epi32(0xff00)), o);
-                let mut s = _mm256_blendv_epi8(_mm256_and_si256(lo, k_ffff), next_start, up);
-                let mut f =
-                    _mm256_blendv_epi8(_mm256_srli_epi32(lo, 16), _mm256_and_si256(hi, k_ffff), up);
-                // A third bucket in the window: step through the starts.
-                let third = _mm256_and_si256(dec, _mm256_srai_epi32(_mm256_slli_epi32(hi, 2), 31));
-                if _mm256_movemask_ps(_mm256_castsi256_ps(third)) != 0 {
-                    let mut bl = b0;
-                    let row = _mm256_mullo_epi32(model[h], _mm256_set1_epi32(BUCKETS as i32 + 1));
-                    loop {
-                        let next = _mm256_i32gather_epi32::<4>(
-                            starts,
-                            _mm256_add_epi32(row, _mm256_add_epi32(bl, one)),
-                        );
-                        let advance = _mm256_andnot_si256(above!(next, slot), third);
-                        if _mm256_movemask_ps(_mm256_castsi256_ps(advance)) == 0 {
-                            break;
-                        }
-                        bl = _mm256_sub_epi32(bl, advance);
-                    }
-                    let at9 = _mm256_add_epi32(
-                        _mm256_mullo_epi32(model[h], _mm256_set1_epi32(BUCKETS as i32)),
-                        bl,
-                    );
-                    let sp = _mm256_i32gather_epi32::<4>(spans, at9);
-                    b = _mm256_blendv_epi8(b, bl, third);
-                    s = _mm256_blendv_epi8(s, _mm256_and_si256(sp, k_ffff), third);
-                    f = _mm256_blendv_epi8(f, _mm256_srli_epi32(sp, 16), third);
-                }
-                let is0 = _mm256_cmpeq_epi32(b, zero);
-                let offset = _mm256_sub_epi32(slot, s);
-                // Exact: with offset and f below 2^16 a quotient sits at least
-                // 2^-17 (relative) below the next integer; f32 rounds by 2^-24.
-                let q = _mm256_cvttps_epi32(_mm256_div_ps(
-                    _mm256_cvtepi32_ps(offset),
-                    _mm256_cvtepi32_ps(f),
-                ));
-                let symbol = _mm256_andnot_si256(
-                    is0,
-                    _mm256_add_epi32(_mm256_sllv_epi32(one, _mm256_sub_epi32(b, one)), q),
-                );
-                let fv = _mm256_blendv_epi8(f, _mm256_sub_epi32(f, one), is0);
-                let rem = _mm256_blendv_epi8(
-                    _mm256_sub_epi32(offset, _mm256_mullo_epi32(q, f)),
-                    _mm256_sub_epi32(slot, one),
-                    is0,
-                );
-                let xn = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_srli_epi32(x2, 16), fv), rem);
-                // The carried state: the decoded one, the read one, or (the
-                // fragment ending) the one from before the step, or 0 with a reset.
-                let xr = _mm256_blendv_epi8(xo, zero, _mm256_and_si256(end, sel!(reset, h)));
-                x[h] = _mm256_blendv_epi8(_mm256_blendv_epi8(xr, x2, store), xn, dec);
-                left[h] = l2;
-                sym[h] = _mm256_blendv_epi8(sym[h], symbol, dec);
-                phase[h] = _mm256_andnot_si256(end, phase[h]);
-                let pb = back!(p, h);
-                latch &= !back!(rn, h);
-                out |= back!(dec, h);
-                let need_h = _mm256_blendv_epi8(need_v, _mm256_xor_si256(lat2, ones), end);
-                need = (need & !pb) | (back!(need_h, h) & pb);
-                p3 &= !back!(end, h);
-            }
-            latch &= !head;
-            need |= head;
-            // The round's bytes: the first 8 asking lanes (not waiting with a
-            // delivered symbol) take one each; asking lanes after them stall.
-            let waiting = out & done;
-            let want = need & !waiting;
-            let rest = src.len() - read;
-            let asking = want.count_ones() as usize;
-            let k = asking.min(ROUND_BYTES).min(rest);
-            let mut take = want;
-            for _ in k..asking {
-                take &= !(1 << (31 - take.leading_zeros()));
-            }
-            stalled = waiting;
-            if k == ROUND_BYTES {
-                stalled |= need & !((2u32 << (31 - take.leading_zeros())) - 1);
-            }
-            if k > 0 {
-                let word = if rest >= 8 {
-                    u64::from_le_bytes(src[read..read + 8].try_into().unwrap())
-                } else {
-                    let mut w = [0u8; 8];
-                    w[..rest].copy_from_slice(&src[read..]);
-                    u64::from_le_bytes(w)
-                };
-                let first = u64::from((take & 0xff).count_ones());
-                let ctrl = _mm_set_epi64x(
-                    (RANK[(take >> 8) as usize & 0xff] + first * 0x0101_0101_0101_0101) as i64,
-                    RANK[take as usize & 0xff] as i64,
-                );
-                let bytes = _mm_shuffle_epi8(_mm_cvtsi64_si128(word as i64), ctrl);
-                byte[0] = _mm256_blendv_epi8(byte[0], _mm256_cvtepu8_epi32(bytes), sel!(take, 0));
-                byte[1] = _mm256_blendv_epi8(
-                    byte[1],
-                    _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(bytes)),
-                    sel!(take, 1),
-                );
-                latch |= take;
-                read += k;
-            }
-            // The round's symbols.
-            let deliver = out & !stalled;
-            if deliver != 0 {
-                rec[0] = _mm256_blendv_epi8(rec[0], sym[0], sel!(deliver, 0));
-                rec[1] = _mm256_blendv_epi8(rec[1], sym[1], sel!(deliver, 1));
-                out &= !deliver;
-                done |= deliver;
-            }
-            let mut moved = deliver != 0;
-            if done == full {
-                let bytes = packed!();
-                if per == 1 {
-                    let mut buf = [0u8; 16];
-                    _mm_storeu_si128(buf.as_mut_ptr().cast(), bytes);
-                    block(&buf[..n]);
-                } else if pos % 2 == 0 {
-                    first_rec = bytes;
-                } else {
-                    let mut buf = [0u8; 32];
-                    _mm_storeu_si128(buf.as_mut_ptr().cast(), _mm_unpacklo_epi8(first_rec, bytes));
-                    _mm_storeu_si128(
-                        buf.as_mut_ptr().add(16).cast(),
-                        _mm_unpackhi_epi8(first_rec, bytes),
-                    );
-                    block(&buf[..2 * n]);
-                }
-                pos += 1;
-                done = 0;
-                moved = true;
-            }
-            // Nothing read and nothing delivered for a few rounds: no lane can go on.
-            idle = if k > 0 || moved { 0 } else { idle + 1 };
-            if idle > 3 {
-                return Err(Error("the stream ends early or is corrupt"));
-            }
-        }
-        Ok(())
-    }
 }
 
 // Blocks.
@@ -1028,24 +690,16 @@ fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
     v
 }
 
-/// Indices along the endpoint line -> BC4 codes.
+/// Indices along the endpoint line -> BC1 and BC4 codes.
+const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
 const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 
 fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    // Eight indices along the line (low two bits of each byte) -> BC1 codes
-    // 0 2 3 1 (high bit h ^ l, low bit h), packed into 16 bits.
-    let codes = |x: u64| {
-        let ones = 0x0101_0101_0101_0101;
-        let (l, h) = (x & ones, x >> 1 & ones);
-        let mut c = (h ^ l) << 1 | h;
-        c = (c | c >> 6) & 0x000f_000f_000f_000f;
-        c = (c | c >> 12) & 0x0000_00ff_0000_00ff;
-        ((c | c >> 24) & 0xffff) as u32
-    };
-    let half = |at: usize| u64::from_le_bytes(ix[at..at + 8].try_into().unwrap());
-    let bits = codes(half(0)) | codes(half(8)) << 16;
+    let bits = (0..16).fold(0, |acc, p| {
+        acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
+    });
     out[..2].copy_from_slice(&c0.to_le_bytes());
     out[2..4].copy_from_slice(&c1.to_le_bytes());
     out[4..8].copy_from_slice(&bits.to_le_bytes());
@@ -1080,9 +734,20 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
-    let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    const PAIRS: [[i8; 2]; 256] = {
+        const fn half(v: u8) -> i8 {
+            let n = (v & 1) | ((v >> 1) & 2) | ((v >> 2) & 4) | ((v >> 3) & 8);
+            (n >> 1) as i8 ^ -((n & 1) as i8)
+        }
+        let mut pairs = [[0; 2]; 256];
+        let mut i = 0;
+        while i < 256 {
+            pairs[i] = [half(i as u8), half((i >> 1) as u8)];
+            i += 1;
+        }
+        pairs
+    };
+    let [even, odd] = PAIRS[usize::from(b)].map(i16::from);
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
@@ -1224,19 +889,16 @@ fn bc7<'a>(
         };
         // Rows the reference lacks build on its first row.
         let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
-        let columns = if prec[3] > 0 { 8 } else { 6 };
-        for c in 0..columns {
-            let p = prec[c / 2];
-            if p == 0 {
-                continue;
-            }
-            let mask = 0xffffu16 << (16 - p);
-            for (row, st) in stored.iter().enumerate().take(subsets) {
-                let v = st[c];
-                let residual =
-                    (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
-                let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                ep.rows[row][c] = base.wrapping_add(residual);
+        for (row, st) in stored.iter().take(subsets).enumerate() {
+            let base = &r.rows[if row < common { row } else { 0 }];
+            for c in 0..8 {
+                let p = prec[c / 2];
+                if p != 0 {
+                    let shift = 16 - p;
+                    let v = st[c];
+                    let residual = u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16;
+                    ep.rows[row][c] = ((base[c] >> shift).wrapping_add(residual)) << shift;
+                }
             }
         }
         let bits = BC7_INDEX[mode];
@@ -1295,8 +957,11 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
             continue;
         }
         let drop = u32::from(ch == 0 && pbits(mode));
-        for e in 0..ends {
-            w.put(field(e / 2, 2 * ch + e % 2, p) >> drop, u32::from(p) - drop);
+        let n = u32::from(p) - drop;
+        for row in 0..subsets {
+            let lo = field(row, 2 * ch, p) >> drop;
+            let hi = field(row, 2 * ch + 1, p) >> drop;
+            w.put(lo | (hi << n), 2 * n);
         }
     }
     match mode {
@@ -1304,22 +969,34 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         m if pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
         _ => {}
     }
-    let anchors: u16 = match subsets {
-        2 => 1 | 1 << ANCHOR2[part],
-        3 => 1 | 1 << ANCHOR3A[part] | 1 << ANCHOR3B[part],
-        _ => 1,
-    };
-    // A set's indices (at most 63 bits) gathered, then written at once: the
-    // same bits as one write each, an anchor's without its top bit.
     let mut indices = |set: usize| {
-        let bits = u32::from(ix.bits[set]);
-        let (mut v, mut n) = (0u64, 0);
-        for (p, &x) in ix.ix[set].iter().enumerate() {
-            let width = bits - u32::from(anchors >> p & 1);
-            v |= (u64::from(x as u16) & ((1 << width) - 1)) << n;
-            n += width;
+        // Pack full-width indices first, then remove the high bit at each
+        // anchor, highest position first so lower positions stay put.
+        let bits = ix.bits[set];
+        let values = &ix.ix[set];
+        let mut word = match bits {
+            2 => pack_indices::<2>(values),
+            3 => pack_indices::<3>(values),
+            _ => pack_indices::<4>(values),
+        };
+        let mut n = 16 * u32::from(bits);
+        let mut shorten = |anchor: u8| {
+            let at = u32::from((anchor + 1) * bits - 1);
+            let low = (1u64 << at) - 1;
+            word = (word & low) | ((word >> 1) & !low);
+            n -= 1;
+        };
+        match subsets {
+            2 => shorten(ANCHOR2[part]),
+            3 => {
+                let (a, b) = (ANCHOR3A[part], ANCHOR3B[part]);
+                shorten(a.max(b));
+                shorten(a.min(b));
+            }
+            _ => {}
         }
-        w.put(v, n);
+        shorten(0);
+        w.put(word, n);
     };
     match mode {
         4 => {
@@ -1333,6 +1010,12 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         _ => indices(0),
     }
     out.copy_from_slice(&w.v.to_le_bytes());
+}
+
+fn pack_indices<const BITS: u32>(values: &[i16; 16]) -> u64 {
+    values.iter().enumerate().fold(0, |word, (i, &v)| {
+        word | ((v as u64) & ((1 << BITS) - 1)) << (i as u32 * BITS)
+    })
 }
 
 // BC6H.
@@ -1586,9 +1269,14 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_shipped_tables_parse() {
+        assert!(super::Tables::builtin().is_ok());
+    }
+
     use super::*;
 
-    /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
+    /// Tables we made: uniform models, identity ranks, one BC7 control code,
     /// empty dictionaries.
     fn tables() -> Vec<u8> {
         let mut t = Vec::new();
@@ -1613,18 +1301,13 @@ mod tests {
         t
     }
 
-    /// A lane's symbols as one fragment: uniform model, rANS from 2^24, no
-    /// reset, so the lane keeps 2^24 when it ends.
-    fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
-        let f = 1u32 << (15 - width);
+    /// Encode from the terminal state backwards using the model's symbol ranges.
+    fn fragment(t: &Tables, model: usize, symbols: &[u8], reset: bool) -> Vec<u8> {
         let mut x = LOW;
         let mut bytes = Vec::new();
         for &s in symbols.iter().rev() {
-            let (freq, start) = if s == 0 {
-                (f - 1, 1)
-            } else {
-                (f, u32::from(s) * f)
-            };
+            let range = t.models[model].symbols[usize::from(s)];
+            let (freq, start) = (u32::from(range.freq), u32::from(range.start));
             while x >= (freq << 16) {
                 bytes.push(x as u8);
                 x >>= 8;
@@ -1633,7 +1316,7 @@ mod tests {
         }
         bytes.extend_from_slice(&x.to_le_bytes());
         bytes.reverse();
-        let mut out = vec![0];
+        let mut out = vec![(model & 15) as u8 | (u8::from(reset) << 4)];
         if bytes.len() > 256 {
             out[0] |= 0x20;
             let n = bytes.len() - 257;
@@ -1649,14 +1332,30 @@ mod tests {
     /// that has finished still asks: a filler fragment (two payload bytes)
     /// brings its state to 2^24 with a byte latched, which parks it for good.
     fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
+        stream_fragments(t, widths, per, records, usize::MAX)
+    }
+
+    fn stream_fragments(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        records: &[Vec<u8>],
+        fragment_symbols: usize,
+    ) -> Vec<u8> {
         let stride = widths.len() * per;
         let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
             .map(|j| {
                 let syms: Vec<u8> = records
                     .iter()
-                    .flat_map(|r| r[j * per..j * per + per].to_vec())
+                    .flat_map(|r| r[j * per..j * per + per].iter().copied())
                     .collect();
-                let mut bytes = fragment(widths[j], &syms);
+                let mut bytes = Vec::new();
+                let chunks = syms.chunks(fragment_symbols);
+                let count = chunks.len();
+                for (k, chunk) in chunks.enumerate() {
+                    let model = usize::from(widths[j]) * 16 + k % 16;
+                    bytes.extend(fragment(t, model, chunk, k + 1 < count));
+                }
                 bytes.extend([0, 1, 0, 0]);
                 bytes.into()
             })
@@ -1670,7 +1369,7 @@ mod tests {
             out.push(b);
             Some(b)
         };
-        lanes_scalar(t, widths, per, records.len(), fetch, &mut check).unwrap();
+        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
         assert_eq!(check, records.concat());
         out
     }
@@ -1718,7 +1417,8 @@ mod tests {
             .collect();
         let src = stream(&t, &BC4_LANES, 1, &records);
         let mut got = vec![0u8; records.len() * 12];
-        lanes(&t, &BC4_LANES, 1, records.len(), &src, &mut got).unwrap();
+        let mut next = src.iter().copied();
+        lanes(&t, &BC4_LANES, 1, records.len(), |_| next.next(), &mut got).unwrap();
         assert_eq!(got, records.concat());
     }
 
@@ -1783,7 +1483,15 @@ mod tests {
         assert!(Tables::parse(&[0; 16]).is_err());
         let mut no_tiling = tables();
         no_tiling[0] = 1;
-        assert!(Tables::parse(&no_tiling).is_err());
+        assert_eq!(
+            Tables::parse(&no_tiling).err(),
+            Some(Error("a model does not tile 65536"))
+        );
+        no_tiling[..2].fill(0);
+        assert_eq!(
+            Tables::parse(&no_tiling).err(),
+            Some(Error("a model has an empty bucket"))
+        );
     }
 
     #[test]
@@ -1807,11 +1515,8 @@ mod tests {
         }
     }
 
-    /// The window table finds the bucket a scan of the starts finds, for
-    /// every slot of every model, in our synthetic tables (whose
-    /// buckets are wide) and in tables whose buckets are one slot wide.
-    #[test]
-    fn bucket_lookup_matches_a_scan_of_the_starts() {
+    /// Buckets with single-slot frequencies exercise the mixed-window fallback.
+    fn narrow_tables() -> Vec<u8> {
         let mut narrow = tables();
         for m in 0..MODELS {
             // Buckets 1.. of one slot each where they fit; bucket 0 takes the rest.
@@ -1822,28 +1527,15 @@ mod tests {
                 narrow[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
             }
         }
-        for t in [
-            Tables::parse(&tables()).unwrap(),
-            Tables::parse(&narrow).unwrap(),
-        ] {
-            for model in 0..MODELS as u8 {
-                let start = &t.start[usize::from(model)];
-                for slot in 0..1u32 << 16 {
-                    let scan = start[1..].iter().filter(|&&s| s <= slot).count();
-                    assert_eq!(
-                        bucket_of(&t, model, slot),
-                        scan,
-                        "model {model} slot {slot}"
-                    );
-                }
-            }
-        }
+        // The smallest possible first bucket gives symbol zero a frequency of zero.
+        narrow[..2].copy_from_slice(&1u16.to_le_bytes());
+        narrow[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+        narrow
     }
 
     /// One rANS decode as first written: scan for the bucket, divide for the
     /// symbol, rebuild its frequency and start from the symbol.
-    fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
-        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
+    fn reference_decode(freq: &[u32; BUCKETS], start: &[u32; BUCKETS], x: u32) -> (u8, u32) {
         let slot = x & 0xffff;
         let b = start[1..BUCKETS].iter().filter(|&&s| s <= slot).count();
         let sym = match b {
@@ -1868,13 +1560,45 @@ mod tests {
     }
 
     /// A payload step decodes the symbol and state the first version did, for
-    /// every model and slot of our synthetic tables, at assorted states.
+    /// every model and slot, including mixed windows, at assorted states.
+    /// The window table must name the symbol a scan of the model's ranges
+    /// names, and give the same range: every model and every one of the
+    /// 65536 slots, in the shipped tables and in ours (wide and one-slot
+    /// buckets, including a zero-frequency first bucket).
+    #[test]
+    fn window_lookup_matches_a_scan_of_the_ranges() {
+        for t in [
+            Tables::builtin().unwrap(),
+            Tables::parse(&tables()).unwrap(),
+            Tables::parse(&narrow_tables()).unwrap(),
+        ] {
+            for (m, model) in t.models.iter().enumerate() {
+                for slot in 0..=u16::MAX {
+                    assert_eq!(model.lookup(slot), model.lookup_scan(slot), "model {m} slot {slot}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn payload_step_matches_the_reference_decode() {
-        for t in [
-            Tables::parse(&tables()).unwrap(),
+        for bytes in [
+            include_bytes!("bcpack-tables.bin").to_vec(),
+            tables(),
+            narrow_tables(),
         ] {
+            let t = Tables::parse(&bytes).unwrap();
+            let mut reader = Reader(&bytes);
             for model in 0..MODELS as u8 {
+                let freq = std::array::from_fn(|_| u32::from(reader.u16()));
+                let mut end = 0;
+                let start = std::array::from_fn(|b: usize| {
+                    let at = end;
+                    if b < usize::from(model / 16) + 2 {
+                        end += freq[b] << b.saturating_sub(1);
+                    }
+                    at
+                });
                 for high in [0x100u32, 0x1234, 0xffff] {
                     for slot in 0..1u32 << 16 {
                         let x = high << 16 | slot;
@@ -1889,7 +1613,7 @@ mod tests {
                             ..Default::default()
                         };
                         lane.step(&t).unwrap();
-                        let (sym, next) = reference_decode(&t, model, x);
+                        let (sym, next) = reference_decode(&freq, &start, x);
                         assert_eq!(
                             (lane.out, lane.x),
                             (Some(sym), next),
@@ -1925,114 +1649,132 @@ mod tests {
             .collect()
     }
 
+    const LAYOUTS: [(&[u8], usize); 6] = [
+        (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        (&BC4_LANES, 1),
+        (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    ];
+
     /// The fast paths decode exactly what one lane step at a time does, on
     /// every format's lane layout, with short and long fragments.
     #[test]
     fn every_layout_round_trips_through_the_lanes() {
         let t = Tables::parse(&tables()).unwrap();
-        let layouts: [(&[u8], usize); 6] = [
-            (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-            (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-            (&BC4_LANES, 1),
-            (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-            (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-            (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-        ];
-        for (widths, per) in layouts {
+        for (widths, per) in LAYOUTS {
             for blocks in [1, 2, 17, 300, 1000] {
                 let records = random_records(widths, per, blocks, false);
                 let src = stream(&t, widths, per, &records);
                 let mut got = vec![0u8; records.concat().len()];
-                lanes(&t, widths, per, blocks, &src, &mut got).unwrap();
+                let mut next = src.iter().copied();
+                lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
             }
         }
     }
 
     #[test]
-    fn scalar_and_selected_decoder_match() {
-        let t = Tables::parse(&tables()).unwrap();
-        let cases: [(u8, &[u8], usize, usize); 6] = [
-            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
-            (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
-            (4, &BC4_LANES, 1, 8),
-            (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
-            (6, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2, 16),
-            (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
+    fn fragmented_streams_match_original_decoder() {
+        let t = Tables::builtin().unwrap();
+        let controls: Vec<_> = (0..t.ctrl7.len()).filter(|&i| t.ctrl7[i] != 0).collect();
+        let goldens = [
+            (1, 0x902f48706898a802),
+            (3, 0xa00c319565a4e855),
+            (4, 0xcf17a5467f7386bb),
+            (5, 0x454337d8bb02bbbe),
+            (6, 0x2f974d9b46528ac9),
+            // This tree's BC7 dictionary holds 31 indices and unused widths,
+            // not 32, so its blocks differ from the table file the number
+            // above was taken from; the scan reference path gives this one.
+            (7, 0x9ad4c825f4f44acc),
         ];
-        for (bc, widths, per, size) in cases {
-            for blocks in [1, 17, 300, 1000] {
-                let records = random_records(widths, per, blocks, bc == 7);
-                let src = stream(&t, widths, per, &records);
-                let mut a = vec![0; blocks * size];
-                let mut b = a.clone();
-                let old = decode_impl(bc, &src, &mut a, &t, true);
-                let new = decode(bc, &src, &mut b, &t);
-                assert_eq!(old, new, "BC{bc}, {blocks} blocks");
-                assert_eq!(a, b, "BC{bc}, {blocks} blocks");
+        for ((widths, per), (bc, expected)) in LAYOUTS.into_iter().zip(goldens) {
+            let mut records = random_records(widths, per, 600, false);
+            for (i, record) in records.iter_mut().enumerate() {
+                if i % HISTORY == 0 {
+                    // Both references point 255 blocks back, first into the dictionary,
+                    // then into a previous generation of the history ring.
+                    record[..per].fill(0);
+                    record[per..2 * per].fill(if per == 1 { 255 } else { 15 });
+                }
+                if bc == 6 {
+                    record[30] = (i % 14) as u8;
+                } else if bc == 7 {
+                    let code = controls[i % controls.len()];
+                    record[30] = (code & 31) as u8;
+                    record[31] = (code >> 5) as u8;
+                }
             }
+            let src = stream_fragments(&t, widths, per, &records, 31);
+            let block_size = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let mut dst = vec![0; records.len() * block_size];
+            decode(bc, &src, &mut dst, &t).unwrap();
+            // FNV-1a of the original decoder's complete output.
+            let hash = dst.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            assert_eq!(hash, expected, "BC{bc}");
+            dst.fill(0xcd);
+            assert_eq!(
+                decode(bc, &src[..src.len() / 2], &mut dst, &t),
+                Err(Error("the stream ends early or is corrupt"))
+            );
+            assert!(dst.iter().all(|&b| b == 0xcd));
         }
     }
 
-    /// The vector lanes decode what the scalar ones do, symbol for symbol,
-    /// and fail where they fail, with the blocks before complete: on whole,
-    /// cut and noise streams, with our synthetic tables.
+    /// Decoded bytes per second on synthetic streams (no title data):
+    /// `cargo test --release -p victory-formats bcpack_decode_throughput -- --ignored --nocapture`,
+    /// A/B against the scan path with `VICTORY_BCPACK_WINDOWS=0`.
     #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn the_vector_lanes_match_the_scalar_lanes() {
-        if !std::is_x86_feature_detected!("avx2")
-            || !std::is_x86_feature_detected!("popcnt")
-            || !std::is_x86_feature_detected!("lzcnt")
-        {
-            return;
-        }
-        let ours = Tables::parse(&tables()).unwrap();
-        let layouts: [(&[u8], usize); 3] = [
-            (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-            (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-            (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-        ];
-        let same = |t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8]| {
-            let mut scalar = vec![0u8; blocks * widths.len() * per];
-            let mut vector = Vec::new();
-            let mut next = src.iter().copied();
-            let a = lanes_scalar(t, widths, per, blocks, |_| next.next(), &mut scalar);
-            // SAFETY: the CPU has the features (checked above).
-            let b =
-                unsafe { lanes_avx2(t, widths, per, blocks, src, |s| vector.extend_from_slice(s)) };
-            let what = format!("{widths:?} x{per}, {blocks} blocks, {} bytes", src.len());
-            assert_eq!(a.is_ok(), b.is_ok(), "{what}");
-            assert_eq!(vector.len() == scalar.len(), a.is_ok(), "{what}");
-            assert_eq!(vector, scalar[..vector.len()], "{what}");
-        };
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for (widths, per) in layouts {
-            for blocks in [1, 17, 300] {
-                let records = random_records(widths, per, blocks, false);
-                let src = stream(&ours, widths, per, &records);
-                for cut in [
-                    src.len(),
-                    src.len() - 1,
-                    src.len() * 3 / 4,
-                    src.len() / 2,
-                    9,
-                    0,
-                ] {
-                    same(&ours, widths, per, blocks, &src[..cut]);
+    #[ignore = "benchmark"]
+    fn bcpack_decode_throughput() {
+        use std::time::Instant;
+
+        let t = Tables::builtin().unwrap();
+        for (bc, layout) in [(1, 0), (4, 2), (7, 5)] {
+            let (widths, per) = LAYOUTS[layout];
+            let mut records = random_records(widths, per, 1 << 12, bc == 7);
+            if bc == 7 {
+                let controls: Vec<_> = (0..t.ctrl7.len()).filter(|&i| t.ctrl7[i] != 0).collect();
+                for (i, record) in records.iter_mut().enumerate() {
+                    let code = controls[i % controls.len()];
+                    record[30] = (code & 31) as u8;
+                    record[31] = (code >> 5) as u8;
                 }
             }
-            for round in 0..200 {
-                let src: Vec<u8> = (0..(round * 37 % 4000))
-                    .map(|_| {
-                        seed ^= seed << 13;
-                        seed ^= seed >> 7;
-                        seed ^= seed << 17;
-                        seed as u8
-                    })
-                    .collect();
-                let blocks = 1 + round % 60;
-                same(&ours, widths, per, blocks, &src);
+            let src = stream(&t, widths, per, &records);
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let mut dst = vec![0; records.len() * block];
+            let runs = 4096;
+            let start = Instant::now();
+            for _ in 0..runs {
+                decode(bc, &src, &mut dst, &t).unwrap();
             }
+            let rate = (dst.len() * runs) as f64 / start.elapsed().as_secs_f64() / 1e6;
+            println!("BC{bc} decode: {rate:.0} MB/s, {runs} runs of {} blocks", records.len());
+        }
+    }
+
+    #[test]
+    fn invalid_modes_stop_after_the_last_valid_block() {
+        let t = Tables::parse(&tables()).unwrap();
+        for (bc, layout, code, message) in [
+            (6, 4, 14, "BC6H mode out of range"),
+            (7, 5, 1, "unused BC7 control code"),
+        ] {
+            let (widths, per) = LAYOUTS[layout];
+            let mut records = vec![vec![0; 32]; 3];
+            records[1][30] = code;
+            let src = stream(&t, widths, per, &records);
+            let mut first = [0xcd; 16];
+            decode(bc, &src, &mut first, &t).unwrap();
+            let mut dst = [0xcd; 48];
+            assert_eq!(decode(bc, &src, &mut dst, &t), Err(Error(message)));
+            assert_eq!(dst[..16], first);
+            assert_eq!(dst[16..], [0xcd; 32]);
         }
     }
 
@@ -2095,4 +1837,20 @@ mod tests {
         assert!(n > 0);
     }
 
+    /// A dictionary entry stands in for a block the decoder made: a set with
+    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    #[test]
+    fn bc7_dictionary_indices_line_up() {
+        let t = Tables::builtin().unwrap();
+        for (k, (_, ix)) in t.bc7.iter().enumerate() {
+            let anchor = 0..1 << (ix.bits[0] - 1);
+            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
+            assert!(ok, "entry {k}: {:?}", ix.ix);
+        }
+        // The first entry has no repeated widths: its indices start at once
+        // (2, 1, 0, ...), where skipping two bytes there lost the 2.
+        let (ep, ix) = &t.bc7[0];
+        assert_eq!((ep.ctrl, ix.bits), (0, [4, 0]));
+        assert_eq!(ix.ix[0][..3], [2, 1, 0]);
+    }
 }

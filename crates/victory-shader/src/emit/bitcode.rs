@@ -388,6 +388,12 @@ impl Module {
         }
     }
 
+    /// How many blocks the module has (a test of what lowering made).
+    #[cfg(test)]
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
@@ -500,6 +506,38 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Whether a loop's continuing path can reach a thread-group wait that
+    /// the iteration-limit return skips. This includes waits after a normal
+    /// loop exit and uses the emitted barrier mode to allow memory-only fences.
+    pub(super) fn waits_after_loop_abort(&self, abort: usize) -> bool {
+        let Some(&barrier) = self.func_ids.get("dx.op.barrier") else {
+            return false;
+        };
+        let mut pending: Vec<_> = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block.term {
+                Some(Term::CondBr(_, continues, stops)) if stops == abort => Some(continues),
+                _ => None,
+            })
+            .collect();
+        let mut seen = vec![false; self.blocks.len()];
+        while let Some(b) = pending.pop() {
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            let block = &self.blocks[b];
+            if block.body.iter().any(|&i| {
+                matches!(&self.insts[i as usize].op, Op::Call(f, args) if *f == barrier
+                    && self.int_value(args[1]).is_some_and(|mode| mode & 1 != 0))
+            }) {
+                return true;
+            }
+            pending.extend_from_slice(&successors(block.term));
+        }
+        false
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -729,7 +767,7 @@ impl Module {
             let blk = &self.blocks[b];
             if let (Some(Term::Br(h)), true, [p]) = (
                 blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
+                blk.phis.is_empty() && blk.body.is_empty(),
                 &preds[b][..],
             ) && pos[h] < pos[b]
                 && !succs(*p).contains(&h)
@@ -1049,6 +1087,47 @@ impl Writer {
 mod tests {
     use super::*;
 
+    /// A view slot the title made itself, on a host heap whose dynamic slots
+    /// follow the title's, reads the heap's null slot instead of one of the
+    /// host's tables (upstream PR #2628, moe-miau).
+    #[test]
+    fn title_view_indices_past_the_title_slots_read_the_null_slot() {
+        use crate::emit::DYNAMIC_VIEWS;
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        let index = s.m.undef(s.t.i32);
+        // No host heap probed: an index is left as the title made it.
+        assert_eq!(s.clamp_title_heap_index(s.entry, index), index);
+        // A heap of 1,000,000 slots (NVIDIA's cap): the title's slots, then
+        // the host's dynamic ones, then the null slot.
+        let limit = 1_000_000 - 1;
+        s.view_limit = limit;
+        let V::Inst(selected) = s.clamp_title_heap_index(s.entry, index) else {
+            panic!("a select")
+        };
+        // A constant's value, as the module holds it.
+        fn value(m: &Module, v: V) -> i64 {
+            match v {
+                V::Const(i) => match m.consts[i as usize].1 {
+                    Const::Int(x) => x,
+                    _ => panic!("an integer constant"),
+                },
+                _ => panic!("a constant"),
+            }
+        }
+        let Op::Select(over, t, f) = s.m.insts[selected as usize].op else {
+            panic!("a select")
+        };
+        assert_eq!((value(&s.m, t), f), (i64::from(limit as i32), index));
+        let V::Inst(over) = over else { panic!("a compare") };
+        let Op::Cmp(pred, a, b) = s.m.insts[over as usize].op else {
+            panic!("a compare")
+        };
+        assert_eq!((pred, a), (pred::IUGT, index));
+        assert_eq!(value(&s.m, b), i64::from((limit - DYNAMIC_VIEWS - 1) as i32));
+    }
+
     #[test]
     fn vbr_and_blocks() {
         let mut w = Writer::default();
@@ -1196,45 +1275,6 @@ mod tests {
         assert!(live[ids(read)] && live[ids(sum)]);
         assert!(!live[ids(unread)] && !live[ids(cyc_a)] && !live[ids(cyc_b)]);
         assert_eq!(live, live_by_passes(&m));
-    }
-
-    #[test]
-    fn empty_latch_with_dead_phis_is_folded() {
-        // Two identical loops except one has an unread phi in its empty latch;
-        // both must fold the latch and emit identical bitcode.
-        let build = |with_dead_phi: bool| {
-            let mut m = Module::default();
-            let i32t = m.int(32);
-            let void = m.void();
-            let fty = m.func_ty(void, vec![i32t]);
-            let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
-            let main_ty = m.func_ty(void, vec![]);
-            m.function("main", main_ty, None, true);
-            let (entry, head, body, latch, exit) = (
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-            );
-            let (z, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
-            m.terminate(entry, Term::Br(head));
-            let i = m.phi(head, i32t);
-            m.terminate(head, Term::Br(body));
-            let next = m.bin(body, Bin::Add, i, one);
-            let cond = m.cmp(body, pred::IULT, next, ten);
-            m.terminate(body, Term::CondBr(cond, latch, exit));
-            if with_dead_phi {
-                let dead = m.phi(latch, i32t);
-                m.set_phi(dead, vec![(next, body)]);
-            }
-            m.terminate(latch, Term::Br(head));
-            m.set_phi(i, vec![(z, entry), (next, latch)]);
-            let _ = m.call(exit, f, vec![next]);
-            m.terminate(exit, Term::Ret);
-            m.write()
-        };
-        assert_eq!(build(false), build(true));
     }
 
     #[test]

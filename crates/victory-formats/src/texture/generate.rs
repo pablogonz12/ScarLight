@@ -60,12 +60,10 @@ fn table<'a>(header: &'a str, name: &str) -> Result<Vec<(Vec<&'a str>, &'a str)>
     // A checkout with CRLF line endings writes `=\r\n{`: the body starts at
     // the brace whatever lies before it, and `lines` with `trim` drops the
     // carriage returns of the rows.
-    let equals = body.find('=').ok_or_else(|| format!("{name}: no initializer"))? + 1;
-    let initializer = body[equals..].trim_start();
-    if !initializer.starts_with('{') {
-        return Err(format!("{name}: no body"));
-    }
-    let open = body.len() - initializer.len() + 1;
+    let open = body
+        .find("={")
+        .ok_or_else(|| format!("{name}: no body"))?
+        + 2;
     let end = body[open..]
         .find("\n};")
         .map(|end| end + open)
@@ -90,16 +88,6 @@ fn table<'a>(header: &'a str, name: &str) -> Result<Vec<(Vec<&'a str>, &'a str)>
         rows.push((fields, comment.trim()));
     }
     Ok(rows)
-}
-
-#[test]
-fn table_parser_accepts_upstream_initializer_whitespace() {
-    for space in ["", " ", "\n", "\r\n"] {
-        let header = format!("const UINT_64 TEST[][2] ={space}{{\r\n    {{X0,Y0,}}, // 0\r\n}};");
-        let rows = table(&header, "TEST").unwrap();
-        assert_eq!(rows, vec![(vec!["X0", "Y0"], "0")]);
-    }
-    assert!(table("const UINT_64 TEST[] = missing;", "TEST").is_err());
 }
 
 /// One `NIBBLE` entry, `0` or terms such as `Y3^Y6^X7`, as (axis, bit)

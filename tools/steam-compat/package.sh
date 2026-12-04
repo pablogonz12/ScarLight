@@ -157,7 +157,6 @@ STAGE="$WORK/Scarlight-$VERSION"
 mkdir -p "$STAGE/files/licenses"
 
 install -m 755 "$HERE/scarlight" "$STAGE/scarlight"
-install -m 755 "$HERE/sys-sampler.py" "$STAGE/sys-sampler.py"
 install -m 644 "$BASE_FILE" "$STAGE/BASE"
 cat >"$STAGE/compatibilitytool.vdf" <<VDF
 "compatibilitytools"
@@ -211,15 +210,9 @@ BUILD=__BUILD__
 
 # The Proton whose Wine Scarlight runs on: a folder name in this
 # compatibilitytools.d, or a full path to a Proton folder. Empty means the
-# newest paired build ($BASE-victory<N>) when its fast path can run (its own
-# vkd3d-proton and a readable, writable /dev/udmabuf); else the GE-Proton this
-# release is built for ($BASE, in the BASE file next to this one), failing
-# that the newest GE-Proton11-* installed, on the safe settings. Each launch
-# logs which one it uses and why.
+# GE-Proton this release is built for ($BASE, in the BASE file next to this
+# one); failing that, the newest GE-Proton11-* installed, with a warning.
 PROTON=
-
-# auto: use the fast path when the checks above pass; 0: always the safe path.
-FAST=auto
 
 # Microsoft's d3dcompiler_47.dll is optional and not shipped. If you have one
 # you are licensed to use, put its path here; empty means use Wine's built-in.
@@ -250,12 +243,9 @@ if [ "$INCLUDE_DXC" = 1 ]; then
     "$STAGE/files/licenses/"
 fi
 install -m 644 "$HERE/licenses/README.md" "$STAGE/files/licenses/README.md"
-# Preserve notices for source-built codec code embedded in the executable.
-BCPACK_NOTICES="$ROOT/crates/victory-formats/vendor/standalone-bcpack"
-install -m 644 "$BCPACK_NOTICES/LICENSE-MIT" "$STAGE/files/licenses/BCPACK-LICENSE-MIT.txt"
-install -m 644 "$BCPACK_NOTICES/LICENSE-APACHE" "$STAGE/files/licenses/BCPACK-LICENSE-APACHE.txt"
-install -m 644 "$BCPACK_NOTICES/THIRD_PARTY_NOTICES.md" "$STAGE/files/licenses/BCPACK-THIRD-PARTY-NOTICES.txt"
-
+mkdir -p "$STAGE/files/licenses/crates"
+install -m 644 "$HERE"/licenses/crates/*.txt "$STAGE/files/licenses/crates/"
+install -m 644 "$HERE/licenses/crates/PROVENANCE.md" "$STAGE/files/licenses/crates/"
 
 if [ "$INCLUDE_DXC" = 1 ]; then
   DXC_NOTE="DXC ${DXC_VERSION:-unknown}

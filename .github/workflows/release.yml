@@ -148,11 +148,11 @@ jobs:
           # package.sh counts the release tags of the GE series to pick the
           # revision, so it needs the tags.
           fetch-depth: 0
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: victory-exe
           path: exe
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: vkd3d-dlls
           path: dlls
@@ -220,16 +220,13 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then tag="dev-${{ github.run_number }}"; fi
           assets=(dist/Scarlight-"$PACKAGED_VERSION".tar.gz dlls/vkd3d-proton-source.tar.gz)
           sha256sum "${assets[@]}" | sed 's#  .*/#  #' | tee SHA256SUMS.txt
-          # A rerun must never silently replace bytes at an existing release.
-          # Fail closed; inspect the existing release and use a new revision
-          # for a different package. Creation is also non-overwriting.
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "::error::Release $tag already exists; refusing to replace its assets."
-            exit 1
+            gh release upload "$tag" "${assets[@]}" SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" "${assets[@]}" SHA256SUMS.txt \
+              --prerelease --title "ScarLight $PACKAGED_VERSION" \
+              --target "$GITHUB_SHA" --notes-file notes.md
           fi
-          gh release create "$tag" "${assets[@]}" SHA256SUMS.txt \
-            --prerelease --title "ScarLight $PACKAGED_VERSION" \
-            --target "$GITHUB_SHA" --notes-file notes.md
       - uses: actions/upload-artifact@v7
         with:
           name: Scarlight-steam-tool

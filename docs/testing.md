@@ -6,41 +6,32 @@ cheapest check that can answer a question runs first.
 
 ## Running the tests on Linux
 
-The portable workspace tests run without Wine or game files:
+Step 1 is two commands on the machine we build on, and both run without a game:
 
 ```bash
-cargo test --workspace --locked
-cargo xtask policy
+cargo test --workspace        # the platform crates, natively: 340 tests, no Wine
+cargo xtask test-wine         # victory-gpu, victory-hle, victory-loader, under Wine
 ```
 
-Cross-target lint checks compile the code that ships, including Windows-only
-modules, but do not execute that code:
+The first compiles and passes off Windows, so the shader translator, the formats, the PE reader and
+the HLE logic are tested on the host. The crates that reach the host's D3D12 or clean up a real
+image keep those tests `#[cfg(windows)]`, and the second command builds them for the Windows target
+and runs each test executable with `--test-threads=1` (a host device per test thread either fails or
+stalls the driver). It takes `-p <crate>` and `-- <filter>`, and finds Wine at `$VICTORY_WINE`, else
+the newest GE-Proton under Steam's `compatibilitytools.d`, else `wine` on the PATH, in the prefix
+`$VICTORY_WINEPREFIX` or `~/.local/share/scarlight-prefix`.
 
-```bash
-cargo xwin clippy --workspace --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
-cargo xwin clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc --locked -- -D warnings
-```
+Both are jobs in [.github/workflows/linux.yml](../.github/workflows/linux.yml). Clippy stays a
+Windows-target gate (`cargo xwin clippy --target x86_64-pc-windows-msvc`), because what the layer
+*ships* is that build.
 
-Windows-target runtime tests require a configured Wine/Proton environment. Build
-the requested test target with Cargo's JSON artifact output, select its exact
-executable, and run it with the intended runtime and graphics dependencies.
-The project verification runner executes selected tests in isolated processes
-and records ignored tests separately. A suite total is not a performance claim.
-
-Hardware tests need an actual supported D3D12 device. Window-lifecycle tests
-also need a working display. Record the Wine/Proton binary, prefix, adapter,
-and actual loaded D3D12 library identities; do not assume the default system
-Wine is equivalent to the Steam setup. Unavailable prerequisites are not passes.
-
-For `victory-loader`'s `load_probe` integration target, cross-build the synthetic
-fixture in `tests/fixtures/hle-probe` first and set `VICTORY_TEST_PROBE_DLL` to its
-DLL path as visible to Wine. The test validates the fixture's imports and loader
-behavior. Without that override the test builds its fixture using native Cargo,
-which requires Cargo to be executable in the test's host environment.
-
-The public Linux workflow runs portable tests, cross-builds the executable and
-checks shell tooling. The Windows workflow is a separate host check; neither a
-cross-build nor a host CI result proves the Linux graphics path was exercised.
+Two things the Wine run needs, both of them the setup a run needs anyway: a prefix with
+vkd3d-proton's `d3d12.dll` and `d3d12core.dll` installed (without them the test executable does not
+start: `import_dll ... failed, status c0000135`), and your desktop session, because two lifecycle
+tests create a window. `net::tests::only_loopback_is_reachable` asks `ws2_32` for
+`WSAConnectByList`, which Wine's does not have: it fails there and passes on Windows. Add
+`--integration` to run the end-to-end tests too (they build a fixture with `cargo`, so they need a
+Windows cargo).
 
 ## The ladder
 
