@@ -15,9 +15,10 @@
 //! share, [`console`] which console model the title sees. Planned: `present`
 //! (swap chain).
 
+#[cfg(any(windows, test))]
+mod ambient;
 #[cfg(windows)]
 mod ambient_floor;
-mod ambient;
 #[cfg(any(windows, test))]
 mod bindcache;
 #[cfg(any(windows, test))]
@@ -59,14 +60,15 @@ pub mod fence;
 pub mod frame;
 #[cfg(any(windows, test))]
 mod frame_budget;
-// The ranges a submission's copies took: pure, so its tests run everywhere.
-mod refresh_runs;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+// The ranges a submission's copies took: pure, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod refresh_runs;
 // `watch`'s journal of written pages, sharded so records and copies do not
 // queue on one lock (`VICTORY_JOURNAL_SHARDS=1` for one lock, as before).
 #[cfg(windows)]
@@ -74,10 +76,15 @@ mod journal;
 pub mod list;
 pub mod object;
 pub mod pipeline;
+// Picked compares are the Windows paths' (`shadow`); the rule itself and
+// its tests run anywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod picked;
 #[cfg(windows)]
 mod placed;
 #[cfg(windows)]
 mod present_compositor;
+#[cfg(any(windows, test))]
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -95,6 +102,8 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 mod switches;
+#[cfg(feature = "diagnostics")]
+mod trace;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

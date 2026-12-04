@@ -108,6 +108,9 @@ impl Pipes {
 #[rustfmt::skip]
 mod patterns;
 
+mod readback;
+pub use readback::TexelReadback;
+
 #[cfg(test)]
 mod generate;
 

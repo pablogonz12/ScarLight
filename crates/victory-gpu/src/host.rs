@@ -889,6 +889,53 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// Host wall-clock overhead for allocating, mapping, and releasing 2,000
+    /// committed 4 KiB readback buffers per batch, one buffer at a time.
+    /// One untimed warm-up precedes five timed batches on the same host.
+    /// The benchmark emits no pooling or GPU submission measurement.
+    #[test]
+    #[ignore = "hardware readback allocation benchmark"]
+    fn benchmark_explicit_readback_allocations() {
+        use std::time::{Duration, Instant};
+
+        const ALLOCATIONS_PER_BATCH: usize = 2_000;
+        const BUFFER_BYTES: u64 = 4 * 1024;
+        const WARMUP_BATCHES: usize = 1;
+        const SAMPLES: usize = 5;
+
+        let host = super::host().expect("benchmark needs a D3D12 host");
+        let run_batch = || {
+            for _ in 0..ALLOCATIONS_PER_BATCH {
+                let buffer = host
+                    .read_back_buffer(BUFFER_BYTES)
+                    .expect("readback buffer");
+                let mut data = std::ptr::null_mut();
+                // SAFETY: the new buffer is a CPU-readable readback resource.
+                unsafe { buffer.Map(0, None, Some(&mut data)).expect("map readback") };
+                assert!(!data.is_null());
+                drop(buffer);
+            }
+        };
+
+        for _ in 0..WARMUP_BATCHES {
+            run_batch();
+        }
+        let samples: [Duration; SAMPLES] = std::array::from_fn(|_| {
+            let started = Instant::now();
+            run_batch();
+            started.elapsed()
+        });
+
+        println!(
+            "Committed readback allocate/map/release wall time for {ALLOCATIONS_PER_BATCH} x \
+             {BUFFER_BYTES} B per batch ({WARMUP_BATCHES} untimed warm-up, {SAMPLES} timed batches). \
+             No pooling or submission measurement."
+        );
+        for (index, elapsed) in samples.into_iter().enumerate() {
+            println!("Batch {}/{SAMPLES} took {elapsed:?}", index + 1);
+        }
+    }
+
     #[test]
     fn a_barrier_into_the_state_a_texture_is_already_in_is_not_recorded() {
         use windows::Win32::Graphics::Direct3D12::{
@@ -2535,8 +2582,8 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -2735,7 +2782,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -2743,7 +2790,8 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line
+        .push(Late::Signal(crate::fence::FenceRef::new(fence), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -2822,6 +2870,27 @@ fn land() {
     let landed = std::mem::take(&mut line().landed);
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
+    }
+}
+
+/// Move settled-list resets off the submitting thread when requested.
+fn land_after_submission() {
+    static ASIDE: OnceLock<Option<std::sync::mpsc::Sender<()>>> = OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if !std::env::var_os("VICTORY_LAND_ASIDE").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let (send, asked) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new().name("victory-land".to_owned()).spawn(move || {
+            while asked.recv().is_ok() {
+                while asked.try_recv().is_ok() {}
+                land();
+            }
+        }).ok().map(|_| send)
+    });
+    match aside {
+        Some(send) if send.send(()).is_ok() => {}
+        _ => land(),
     }
 }
 
@@ -2913,6 +2982,8 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    #[cfg(feature = "diagnostics")]
+    let _trace = crate::trace::span("relay wait");
     let mut line = line();
     if done(&line) {
         return;
@@ -3739,6 +3810,8 @@ impl Host {
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
+            #[cfg(feature = "diagnostics")]
+            let list_started = std::time::Instant::now();
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
@@ -3792,9 +3865,13 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
+                            #[cfg(feature = "diagnostics")]
+                            let started = std::time::Instant::now();
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.Dispatch(card_compare_groups(run.pieces, card_hash_wide()), 1, 1);
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::card_pass(0, run.pieces, started);
                         }
                     }
                     list.Close()?;
@@ -3802,6 +3879,8 @@ impl Host {
                     Ok(())
                 })()
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::card_list(0, list_started);
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
@@ -3854,6 +3933,8 @@ impl Host {
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
+            #[cfg(feature = "diagnostics")]
+            let list_started = std::time::Instant::now();
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
@@ -3875,17 +3956,23 @@ impl Host {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
+                        #[cfg(feature = "diagnostics")]
+                        let started = std::time::Instant::now();
                         let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.Dispatch(card_compare_groups(r.span.pieces, card_hash_wide()), 1, 1);
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::card_pass(1, r.span.pieces, started);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
                     list.cast()
                 })()
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::card_list(1, list_started);
             match recorded {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
@@ -3955,6 +4042,8 @@ impl Host {
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
     fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+        #[cfg(feature = "diagnostics")]
+        let _trace = crate::trace::span("relay fetch");
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -4076,6 +4165,8 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+        #[cfg(feature = "diagnostics")]
+        let _trace = crate::trace::span("relay landing");
         let landing = std::time::Instant::now();
         {
             let flights: Vec<&Flight> = items
@@ -4143,7 +4234,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
             }
         }
         if last > 0 {
@@ -4383,7 +4474,7 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        land();
+        land_after_submission();
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -4441,6 +4532,8 @@ impl Host {
     /// the merge writes the copies' CPU side, which a flight still on the
     /// card may be writing too.
     fn settle(&self, submitted: &mut u64, why: usize) {
+        #[cfg(feature = "diagnostics")]
+        let _trace = crate::trace::span("settle");
         if !late() {
             return;
         }
@@ -4489,7 +4582,10 @@ impl Host {
                             stood(waiting);
                             working(true);
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                        Err(e) => fail(format_args!("could not wait for submissions sent ahead: {e}")),
+                    }
+                    if self.fence.GetCompletedValue() < *submitted {
+                        fail(format_args!("the submission fence did not complete"));
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -4595,9 +4691,10 @@ impl Host {
                         // range, but a title thread that reads them must not
                         // see the card's bytes half put back: wait first.
                         if settled_job.is_some() {
-                            crate::watch::back_wait(fence, fence + 8);
+                            let address = fence.this() as usize;
+                            crate::watch::back_wait(address, address + 8);
                         }
-                        crate::fence::set(fence as crate::object::This, value)
+                        crate::fence::set(fence.this(), value)
                     }
                 }
             }
@@ -4629,12 +4726,20 @@ impl Host {
     /// still held.
     fn submit<'a>(&'a self, runs: &[&HostList], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
+        let _trace = crate::trace::span("submission");
+        #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        #[cfg(feature = "diagnostics")]
+        let lock_wait = crate::trace::span("queue lock wait");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        drop(lock_wait);
+        #[cfg(feature = "diagnostics")]
+        let _lock_hold = crate::trace::span("queue lock hold (submit)");
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -4707,7 +4812,12 @@ impl Host {
                                 .or_insert((*address, *address + *len));
                             *span = (span.0.min(*address), span.1.max(*address + *len));
                         }
-                        Step::Texture(staging) => textures.push(staging.memory()),
+                        Step::Texture(staging) => {
+                            let (address, len) = staging.memory();
+                            if let Some(range) = crate::refresh_runs::byte_range(address, len) {
+                                textures.push(range);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -6418,6 +6528,8 @@ impl HostList {
     /// lists of a submission, through many ranges).
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
+        let _trace = crate::trace::span("list recording");
+        #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         for step in &self.deferred().copies {
             let started = std::time::Instant::now();
@@ -7111,6 +7223,8 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
@@ -7121,6 +7235,10 @@ impl Host {
                 &mut buffer,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok() {
+            crate::copystat::buffer_created(0, started);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -7153,6 +7271,8 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
@@ -7164,6 +7284,8 @@ impl Host {
                     &mut buffer,
                 )
                 .and_then(|()| {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::buffer_created(1, started);
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -8168,6 +8290,8 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
@@ -8179,6 +8303,8 @@ impl Host {
                     &mut buffer,
                 )
                 .and_then(|()| {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::buffer_created(2, started);
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })

@@ -9,12 +9,12 @@
 //!
 //! `VICTORY_BIND_CACHE=0` sets them every time, as before.
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 /// Whether the same targets are left alone, from
 /// `VICTORY_BIND_CACHE` (`"0"`: they are set every time).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on_from(std::env::var("VICTORY_BIND_CACHE").ok().as_deref()))
@@ -34,7 +34,7 @@ pub(crate) fn same_with<K: PartialEq>(on: bool, last: Option<&K>, now: &K) -> bo
 }
 
 /// [`same_with`], with the switch as it is.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn same<K: PartialEq>(last: Option<&K>, now: &K) -> bool {
     same_with(on(), last, now)
 }

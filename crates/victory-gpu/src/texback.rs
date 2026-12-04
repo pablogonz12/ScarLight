@@ -359,10 +359,12 @@ pub(crate) fn land(back: &Back) {
         return;
     }
     let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
+    // Preserve the existing all-readable gate. The snapshot is staging only:
+    // bytes outside the returned texels may change before commit.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    let mut staged = victory_formats::texture::TexelReadback::new(&back.layout, tiled);
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -379,7 +381,7 @@ pub(crate) fn land(back: &Back) {
         let len = depth_pitch * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, depth_pitch) {
+        if let Err(e) = staged.stage(mip, slice, linear, pitch, depth_pitch) {
             TILE_WARNING.call_once(|| {
                 tracing::warn!(
                     ?e,
@@ -397,7 +399,11 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    let mut texel_bytes = 0;
+    staged.commit(|offset, bytes| {
+        texel_bytes += bytes.len();
+        crate::host::copy_mapped((at + offset) as *mut u8, bytes.as_ptr(), bytes.len(), true);
+    });
     let totals = &mut tracked.landed;
     let copied_subresources = back.subresources.len() as u64;
     totals.copies += 1;
@@ -410,6 +416,7 @@ pub(crate) fn land(back: &Back) {
         tracing::info!(
             copied = totals.copies,
             bytes = size,
+            texel_bytes,
             at = format_args!("{at:#x}"),
             bindings = totals.bindings,
             restricted_bindings = totals.restricted_bindings,
