@@ -71,6 +71,22 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Retain a published object without reviving it after its last release.
+///
+/// SAFETY: the caller holds the registry lock, and final release removes
+/// the object from the registry before freeing it.
+#[cfg(windows)]
+pub(crate) unsafe fn try_retain_live(this: This) -> bool {
+    // SAFETY: the registry lock protects the allocation.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| match n {
+            0 => None,
+            n => n.checked_add(1),
+        })
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -129,10 +145,16 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_with::<T>(this, |_| {})
+}
+
+/// Unpublish an object whose last reference is gone before freeing it.
+pub(crate) fn release_boxed_with<T>(this: This, unpublish: impl FnOnce(This)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            unpublish(this);
             private_data().retain(|&(object, _), _| object != this as usize);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });

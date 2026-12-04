@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(windows)]
+use crate::fence::FenceRef;
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
@@ -44,24 +46,35 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// A scheduler reference taken with the waiting registry locked.
+#[cfg(windows)]
+struct WaitingQueue(usize);
+
+#[cfg(windows)]
+impl Drop for WaitingQueue {
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
+}
+
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+    crate::stall::guard(crate::stall::Lock::Queue, mutex)
 }
 
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
@@ -320,17 +333,25 @@ pub(crate) fn release_held(all: bool) {
     }
     let _one = lock(&RELEASING);
     loop {
-        let queues = lock(&WAITING).clone();
+        let queues: Vec<_> = lock(&WAITING)
+            .iter()
+            .copied()
+            // SAFETY: WAITING is locked, and final release unpublishes
+            // the queue from WAITING before freeing it.
+            .filter(|&q| unsafe { object::try_retain_live(q as This) })
+            .map(WaitingQueue)
+            .collect();
         let mut moved = false;
-        for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
-            let held = unsafe { &(*(q as *const Queue)).held };
+        for owned in queues {
+            let q = owned.0;
+            // `owned` remains live through every access to this queue.
+            let held = &queue(q as This).held;
             let mut held = lock(held);
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -412,8 +433,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.this(), value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -509,12 +530,16 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
+    {
+        object::release_boxed_with::<Queue>(this, |retiring| {
+            lock(&WAITING).retain(|&q| q != retiring as usize);
+        })
     }
-    left
+    #[cfg(not(windows))]
+    {
+        object::release_boxed::<Queue>(this)
+    }
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -622,13 +647,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -661,7 +686,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(FenceRef::new(fence), value));
             }
             behind
         };
@@ -751,21 +776,24 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
 /// Shows the first plane's first resource in our window.
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: only the opt-in Series S two-plane layout adds an overlay.
 extern "system" fn present(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    #[cfg(feature = "diagnostics")]
+    let _frame_end = crate::trace::FrameEnd(FRAMES.load(Ordering::Relaxed) + 1);
+    #[cfg(feature = "diagnostics")]
+    let _trace = crate::trace::span("present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     // Submissions sent to the card and not waited for are settled first,
@@ -793,28 +821,24 @@ extern "system" fn present(
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
-        let (drawn, dispatched, empty, demanded) = {
+        let (drawn, dispatched) = {
             static DRAWN: AtomicU64 = AtomicU64::new(0);
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
             let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
             (
                 since(&DRAWN, crate::draw::drawn()),
                 since(&DISPATCHED, crate::draw::dispatched()),
-                crate::draw::take_empty(),
-                crate::pipeline::take_demanded(),
             )
         };
         #[cfg(not(windows))]
-        let (drawn, dispatched, empty, demanded) = (0, 0, 0, 0);
+        let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
             draws,
             drawn,
             dispatches,
             dispatched,
-            empty,
-            demanded,
-            "frame presented (since the last line: draws and dispatches, and those run on the host; empty draws skipped, and pipelines they would have asked for)"
+            "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
         #[cfg(windows)]
         if frame >= 256 {
@@ -825,8 +849,21 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
+        let shown = crate::capture::shown(frame);
         if crate::capture::listed(frame) {
             crate::capture::dump_targets(frame);
+        }
+        if let (Some(copy), Some(host)) = (&shown, crate::host::host())
+            && host.present(std::ptr::null_mut(), copy, frame, false).is_some()
+        {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                // SAFETY: the presented texture is retained for this frame.
+                let desc = unsafe { copy.texture.GetDesc() };
+                tracing::info!(frame, width=desc.Width, height=desc.Height, format=desc.Format.0,
+                    "presented the first render target preview");
+            });
+            return S_OK;
         }
     }
     #[cfg(windows)]
@@ -840,13 +877,6 @@ extern "system" fn present(
         && let Some(source) = crate::resource::host_copy(resource)
         && let Some(host) = crate::host::host()
     {
-        // Diagnostics: the state the title left the texture in, for `blinks`.
-        // The present's list takes it from there (and moves nothing of its
-        // own when it is already in `COPY_SOURCE`); the title's state is not
-        // written here, so a list submitted meanwhile never records a move
-        // from a state the card is not in.
-        #[cfg(feature = "diagnostics")]
-        let state = source.state.load(Ordering::Relaxed);
         // Diagnostics: whether the frame shown is our copy as the title left
         // it, or one whose newest bytes no submitted list uploaded yet.
         #[cfg(feature = "diagnostics")]
@@ -863,7 +893,22 @@ extern "system" fn present(
         // behind, and two textures taking turns then show frames out of
         // order.
         let fill = crate::texture::present_fill_pending(resource);
-        let shown = host.present(resource, &source, frame, fill);
+        // The Series S menu presents a second plane (the HUD over the
+        // picture). It is composed into the frame when its host copy is
+        // there already: one that is not yet must not be made just to be
+        // looked at, and the frame whose content must be filled in first
+        // shows the base alone.
+        let overlay = (!fill)
+            .then(|| series_s_overlay(planes, plane_parameters, resource))
+            .flatten()
+            .and_then(|overlay| crate::resource::existing_host_copy(overlay as usize));
+        let shown = match overlay {
+            Some(overlay) => {
+                let overlay_state = overlay.state.load(Ordering::Relaxed);
+                host.present_overlay(&source, &overlay.texture, overlay_state, frame)
+            }
+            None => host.present(resource, &source, frame, fill),
+        };
         #[cfg(feature = "diagnostics")]
         if let Some(o) = crate::texture::present_order(resource, fill) {
             use crate::copystat::{C, add};
@@ -895,7 +940,12 @@ extern "system" fn present(
         }
         // Diagnostics: whether the frame shown is black or skipped.
         #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
+        blinks(
+            frame,
+            resource,
+            source.state.load(Ordering::Relaxed),
+            shown,
+        );
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
@@ -903,6 +953,57 @@ extern "system" fn present(
     let _ = (planes, plane_parameters);
     S_OK
 }
+
+/// `VICTORY_PRESENT_TWO_PLANES=1` (opt-in): compose a second present plane
+/// over the first, for the Series S menu. `=0` or unset leaves the base
+/// alone.
+#[cfg(windows)]
+fn two_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_TWO_PLANES").is_some_and(|v| v == "1"))
+}
+
+/// The second plane's first resource, for the two-plane present the Series S
+/// profile makes with the switch on: `None` for any other presentation.
+#[cfg(windows)]
+fn series_s_overlay(planes: u32, plane_parameters: *const Plane, primary: This) -> Option<This> {
+    if planes != 2
+        || crate::console::current() != crate::console::Console::SeriesS
+        || !two_planes()
+    {
+        return None;
+    }
+    second_plane_resource(plane_parameters, primary)
+}
+
+/// The second plane's first resource, when that plane holds exactly one and
+/// it is not the first plane's. Only the common prefix of [`Plane`] is
+/// documented, and the console's plane carries more after it, so the second
+/// one is read at its own stride.
+#[cfg(windows)]
+fn second_plane_resource(plane_parameters: *const Plane, primary: This) -> Option<This> {
+    const SERIES_S_PLANE_STRIDE: usize = 0x48;
+    let plane = (plane_parameters as usize).checked_add(SERIES_S_PLANE_STRIDE)?;
+    let count_at = plane.checked_add(std::mem::offset_of!(Plane, count))?;
+    let mut count = [0; size_of::<u32>()];
+    if !crate::host::read_into(count_at as *const u8, &mut count) || u32::from_ne_bytes(count) != 1
+    {
+        return None;
+    }
+    let resources_at = plane.checked_add(std::mem::offset_of!(Plane, resources))?;
+    let mut resources = [0; size_of::<usize>()];
+    if !crate::host::read_into(resources_at as *const u8, &mut resources) {
+        return None;
+    }
+    let resources = usize::from_ne_bytes(resources);
+    let mut overlay = [0; size_of::<usize>()];
+    if resources == 0 || !crate::host::read_into(resources as *const u8, &mut overlay) {
+        return None;
+    }
+    let overlay = usize::from_ne_bytes(overlay);
+    (overlay != primary as usize).then_some(overlay as This)
+}
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1108,6 +1209,54 @@ mod tests {
             7
         );
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+    }
+
+    /// The Series S present puts its second plane at its own stride, after
+    /// the prefix this tree documents, and refuses anything else.
+    #[cfg(windows)]
+    #[test]
+    fn series_s_overlay_reads_the_second_plane_at_its_stride() {
+        #[repr(C)]
+        struct FullPlane {
+            prefix: Plane,
+            reserved: [u64; 6],
+        }
+
+        let primary = 0x1_0000usize as This;
+        let first = [primary];
+        let second = [0x2_0000usize as This];
+        let mut planes = [
+            FullPlane {
+                prefix: Plane {
+                    token: 1,
+                    count: 1,
+                    resources: first.as_ptr(),
+                },
+                reserved: [0; 6],
+            },
+            FullPlane {
+                prefix: Plane {
+                    token: 1,
+                    count: 1,
+                    resources: second.as_ptr(),
+                },
+                reserved: [0; 6],
+            },
+        ];
+        let read = |planes: &[FullPlane; 2]| {
+            let parameters = std::hint::black_box(planes.as_ptr().cast::<Plane>());
+            second_plane_resource(parameters, primary)
+        };
+        assert_eq!(read(&planes), Some(0x2_0000usize as This));
+        planes[1].prefix.count = 2;
+        assert_eq!(read(&planes), None, "a plane of two is not composed");
+        planes[1].prefix.count = 1;
+        planes[1].prefix.resources = std::ptr::null();
+        assert_eq!(read(&planes), None);
+        planes[1].prefix.resources = first.as_ptr();
+        assert_eq!(read(&planes), None, "the same plane twice is not two");
+        planes[1].prefix.resources = second.as_ptr();
+        assert_eq!(read(&planes), Some(0x2_0000usize as This));
     }
 
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.

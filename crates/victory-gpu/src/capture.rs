@@ -441,6 +441,14 @@ pub(crate) fn save_shot(
             reasons.join(", ")
         ));
     }
+    let design = crate::pipeline::design_snapshot();
+    if !design.is_empty() {
+        let reasons: Vec<String> = design
+            .iter()
+            .map(|(why, n)| format!("{why} x{n}"))
+            .collect();
+        line.push_str(&format!(" | by design: {}", reasons.join(", ")));
+    }
     let path = shots.join(format!("{name}.txt"));
     if let Err(e) = std::fs::write(&path, format!("{line}\n")) {
         tracing::warn!(error = %e, path = %path.display(), "shot stats not saved");
@@ -462,10 +470,137 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_TARGETS").is_some())
 }
 
+/// `VICTORY_SHOW_TARGET=<n>`: every frame shows the `n`th texture it
+/// rendered to or wrote (first-use order, the `<i>` of a target dump's file
+/// names) instead of what the title presents; frames with fewer targets show
+/// the title's own picture. `VICTORY_SHOW_TARGET=busiest`: the displayable
+/// target (8-bit, 10-bit or 16-bit float colour, 16:9, at least 1280 wide) the
+/// most draws wrote, which in a world frame is a G-buffer layer. A debugging
+/// view: it shows a buffer as it is (a G-buffer layer unlit, say), not a
+/// finished picture. `VICTORY_SHOW_TARGET=last:<width>x<height>` shows the
+/// last matching single-sample, single-mip 8-bit RGBA/BGRA colour target.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Show {
+    Index(usize),
+    Busiest,
+    LastColor(u32, u32),
+}
+
+fn parse_show(value: &str) -> Option<Show> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("busiest") {
+        return Some(Show::Busiest);
+    }
+    if let Some(size) = value.strip_prefix("last:") {
+        let (width, height) = size.split_once('x')?;
+        let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+        return (width > 0 && height > 0).then_some(Show::LastColor(width, height));
+    }
+    value.parse().ok().map(Show::Index)
+}
+
+pub(crate) fn show_index() -> Option<Show> {
+    static N: std::sync::OnceLock<Option<Show>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("VICTORY_SHOW_TARGET").ok()?;
+        let v = v.trim();
+        let show = parse_show(v)?;
+        tracing::warn!(target = v, "VICTORY_SHOW_TARGET: showing a render target instead of the title's picture");
+        Some(show)
+    })
+}
+
+/// Draws that wrote each noted target this frame (show mode `busiest`).
+static HITS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The most recently noted matching color texture. First-use order in TARGETS
+/// cannot distinguish A, B, A from A, B.
+static LAST_COLOR: std::sync::Mutex<Option<std::sync::Arc<crate::resource::HostTexture>>> =
+    std::sync::Mutex::new(None);
+
+fn preview_color(desc: &D3D12_RESOURCE_DESC, width: u32, height: u32) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == u64::from(width)
+        && desc.Height == height
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        )
+}
+
+/// At the present of `frame` in show mode: the noted target to show, if the
+/// frame has one. Clears the frame's list unless a dump still needs it.
+pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+    let show = show_index()?;
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hits = HITS.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(show, Show::LastColor(..)) && frame.is_power_of_two() && frame >= 256 {
+        let list: Vec<String> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, (r, c))| {
+                // SAFETY: a live resource.
+                let d = unsafe { c.texture.GetDesc() };
+                let n = hits.iter().find(|h| h.0 == *r).map_or(0, |h| h.1);
+                format!("{i}: {}x{} f{} ({n} draws)", d.Width, d.Height, d.Format.0)
+            })
+            .collect();
+        tracing::info!(frame, ?list, "VICTORY_SHOW_TARGET: this frame's targets");
+    }
+    let pick = match show {
+        Show::LastColor(..) => LAST_COLOR.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        Show::Index(n) => targets.get(n).map(|(_, c)| c.clone()),
+        Show::Busiest => targets
+            .iter()
+            .filter(|(_, c)| {
+                // SAFETY: a live resource.
+                let d = unsafe { c.texture.GetDesc() };
+                d.Width >= 1280
+                    // Screen-shaped (16:9): not a shadow map, which more draws write.
+                    && d.Width * 9 == u64::from(d.Height) * 16
+                    && matches!(d.Format.0, 9..=14 | 23..=25 | 27..=32 | 87 | 90 | 91)
+            })
+            .max_by_key(|(r, _)| hits.iter().find(|h| h.0 == *r).map_or(0, |h| h.1))
+            .map(|(_, c)| c.clone()),
+    };
+    if !(dump_on() && listed(frame)) {
+        targets.clear();
+    }
+    hits.clear();
+    pick
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    if resource.is_null() {
         return;
+    }
+    let dumping = dump_on() && listed(crate::queue::presented() + 1);
+    match show_index() {
+        Some(Show::LastColor(width, height)) => {
+            if let Some(copy) = crate::resource::host_copy(resource) {
+                // SAFETY: the retained host texture is live.
+                if preview_color(&unsafe { copy.texture.GetDesc() }, width, height) {
+                    *LAST_COLOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
+                }
+            }
+            if !dumping {
+                return;
+            }
+        }
+        Some(_) => {
+            let mut hits = HITS.lock().unwrap_or_else(|e| e.into_inner());
+            match hits.iter_mut().find(|h| h.0 == resource as usize) {
+                Some(h) => h.1 += 1,
+                None => hits.push((resource as usize, 1)),
+            }
+        }
+        None if !dumping => return,
+        None => {}
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if !targets.iter().any(|&(r, _)| r == resource as usize)
@@ -658,10 +793,10 @@ fn small_float(bits: u32, man: u32) -> f32 {
     }
 }
 
-/// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
-/// as channel values scaled so the largest finite one is white (single
-/// channels: lowest black, highest white, as grey). `None` for formats not
-/// handled.
+/// Converts host-format rows to opaque 8-bit RGBA for the RGB dump. Byte
+/// colors and packed 16-bit BGR use their full channel range. Other formats
+/// scale to the highest finite value, with single channels shown in grey
+/// from their lowest to highest value. Returns `None` for unhandled formats.
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
@@ -685,6 +820,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 for x in 0..w {
                     let p = px(x, y, 4);
                     out.extend([p[2], p[1], p[0], 255]);
+                }
+            }
+            return Some(out);
+        }
+        // B5G6R5, B5G5R5A1 and B4G4R4A4 store blue in the low bits.
+        85 | 86 | 115 => {
+            let (rb_bits, green_bits) = match format {
+                85 => (5, 6),
+                86 => (5, 5),
+                _ => (4, 4),
+            };
+            let unorm8 = |value: u16, bits: u32| {
+                let max = (1u16 << bits) - 1;
+                (((value & max) * 255 + max / 2) / max) as u8
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let word = u16_at(px(x, y, 2), 0);
+                    out.extend([
+                        unorm8(word >> (rb_bits + green_bits), rb_bits),
+                        unorm8(word >> rb_bits, green_bits),
+                        unorm8(word, rb_bits),
+                        255,
+                    ]);
                 }
             }
             return Some(out);
@@ -945,8 +1104,63 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn preview_selectors_preserve_indices_and_reject_incomplete_sizes() {
+        use super::{Show, parse_show};
+        assert_eq!(parse_show(" 3 "), Some(Show::Index(3)));
+        assert_eq!(parse_show("BUSIEST"), Some(Show::Busiest));
+        assert_eq!(parse_show("last:2560x1440"), Some(Show::LastColor(2560, 1440)));
+        for invalid in ["last:", "last:0x720", "last:1920x0", "last:12x34x56"] {
+            assert_eq!(parse_show(invalid), None);
+        }
+    }
+
+    #[test]
+    fn preview_accepts_only_compatible_single_surface_color_textures() {
+        use super::*;
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1280,
+            Height: 720,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(preview_color(&desc, 1280, 720));
+        assert!(!preview_color(&desc, 1920, 1080));
+        desc.SampleDesc.Count = 4;
+        assert!(!preview_color(&desc, 1280, 720));
+        desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!preview_color(&desc, 1280, 720));
+    }
+
+    #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
+        // Each 2x2 target has red, green, blue and a mixed color. The first
+        // row has a padding word, and alpha bits do not affect the RGB dump.
+        for (format, words, mixed) in [
+            (85, [0xf800u16, 0x07e0, 0x001f, 0x8408], [132, 130, 66, 255]),
+            (86, [0x7c00, 0x03e0, 0x801f, 0xc208], [132, 132, 66, 255]),
+            (115, [0x0f00, 0x00f0, 0xf00f, 0xf841], [136, 68, 17, 255]),
+        ] {
+            let [red, green, blue, blend] = words;
+            let rows = [red, green, 0xcafe, blue, blend]
+                .map(u16::to_le_bytes)
+                .concat();
+            let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
+            assert_eq!(
+                super::to_rgba(format, 2, 2, 6, &rows),
+                Some(expected),
+                "format {format}"
+            );
+        }
     }
 
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,

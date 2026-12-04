@@ -109,12 +109,27 @@ impl Source {
             s => vec![s],
         }
     }
+
+    /// Whether every path to this descriptor reads the resource heap itself
+    /// (an index the title made, not a table), when `heap` says so of a leaf.
+    pub fn heap_only(&self, heap: impl Fn(&Self) -> bool) -> bool {
+        let l = self.leaves();
+        !l.is_empty() && l.iter().all(|s| heap(s))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Image, buffer or `s_buffer_load` resource.
     Resource,
+    Sampler,
+}
+
+/// The same four SGPRs mean different things to different instructions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescriptorUse {
+    Buffer,
+    Image,
     Sampler,
 }
 
@@ -237,8 +252,8 @@ pub fn track(
             };
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
-            let mut descriptor = |op: &Operand, role| -> Result<Source, ShaderError> {
-                let source = t.descriptor(inst, op, site).map_err(fail)?;
+            let mut descriptor = |op: &Operand, usage| -> Result<Source, ShaderError> {
+                let source = t.descriptor(inst, op, site, usage).map_err(fail)?;
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.
@@ -253,7 +268,10 @@ pub fn track(
                 }
                 out.descriptors.push(Descriptor {
                     site,
-                    role,
+                    role: match usage {
+                        DescriptorUse::Buffer | DescriptorUse::Image => Role::Resource,
+                        DescriptorUse::Sampler => Role::Sampler,
+                    },
                     source: source.clone(),
                 });
                 Ok(source)
@@ -280,21 +298,21 @@ pub fn track(
                             out.bvh.push((site, BvhNodes::Memory { word1, word3 }));
                         }
                         _ => {
-                            let _ = descriptor(rsrc, Role::Resource)?;
+                            let _ = descriptor(rsrc, DescriptorUse::Image)?;
                             out.bvh.push((site, BvhNodes::Resource));
                         }
                     }
                 }
                 Fields::Image { rsrc, sampler, .. } => {
-                    let _ = descriptor(rsrc, Role::Resource)?;
+                    let _ = descriptor(rsrc, DescriptorUse::Image)?;
                     if let Some(s) = sampler {
-                        let _ = descriptor(s, Role::Sampler)?;
+                        let _ = descriptor(s, DescriptorUse::Sampler)?;
                     }
                 }
                 // Cache invalidations name a buffer's address space but do
                 // not read its descriptor; the host has no cache to drop.
                 Fields::Buffer { rsrc, .. } if !inst.name().ends_with("_inv") => {
-                    let _ = descriptor(rsrc, Role::Resource)?;
+                    let _ = descriptor(rsrc, DescriptorUse::Buffer)?;
                 }
                 Fields::Buffer { .. } => {}
                 Fields::Smem {
@@ -303,7 +321,7 @@ pub fn track(
                     soffset,
                     ..
                 } if inst.name().starts_with("s_buffer_") => {
-                    let source = descriptor(base, Role::Resource)?;
+                    let source = descriptor(base, DescriptorUse::Buffer)?;
                     // A load through a descriptor built around the code
                     // table reads the descriptor's base plus the load's own
                     // byte offset, which can lie before the base (`s_sub_u32`
@@ -865,6 +883,7 @@ impl<'a> Tracer<'a> {
             })) != Some(v)
             || f.abs != 0
             || f.neg != 0
+            || f.clamp
             || f.sdwa.is_some()
             || f.dpp.is_some()
         {
@@ -891,6 +910,7 @@ impl<'a> Tracer<'a> {
             && let Fields::Valu(f) = &inst.fields
             && f.abs == 0
             && f.neg == 0
+            && !f.clamp
             && f.sdwa.is_none()
             && f.dpp.is_none()
             && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
@@ -1154,7 +1174,13 @@ impl<'a> Tracer<'a> {
     }
 
     /// The source of the descriptor operand `op` of `inst`, at `at`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, at: Site) -> Result<Source, &'static str> {
+    fn descriptor(
+        &self,
+        inst: &Inst,
+        op: &Operand,
+        at: Site,
+        usage: DescriptorUse,
+    ) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1164,21 +1190,31 @@ impl<'a> Tracer<'a> {
             .ok_or("a descriptor not in SGPRs")?;
         // Only the lanes that run the access read the descriptor.
         let mut known = self.lanes.map(|l| self.active(at, l)).unwrap_or_default();
-        self.classify(&words, &mut Vec::new(), &mut known)
+        self.classify(usage, &words, &mut Vec::new(), &mut known)
     }
 
     /// The source of a descriptor's words; `joins` are the phi blocks
     /// being resolved, `known` holds in every lane that reads them.
     fn classify(
         &self,
+        usage: DescriptorUse,
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
     ) -> Result<Source, &'static str> {
-        if let Some(source) = self.phi(words, joins, known)? {
+        // A sampler's LOD word is a value, not the high address/stride of a
+        // buffer. Preserve exactly known masked constants and identity masks.
+        let sampler;
+        let words = if let (DescriptorUse::Sampler, &[a, b, c, d]) = (usage, words) {
+            sampler = [a, self.sampler_lod(b), c, d];
+            &sampler[..]
+        } else {
+            words
+        };
+        if let Some(source) = self.phi(usage, words, joins, known)? {
             return Ok(source);
         }
-        if let Some(source) = self.select(words, joins, known)? {
+        if let Some(source) = self.select(usage, words, joins, known)? {
             return Ok(source);
         }
         let read = |w: &Term| match *w {
@@ -1193,7 +1229,7 @@ impl<'a> Tracer<'a> {
             // Read from the first active lane, as a waterfall loop does: the
             // dwords each lane holds.
             let lanes: Vec<Term> = sources.into_iter().map(Term::Value).collect();
-            return self.per_lane(&lanes, joins, known);
+            return self.per_lane(usage, &lanes, joins, known);
         }
         if words.iter().any(|w| read(w).is_some()) {
             return Err("a descriptor partly read from the first lane");
@@ -1232,6 +1268,11 @@ impl<'a> Tracer<'a> {
                 bits,
                 words: [w2, w3],
             });
+        }
+        if usage == DescriptorUse::Buffer
+            && let Some(source) = self.raw_view(words)
+        {
+            return Ok(source);
         }
         let loaded = |w: &Term| {
             matches!(*w, Term::Value(v)
@@ -1333,6 +1374,7 @@ impl<'a> Tracer<'a> {
     /// defined before the join hold on every edge).
     fn phi(
         &self,
+        usage: DescriptorUse,
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
@@ -1366,7 +1408,7 @@ impl<'a> Tracer<'a> {
                 .collect()
         };
         let args = (0..self.p.blocks[block].preds.len())
-            .map(|j| self.classify(&edge(j), joins, known))
+            .map(|j| self.classify(usage, &edge(j), joins, known))
             .collect::<Result<_, _>>();
         let source = match args {
             Ok(args) => Ok(Source::Phi { block, args }),
@@ -1376,7 +1418,7 @@ impl<'a> Tracer<'a> {
             // has no lane left that reads it), if that can be named where
             // it is read.
             Err(e) => match self.only_edge(block, known) {
-                Some(j) => match self.classify(&edge(j), joins, known) {
+                Some(j) => match self.classify(usage, &edge(j), joins, known) {
                     Ok(source) if self.anywhere(&source) => Ok(source),
                     _ => Err(e),
                 },
@@ -1391,6 +1433,7 @@ impl<'a> Tracer<'a> {
     /// per outcome (other words are the same for both).
     fn select(
         &self,
+        usage: DescriptorUse,
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
@@ -1432,7 +1475,7 @@ impl<'a> Tracer<'a> {
         };
         let args = [true, false]
             .into_iter()
-            .map(|set| self.classify(&side(set), joins, known))
+            .map(|set| self.classify(usage, &side(set), joins, known))
             .collect::<Result<_, _>>();
         joins.pop();
         Ok(Some(Source::Select { scc, args: args? }))
@@ -1621,6 +1664,7 @@ impl<'a> Tracer<'a> {
             && let Fields::Valu(f) = &inst.fields
             && f.abs == 0
             && f.neg == 0
+            && !f.clamp
             && f.sdwa.is_none()
             && f.dpp.is_none()
             && let Some(t) = f.src.first().and_then(|s| self.raw(inst, s))
@@ -1664,6 +1708,7 @@ impl<'a> Tracer<'a> {
     /// the lane took. `known` holds in every lane that accesses them.
     fn per_lane(
         &self,
+        usage: DescriptorUse,
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
@@ -1674,15 +1719,15 @@ impl<'a> Tracer<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         let words = &words[..];
         let Some(&lane) = words.iter().find(|&&w| self.varies(w)) else {
-            return self.classify(words, joins, known);
+            return self.classify(usage, words, joins, known);
         };
         if let Some(source) = self.fetched(words, known)? {
             return Ok(source);
         }
-        if let Some(source) = self.lane_select(words, joins, known)? {
+        if let Some(source) = self.lane_select(usage, words, joins, known)? {
             return Ok(source);
         }
-        if let Some(source) = self.lane_phi(words, joins, known)? {
+        if let Some(source) = self.lane_phi(usage, words, joins, known)? {
             return Ok(source);
         }
         let Term::Value(v) = lane else { unreachable!() };
@@ -1761,6 +1806,7 @@ impl<'a> Tracer<'a> {
     /// (other words are the same for both).
     fn lane_select(
         &self,
+        usage: DescriptorUse,
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
@@ -1812,7 +1858,7 @@ impl<'a> Tracer<'a> {
             .map(|set| {
                 let n = known.len();
                 known.extend(bit.map(|b| (b, set)));
-                let arg = self.per_lane(&side(set), joins, known);
+                let arg = self.per_lane(usage, &side(set), joins, known);
                 known.truncate(n);
                 arg
             })
@@ -1859,6 +1905,7 @@ impl<'a> Tracer<'a> {
     /// arm held before, which only they read).
     fn lane_phi(
         &self,
+        usage: DescriptorUse,
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
@@ -1922,7 +1969,7 @@ impl<'a> Tracer<'a> {
                         None => *w,
                     })
                     .collect();
-                self.per_lane(&edge, joins, known).map(Some)
+                self.per_lane(usage, &edge, joins, known).map(Some)
             } else {
                 Ok(None)
             };
@@ -2104,6 +2151,58 @@ impl<'a> Tracer<'a> {
             return Err(RETRY);
         }
         Ok(out)
+    }
+
+    /// Word 1 of an immediate or loaded sampler, after one known LOD mask.
+    fn sampler_lod(&self, word: Term) -> Term {
+        let Term::Value(v) = word else { return word };
+        match self.sop2(v, &["s_and_b32"]) {
+            Some((_, [Term::Const(a), Term::Const(b)])) => Term::Const(a & b),
+            Some((_, [x, Term::Const(u32::MAX)] | [Term::Const(u32::MAX), x])) => x,
+            _ => word,
+        }
+    }
+
+    /// A loaded buffer descriptor the code views as a raw buffer, as the
+    /// FidelityFX upscaler's programs do before byte-addressed access: the
+    /// stride cleared (dword 1 bits 16-29), the record count multiplied (by
+    /// the stride, into bytes), the out-of-bounds mode set (dword 3 bits
+    /// 28-29). The base address and everything else stay as loaded, so it
+    /// is the loaded descriptor; the host reads it raw through its view.
+    fn raw_view(&self, words: &[Term]) -> Option<Source> {
+        const STRIDE: u32 = 0x3FFF_0000;
+        const OOB: u32 = 0x3000_0000;
+        let [w0, w1, w2, w3] = *words else {
+            return None;
+        };
+        let value = |t: Term| match t {
+            Term::Value(v) => Some(v),
+            Term::Const(_) => None,
+        };
+        let w1 = match self.sop2(value(w1)?, &["s_and_b32"]) {
+            Some((_, [x, Term::Const(m)] | [Term::Const(m), x])) if m | STRIDE == !0 => x,
+            _ => w1,
+        };
+        let w2 = match self.sop2(value(w2)?, &["s_mul_i32"]) {
+            Some((_, [x, _])) if self.loaded(&[w0, w1, x]).is_some() => x,
+            Some((_, [_, y])) => y,
+            None => w2,
+        };
+        let mut w3 = w3;
+        if let Some((_, [x, Term::Const(o)] | [Term::Const(o), x])) =
+            self.sop2(value(w3)?, &["s_or_b32"])
+            && o & !OOB == 0
+        {
+            w3 = x;
+        }
+        if let Some((_, [x, Term::Const(m)] | [Term::Const(m), x])) =
+            self.sop2(value(w3)?, &["s_and_b32"])
+            && m | OOB == !0
+        {
+            w3 = x;
+        }
+        let source = self.loaded(&[w0, w1, w2, w3])?;
+        (words != [w0, w1, w2, w3]).then_some(source)
     }
 
     /// Consecutive dwords of one scalar load.
@@ -2371,6 +2470,12 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     if inst.name() == "s_movk_i32" {
         return Some(Moved::Const(i32::from((*imm)? as i16) as u32));
     }
+    if inst.name() == "s_bfm_b32" && k == 0 {
+        // A bit field of constant width and offset (a sampler word, say).
+        let (width, at) = (lane_of(*src.first()?)?, lane_of(*src.get(1)?)?);
+        let ones = (1u32 << (width & 31)).wrapping_sub(1);
+        return Some(Moved::Const(ones << (at & 31)));
+    }
     let src = src.first()?;
     match (inst.name(), *src) {
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { code, .. }) if code != NULL => {
@@ -2384,6 +2489,10 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         ("s_brev_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(x.reverse_bits())),
         ("s_not_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(!x)),
         // 64-bit inline integers are sign-extended.
+        // Literals below 2^31: zero and sign extension agree.
+        ("s_mov_b64", Operand::Literal(x)) if (x as i32) >= 0 => {
+            Some(Moved::Const(if k == 0 { x } else { 0 }))
+        }
         ("s_mov_b64", Operand::Const(c @ 128..=208)) => {
             let low = inline(c)?;
             Some(Moved::Const(if k == 0 {
@@ -2419,6 +2528,7 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 pub(crate) mod tests {
     use super::*;
     use crate::native::RootType::*;
+    use crate::native::{ComputeIo, NativeProgram, StageIo};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -2491,6 +2601,245 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// An ordinary wave32 image sample with a table-backed image. Sampler word 1
+    /// is optionally masked before use. AMD RDNA2 ISA, Image Sampler: bits
+    /// 55:44 (word 1 bits 23:12) encode MaxLOD, not a buffer record stride.
+    fn lod_sampler_program(immediate: bool, edit: &[u32]) -> NativeProgram {
+        let mut words = vec![
+            0xBE90_0309u32, // s_mov_b32 s16, s9: view-table base
+            0xBE91_0380,    // s_mov_b32 s17, 0
+            0xF40C_0008,
+            0xFA00_0000, // s_load_dwordx8 s[0:7], s[16:17], 0 (image)
+            0xF408_0308,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[16:17], 32 (output)
+        ];
+        if immediate {
+            words.extend([
+                0xBE88_0380, // s_mov_b32 s8, 0
+                0xBE89_03FF,
+                0x0070_0100, // MinLOD 1.0, MaxLOD 7.0
+                0xBE8A_03FF,
+                0x0400_0000, // point mip filter
+                0xBE8B_0380, // s_mov_b32 s11, 0
+            ]);
+        } else {
+            words.extend([
+                0xBE89_0380, // zero the high half of the sampler table address
+                0xF408_0204,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[8:9], 0
+            ]);
+        }
+        words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        words.extend_from_slice(edit);
+        words.extend([
+            0x7E04_02F0,
+            0x7E06_02F0, // v_mov_b32 v2/v3, 0.5
+            0x7E08_02FF,
+            0x40C0_0000, // v_mov_b32 v4, 6.0 (requested LOD)
+            0xF090_0108,
+            0x0040_0002, // image_sample_l v0, v[2:4], s[0:7], s[8:11]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8003_0000, // buffer_store_dword v0, off, s[12:15], 0
+            S_ENDPGM,
+        ]);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 5,
+            layout: vec![
+                param(Table, 8, 1),
+                RootParam {
+                    slot: 1,
+                    ..param(Table, 9, 1)
+                },
+            ],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 10 << 1,
+                threads: [1; 3],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn track_and_emit_lod_sampler(
+        native: &NativeProgram,
+    ) -> Result<(Resources, crate::emit::HostShader), ShaderError> {
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = crate::structure::structure(&p)?;
+        let res = track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = crate::io::raise(&p, native)?;
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::dxbc::Container::parse(&bytes)?;
+        let host = crate::emit::emit(&c, native, &p, &st, &io, &res)?;
+        assert!(
+            crate::dxbc::Container::parse(&host.dxil)?
+                .part(crate::dxbc::FourCC::DXIL)
+                .is_some()
+        );
+        Ok((res, host))
+    }
+
+    fn trace_lod_sampler(
+        immediate: bool,
+        mask: Option<u32>,
+    ) -> Result<(Resources, crate::emit::HostShader), ShaderError> {
+        let edit = mask.map(|mask| [0x8709_FF09, mask]); // s_and_b32 s9, s9, mask
+        track_and_emit_lod_sampler(&lod_sampler_program(
+            immediate,
+            edit.as_slice().as_flattened(),
+        ))
+    }
+
+    #[test]
+    fn loaded_sampler_lod_edit_is_not_a_raw_buffer_view() {
+        let (ordinary, host) = trace_lod_sampler(false, None).unwrap();
+        assert!(host.static_samplers.is_empty());
+        assert!(matches!(
+            &ordinary.descriptors[..],
+            [
+                super::Descriptor {
+                    role: Role::Resource,
+                    source: Source::Loaded { .. },
+                    ..
+                },
+                super::Descriptor {
+                    role: Role::Sampler,
+                    source: Source::Loaded { .. },
+                    ..
+                },
+                ..
+            ]
+        ));
+        let (identity, host) = trace_lod_sampler(false, Some(u32::MAX)).unwrap();
+        assert!(host.static_samplers.is_empty());
+        assert_eq!(
+            identity.descriptors[1].source,
+            ordinary.descriptors[1].source
+        );
+        // Without the loaded sampler's bits we cannot construct a host sampler
+        // for the new MaxLOD. Never silently bind the original instead.
+        let edited = trace_lod_sampler(false, Some(0xFFBF_FFFF));
+        assert!(
+            matches!(
+                edited,
+                Err(ShaderError::Unsupported {
+                    what: "a descriptor changed after loading",
+                    ..
+                })
+            ),
+            "{:?}",
+            edited.as_ref().map(|(r, _)| &r.descriptors)
+        );
+    }
+
+    #[test]
+    fn immediate_sampler_lod_edit_uses_the_effective_bits() {
+        // Word 1 bit 22 is worth 4.0 in MaxLOD. All other bits survive.
+        for (mask, expected_word, expected_max) in [
+            (None, 0x0070_0100, 7.0),
+            (Some(0xFFBF_FFFF), 0x0030_0100, 3.0),
+        ] {
+            let (r, host) = trace_lod_sampler(true, mask).unwrap();
+            let sampler = r
+                .descriptors
+                .iter()
+                .find(|d| d.role == Role::Sampler)
+                .unwrap();
+            let Source::Constant(words) = &sampler.source else {
+                panic!("{sampler:?}")
+            };
+            let words: [u32; 4] = words.as_slice().try_into().unwrap();
+            assert_eq!(words, [0, expected_word, 0x0400_0000, 0]);
+            assert_eq!(host.samplers, [words]);
+            let [s] = host.static_samplers.as_slice() else {
+                panic!("expected one sampler")
+            };
+            assert_eq!((s.min_lod, s.max_lod), (1.0, expected_max));
+        }
+    }
+
+    #[test]
+    fn immediate_sampler_lod_edit_survives_a_scalar_branch() {
+        let mut native = lod_sampler_program(
+            true,
+            &[
+                0xBF06_8012, // s_cmp_eq_u32 s18, 0 (group id X)
+                0xBF85_0002, // s_cbranch_scc1 past the edit
+                0x8709_FF09,
+                0xFFBF_FFFF, // s_and_b32 s9, s9, mask: MaxLOD 7.0 -> 3.0
+            ],
+        );
+        native.io = StageIo::Cs(ComputeIo {
+            rsrc2: (18 << 1) | (1 << 7), // 18 user SGPRs, then group id X
+            threads: [1; 3],
+        });
+        let (resources, host) = track_and_emit_lod_sampler(&native).unwrap();
+        let sampler = resources
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Sampler)
+            .expect("image sample has a sampler descriptor");
+        let Source::Phi { args, .. } = &sampler.source else {
+            panic!("expected two incoming sampler values: {sampler:?}");
+        };
+        // The direct edge retains the original sampler; the fallthrough edits it.
+        let expected = [
+            [0, 0x0070_0100, 0x0400_0000, 0],
+            [0, 0x0030_0100, 0x0400_0000, 0],
+        ];
+        assert_eq!(
+            args.as_slice(),
+            expected.map(|w| Source::Constant(w.to_vec()))
+        );
+        assert_eq!(host.samplers, expected);
+        let [unedited, edited] = host.static_samplers.as_slice() else {
+            panic!("expected two static samplers");
+        };
+        assert_eq!((unedited.min_lod, unedited.max_lod), (1.0, 7.0));
+        assert_eq!((edited.min_lod, edited.max_lod), (1.0, 3.0));
+    }
+
+    #[test]
+    fn a_loaded_buffer_descriptor_viewed_raw_is_the_loaded_one() {
+        // As the FidelityFX upscaler's programs do (FSPX).
+        let mut words = vec![
+            0xBE8A_0304, // s_mov_b32 s10, s4
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xF408_0305,
+            0xFA00_0160, // s_load_dwordx4 s[12:15], s[10:11], 0x160
+            0x938A_FF0D,
+            0x000E_0010, // s_bfe_u32 s10, s13, 0x000e0010 (the stride)
+            0x848A_810A, // s_max_u32 s10, s10, 1
+            0x870F_FF0F,
+            0xCFFF_FFFF, // s_and_b32 s15, s15, 0xcfffffff
+            0x930E_0A0E, // s_mul_i32 s14, s14, s10
+            0x880F_FF0F,
+            0x3000_0000, // s_or_b32 s15, s15, 0x30000000
+            0x870D_FF0D,
+            0xC000_FFFF, // s_and_b32 s13, s13, 0xc000ffff
+            0xE038_1000,
+            0x8003_0802, // buffer_load_dwordx4 v[8:11], v2, s[12:15], 0 offen
+            S_ENDPGM,
+        ];
+        let layout = [param(Table, 4, 1)];
+        let r = track_words(&words, &layout, HwStage::Cs);
+        assert_eq!(r.scalar, [((0, 2), at(0, 0x160))]);
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 2),
+                first: 0
+            }
+        );
+        // A moved base address is another buffer.
+        words.insert(14, 0x800C_900C); // s_add_u32 s12, s12, 16
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        assert!(track(&p, &layout, HwStage::Cs, None).is_err());
     }
 
     #[test]
@@ -2695,6 +3044,35 @@ pub(crate) mod tests {
         let a = r.scalar[0].1;
         assert_eq!((a.param, a.offset), (CODE, 4));
         assert!(a.dynamic.is_some(), "the lane's index is the computed term");
+    }
+
+    /// VOP3 integer `clamp` saturates, so a clamped add is no wrapping sum:
+    /// address analysis must not decompose one into the code's base plus an
+    /// index (`VIC-BT-010`, the resource side of project-flamingo #675).
+    #[test]
+    fn a_clamped_vector_add_is_not_wrapping_address_math() {
+        let r = track_words(
+            &[
+                0xBE82_1F00, // 0x00: s_getpc_b64 s[2:3]
+                0xD70F_8457, // v_add_co_u32 v87, s4, v74, s2, with clamp
+                0x0000_054A,
+                0xD528_0458,
+                0x0010_0680, // v_add_co_ci_u32 v88, s4, 0, s3, s4
+                0x7E0C_0557, // v_readfirstlane_b32 s6, v87
+                0x7E0E_0558, // v_readfirstlane_b32 s7, v88
+                0xF400_0203,
+                0xFA00_0000, // s_load_dword s8, s[6:7], 0x0
+                S_ENDPGM,
+            ],
+            &[],
+            HwStage::Cs,
+        );
+        assert_eq!(r.scalar.len(), 1);
+        let a = r.scalar[0].1;
+        assert_eq!(
+            a.param, MEMORY,
+            "a clamped add is not the code's base plus an index: {a:?}"
+        );
     }
 
     #[test]
