@@ -13,7 +13,7 @@
 
 /// The offline bench of the DirectStorage path (the diagnostics build
 /// only: `victory dstorage-bench`).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub mod dstorage_bench;
 mod host;
 pub mod modules;

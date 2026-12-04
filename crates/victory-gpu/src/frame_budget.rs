@@ -22,8 +22,11 @@
 //! `VICTORY_FRAME_BUDGET=0` turns it off: nothing is read at a present and
 //! nothing is said, so the report costs nothing when it is not wanted.
 
+#[cfg(windows)]
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 /// Frames longer than this are reported: a frame at 30 a second is 33.3 ms,
 /// and past this one has slipped.
@@ -31,10 +34,12 @@ pub(crate) const REPORT: Duration = Duration::from_millis(50);
 
 /// The least time between two lines: a stall is many slow frames, and one
 /// line a second is enough to see what it is bound by.
+#[cfg(windows)]
 const SAY_EVERY: Duration = Duration::from_secs(1);
 
 /// Whether the report is on. `VICTORY_FRAME_BUDGET=0` turns it off; read
 /// once, at the first present, and asked before anything is measured.
+#[cfg(windows)]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_BUDGET").is_none_or(|v| v != "0"))
@@ -116,6 +121,7 @@ fn ms(d: Duration) -> f64 {
 ///
 /// `said` is the caller's own (`host::Meter`, which counts the presents and
 /// has it to itself): the throttle needs no lock, so a present takes none.
+#[cfg(windows)]
 pub(crate) fn say(
     frame: Duration,
     phases: &Phases,
@@ -130,7 +136,11 @@ pub(crate) fn say(
         return None;
     }
     *said = Some(now);
-    Some(line)
+    // What the same frame's calls and lock waits came to
+    // ([`crate::stall`]): the line that names a stall when the frame split
+    // only says "outside submissions". The counters are taken here, so the
+    // line says since the one before it.
+    Some(format!("{line}; {}", crate::stall::frame_summary()))
 }
 
 #[cfg(test)]
