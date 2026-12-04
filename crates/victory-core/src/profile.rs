@@ -38,16 +38,6 @@ pub struct Profile {
     /// Work the GPU layer should not run.
     #[serde(default)]
     pub skip: Skip,
-    /// The build's internal render scale to ask for, `0.2..=1.0` of the
-    /// output size (`VICTORY_RENDER_SCALE` overrides it): the value a hook
-    /// with `new_scale` writes. Per build, since the places to write live in
-    /// the hooks.
-    #[serde(default)]
-    pub render_scale: Option<f32>,
-    /// Use the title's own upscaler on every console profile, rather than
-    /// the one the profile would pick (`VICTORY_OWN_UPSCALER` overrides it).
-    #[serde(default)]
-    pub own_upscaler: Option<bool>,
     /// The file this profile was read from (not part of the file).
     #[serde(skip)]
     pub source: Option<PathBuf>,
@@ -62,31 +52,10 @@ pub struct Hook {
     pub what: String,
     /// Offset from the start of the mapped image.
     pub rva: u64,
-    /// The bytes that must be there first (hex, two digits each). Not read
-    /// when `expect_from` is given.
-    #[serde(default)]
+    /// The bytes that must be there first (hex, two digits each).
     pub expect: String,
-    /// The bytes to write instead (same length as `expect`). Not read when
-    /// `new_scale` or `new_from` is given.
-    #[serde(default)]
+    /// The bytes to write instead (same length as `expect`).
     pub new: String,
-    /// Only place this hook when these switches are on: `render_scale`,
-    /// `own_upscaler`, or their negation (`!own_upscaler`). Empty: always.
-    #[serde(default)]
-    pub when: Vec<String>,
-    /// Write the effective render scale as an f32, little-endian, instead of
-    /// `new` (`expect` still says how many bytes, and must be four).
-    #[serde(default)]
-    pub new_scale: bool,
-    /// The bytes to expect are `base + this rva`, as an 8-byte little-endian
-    /// address, rather than the bytes in `expect` (a pointer to one of the
-    /// image's own functions, which only the load address can give).
-    #[serde(default)]
-    pub expect_from: Option<u64>,
-    /// The bytes to write are `base + this rva`, as an 8-byte little-endian
-    /// address, rather than the bytes in `new`.
-    #[serde(default)]
-    pub new_from: Option<u64>,
 }
 
 /// Draws and dispatches the GPU layer leaves out.
@@ -136,118 +105,54 @@ impl Profile {
                 && blake3_hex[..prefix.len()].eq_ignore_ascii_case(prefix)
         })
     }
-
-    /// The render scale asked for: `VICTORY_RENDER_SCALE`, else the profile's
-    /// own `render_scale`. `None` when neither asks for one (or the value is
-    /// outside what the title's scale can be, which is logged).
-    pub fn render_scale(&self) -> Option<f32> {
-        match std::env::var(RENDER_SCALE_ENV).ok() {
-            Some(text) => {
-                let v = parse_scale(&text);
-                if v.is_none() {
-                    tracing::warn!(text, "{RENDER_SCALE_ENV} wants a number in 0.2..=1.0");
-                }
-                v
-            }
-            None => self.profile_scale(),
-        }
-    }
-
-    /// The scale this profile's own `render_scale` asks for, refused when it is
-    /// outside what the title's scale can be. The environment is not read, so a
-    /// test can assert on the profile alone.
-    pub fn profile_scale(&self) -> Option<f32> {
-        self.render_scale.filter(|v| (0.2..=1.0).contains(v))
-    }
-
-    /// Whether the title's own upscaler is asked for everywhere:
-    /// `VICTORY_OWN_UPSCALER` (`0` meaning no), else the profile's field.
-    pub fn own_upscaler(&self) -> bool {
-        match std::env::var_os(OWN_UPSCALER_ENV) {
-            Some(v) => v != "0",
-            None => self.own_upscaler.unwrap_or(false),
-        }
-    }
 }
 
 impl Hook {
-    /// The bytes that must be at `rva` before this hook may be applied, for a
-    /// build loaded at `base` (only a hook with `expect_from` needs it).
-    pub fn expected_at(&self, base: u64) -> Result<Vec<u8>> {
-        match self.expect_from {
-            Some(rva) => Ok((base.wrapping_add(rva)).to_le_bytes().to_vec()),
-            None => {
-                if self.expect.is_empty() {
-                    anyhow::bail!("hook {:?}: no expect bytes", self.what);
-                }
-                decode_hex(&self.expect).with_context(|| format!("hook {:?}: expect", self.what))
-            }
-        }
-    }
-
-    /// [`Hook::expected_at`] for a build loaded at address 0: the bytes as
-    /// written, with any `base + rva` counted from 0.
+    /// The bytes that must be at `rva` before this hook may be applied.
     pub fn expected(&self) -> Result<Vec<u8>> {
-        self.expected_at(0)
+        decode_hex(&self.expect).with_context(|| format!("hook {:?}: expect", self.what))
     }
 
     /// The bytes to write once [`Hook::expected`] matched.
     pub fn replacement(&self) -> Result<Vec<u8>> {
-        self.replacement_at(0, None)
-    }
-
-    /// The bytes to write, for a build loaded at `base` and a render scale of
-    /// `scale` (`None`: no scale is asked for, and a hook that needs one is
-    /// refused).
-    pub fn replacement_at(&self, base: u64, scale: Option<f32>) -> Result<Vec<u8>> {
-        if self.new_scale {
-            let scale =
-                scale.with_context(|| format!("hook {:?}: no render scale to write", self.what))?;
-            return Ok(scale.to_le_bytes().to_vec());
-        }
-        match self.new_from {
-            Some(rva) => Ok((base.wrapping_add(rva)).to_le_bytes().to_vec()),
-            None => {
-                if self.new.is_empty() {
-                    anyhow::bail!("hook {:?}: no new bytes", self.what);
-                }
-                decode_hex(&self.new).with_context(|| format!("hook {:?}: new", self.what))
-            }
-        }
-    }
-
-    /// Whether this hook's `when` switches are on, for a build whose profile
-    /// asks for `scale` and `own`.
-    pub fn wanted(&self, scale: Option<f32>, own: bool) -> bool {
-        self.when.iter().all(|name| {
-            let (negated, name) = match name.strip_prefix('!') {
-                Some(rest) => (true, rest),
-                None => (false, name.as_str()),
-            };
-            let on = match name {
-                "render_scale" => scale.is_some(),
-                "own_upscaler" => own,
-                // A switch we do not know is one we cannot answer, so the hook
-                // is never placed: `!future_switch` must not turn it on either.
-                _ => {
-                    tracing::warn!(switch = name, "hook {:?}: unknown switch", self.what);
-                    return false;
-                }
-            };
-            on != negated
-        })
+        decode_hex(&self.new).with_context(|| format!("hook {:?}: new", self.what))
     }
 }
 
-/// Environment variable that asks for the build's own render scale.
-pub const RENDER_SCALE_ENV: &str = "VICTORY_RENDER_SCALE";
-/// Environment variable that asks for the title's own upscaler everywhere.
-pub const OWN_UPSCALER_ENV: &str = "VICTORY_OWN_UPSCALER";
-
-/// The render scale in an environment value, if it is one we accept.
-pub fn parse_scale(text: &str) -> Option<f32> {
-    let v: f32 = text.trim().parse().ok()?;
-    (0.2..=1.0).contains(&v).then_some(v)
+/// Reads the profile in `text`, from the file at `path` (for the log).
+///
+/// Hooks are read one at a time: a hook carrying a field this version does
+/// not know was written for a newer loader, and is left out on its own with
+/// a line naming it, rather than the whole profile going with it. (A hook
+/// `when` needs a loader that knows `when`; the rest of a profile there is
+/// no reason to lose.)
+fn parse(text: &str, path: &Path) -> Result<Profile> {
+    let mut value: toml::Value = toml::from_str(text)?;
+    // Taken out so the rest of the profile is read without them, and each
+    // hook is then read on its own.
+    let hooks = value
+        .get_mut("hooks")
+        .and_then(|hooks| hooks.as_array_mut())
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let mut profile: Profile = value.try_into()?;
+    for (at, hook) in hooks.into_iter().enumerate() {
+        let name = hook
+            .get("what")
+            .and_then(|what| what.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("hook {at}"));
+        match hook.try_into() {
+            Ok(hook) => profile.hooks.push(hook),
+            // The name in the message, not only as a field: the usual log
+            // format prints the message alone.
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                "hook {name:?} not placed: {e}"
+            ),
+        }
+    }
+    Ok(profile)
 }
 
 /// Reads every `*.toml` in `dir` (a missing directory is an empty list).
@@ -267,7 +172,7 @@ pub fn load_dir(dir: &Path) -> Vec<Profile> {
     for path in paths {
         let loaded = std::fs::read_to_string(&path)
             .map_err(anyhow::Error::from)
-            .and_then(|text| Ok(toml::from_str::<Profile>(&text)?));
+            .and_then(|text| parse(&text, &path));
         match loaded {
             Ok(mut profile) => {
                 profile.source = Some(path);
@@ -367,131 +272,46 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_with_a_scale_writes_the_f32_asked_for() {
-        let p = profile(
-            r#"
-            render_scale = 0.5
-            own_upscaler = true
-            [[hooks]]
-            what = "minimum"
-            rva = 0x10
-            expect = "00000000"
-            new_scale = true
-            when = ["render_scale"]
-            [[hooks]]
-            what = "fsr"
-            rva = 0x20
-            expect = "00000000"
-            new = "11111111"
-            when = ["render_scale", "!own_upscaler"]
-            "#,
-        );
-        let scale = p.profile_scale().unwrap();
-        assert_eq!(scale, 0.5);
-        assert_eq!(p.hooks[0].replacement_at(0, Some(scale)).unwrap(), 0.5f32.to_le_bytes());
-        assert!(p.hooks[0].wanted(Some(scale), true));
-        assert!(!p.hooks[1].wanted(Some(scale), true), "an own-upscaler build takes no FSR patch");
-        assert!(p.hooks[1].wanted(Some(scale), false));
-        assert!(!p.hooks[1].wanted(None, false), "no scale, no render-scale hooks");
-        assert!(p.hooks[0].replacement_at(0, None).is_err());
-    }
-
-    #[test]
-    fn a_hook_can_read_and_write_the_load_address() {
-        let p = profile(
-            r#"
-            [[hooks]]
-            what = "a vtable slot"
-            rva = 0x30
-            expect_from = 0x4000
-            new_from = 0x5000
-            "#,
-        );
-        let hook = &p.hooks[0];
-        let base = 0x7ff0_0000_0000u64;
-        assert_eq!(hook.expected_at(base).unwrap(), (base + 0x4000).to_le_bytes());
-        assert_eq!(hook.replacement_at(base, None).unwrap(), (base + 0x5000).to_le_bytes());
-        assert!(hook.wanted(None, false), "no switch asked for: always placed");
-    }
-
-    #[test]
-    fn a_scale_outside_the_floor_is_refused() {
-        assert_eq!(parse_scale("0.5"), Some(0.5));
-        assert_eq!(parse_scale(" 1 "), Some(1.0));
-        assert_eq!(parse_scale("0.1"), None);
-        assert_eq!(parse_scale("1.5"), None);
-        assert_eq!(parse_scale("half"), None);
-        assert_eq!(profile("render_scale = 1.5").profile_scale(), None);
-    }
-
-    #[test]
-    fn an_unknown_switch_leaves_the_hook_out_either_way_round() {
-        let p = profile(
-            r#"
-            [[hooks]]
-            what = "future"
-            rva = 0
-            expect = "00"
-            new = "11"
-            when = ["future_switch"]
-            [[hooks]]
-            what = "not future"
-            rva = 1
-            expect = "00"
-            new = "11"
-            when = ["!future_switch", "render_scale"]
-            "#,
-        );
-        assert!(!p.hooks[0].wanted(Some(0.5), true), "a name we know nothing about is off");
-        assert!(
-            !p.hooks[1].wanted(Some(0.5), true),
-            "negating a name we know nothing about must not turn the hook on"
-        );
-    }
-
-    /// The environment arm of the scale runs in a child process: an inherited
-    /// `VICTORY_RENDER_SCALE` or `VICTORY_OWN_UPSCALER` on the machine must not
-    /// decide what the profile's own field is worth.
-    #[test]
-    fn the_environment_scale_beats_the_profile_field() {
-        if std::env::var_os("VICTORY_PROFILE_ENV_CHILD").is_some() {
-            let p = profile("render_scale = 0.5\nown_upscaler = true");
-            println!("SCALE {:?} OWN {}", p.render_scale(), p.own_upscaler());
-            std::process::exit(0);
-        }
-        let run = |scale: &str, own: &str| {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "profile::tests::the_environment_scale_beats_the_profile_field",
-                    "--nocapture",
-                ])
-                .env("VICTORY_PROFILE_ENV_CHILD", "1")
-                .env(RENDER_SCALE_ENV, scale)
-                .env(OWN_UPSCALER_ENV, own)
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            assert!(out.status.success(), "{text}");
-            text
-        };
-        assert!(
-            run("0.75", "1").contains("SCALE Some(0.75) OWN true"),
-            "the environment's scale wins"
-        );
-        assert!(
-            run("half", "0").contains("SCALE None OWN false"),
-            "a value outside 0.2..=1.0 turns the scale off, and 0 means no own upscaler"
-        );
-    }
-
-    #[test]
     fn skip_lists_default_to_empty() {
         let p = profile("");
         assert!(p.skip.shaders.is_empty() && p.skip.stages.is_empty());
         let q = profile("[skip]\nshaders = [\"0123456789abcdef\"]\nstages = [\"mesh\"]\n");
         assert_eq!(q.skip.shaders.len(), 1);
         assert_eq!(q.skip.stages, ["mesh"]);
+    }
+
+    #[test]
+    fn a_hook_with_a_field_this_version_does_not_know_is_skipped_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("p.toml"),
+            r#"name = "ours"
+build = ["0123456789abcdef"]
+
+[[hooks]]
+what = "kept"
+rva = 0x10
+expect = "90"
+new = "91"
+
+[[hooks]]
+what = "written for a later loader"
+rva = 0x20
+expect = "90"
+new = "91"
+shinier = true
+
+[[hooks]]
+what = "kept too"
+rva = 0x30
+expect = "90"
+new = "91"
+"#,
+        )
+        .unwrap();
+        let found = for_build(dir.path(), IMAGE).unwrap();
+        let names: Vec<&str> = found.hooks.iter().map(|hook| hook.what.as_str()).collect();
+        assert_eq!(names, ["kept", "kept too"]);
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod shader;
 #[cfg(windows)]
 mod translate;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -89,7 +90,7 @@ enum Command {
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
@@ -129,7 +130,7 @@ enum Command {
     /// (queue, lock, read, inflate, dest) and worker utilisation, through
     /// the same `execute` a load's requests take. No title, no display, no
     /// Vulkan (loading.md).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(windows, feature = "diagnostics"))]
     DstorageBench {
         /// The archive files to read (the title's `.rpf`s). Never written.
         files: Vec<PathBuf>,
@@ -197,6 +198,13 @@ fn title_id(exe: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_jobs(value: &str) -> Result<usize, &'static str> {
+    value
+        .parse::<NonZeroUsize>()
+        .map(NonZeroUsize::get)
+        .map_err(|_| "expected a worker count of 1 or more")
+}
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -257,7 +265,7 @@ fn main() -> Result<()> {
         Command::TitleId { exe } => title_id(&exe),
         Command::Warmup => run::warmup(),
         Command::Config => show_config(),
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(windows, feature = "diagnostics"))]
         Command::DstorageBench {
             files,
             mode,
