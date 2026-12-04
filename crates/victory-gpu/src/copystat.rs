@@ -22,12 +22,23 @@ pub(crate) enum C {
     QueryUs,
     MoveUs,
     Unmapped,
+    /// Bytes of a title destination a copy left alone (its pages are gone).
+    DestGone,
     /// Write-watch askings and their time.
     Watches,
     WatchUs,
     /// Bytes of watched ranges checked, and of those found unchanged.
     Checked,
     Unchanged,
+    /// Askings the guards answered instead of the kernel's page-table walk,
+    /// the span of title memory they covered, and their time.
+    Guarded,
+    GuardSpan,
+    GuardAskUs,
+    /// Pages the kernel's periodic verifying asking found written that the
+    /// guards had not reported: they see no write another view or the card
+    /// makes. Any but zero says the guards are missing writes.
+    GuardMissed,
     /// Copies that met an unmapped page.
     Fallbacks,
     /// Writes taken by the guard on view memory.
@@ -59,6 +70,10 @@ pub(crate) enum C {
     BackCompared,
     /// Reading around unmapped pages after a failed bulk read.
     SparseUs,
+    /// Copies taken as bytes (`ptr::copy`) because the layer knew the whole
+    /// range was mapped: calls and bytes.
+    Plain,
+    PlainBytes,
     /// Guarding view memory (part of the write-watch askings' time).
     GuardUs,
     /// Bytes copied whole because their memory is neither write-watched
@@ -160,9 +175,88 @@ pub(crate) enum C {
     /// Shader resource views narrowed to their texture's resident mips.
     ViewNarrowed,
 }
-/// 88 (the live-switches base, async write-back's counters among them) plus
-/// intro-fix's seven and tex-resident's three.
-const COUNTERS: usize = 98;
+
+/// Creation calls by buffer kind and whether the calling thread has submitted.
+/// CreateCommittedResource includes any synchronous residency work it performs.
+struct ThreadCounters([AtomicU64; 4]);
+
+impl ThreadCounters {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 4])
+    }
+
+    fn record(&self, submitting: bool, ns: u64) {
+        let i = if submitting { 0 } else { 2 };
+        self.0[i].fetch_add(1, Relaxed);
+        self.0[i + 1].fetch_add(ns, Relaxed);
+    }
+
+    fn take(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.0[i].swap(0, Relaxed))
+    }
+
+    fn record_current(&self, ns: u64) {
+        self.record(SUBMITTING_THREAD.with(|marked| marked.get()), ns);
+    }
+}
+
+static BUFFER_CREATES: [ThreadCounters; 3] = [const { ThreadCounters::new() }; 3];
+static CARD_RECORDING: [ThreadCounters; 2] = [const { ThreadCounters::new() }; 2];
+static CARD_LIST_RECORDING: [ThreadCounters; 2] = [const { ThreadCounters::new() }; 2];
+static CARD_PIECES: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static FETCH_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Count fetched bytes, bytes in pieces containing a difference, and bytes
+/// equal to the CPU side before merging. The slices are already accessible.
+pub(crate) fn fetched(gpu: &[u8], cpu: &[u8]) {
+    let equal = gpu.iter().zip(cpu).filter(|(g, c)| g == c).count();
+    FETCH_BYTES[0].fetch_add(gpu.len() as u64, Relaxed);
+    if equal != gpu.len() {
+        FETCH_BYTES[1].fetch_add(gpu.len() as u64, Relaxed);
+    }
+    FETCH_BYTES[2].fetch_add(equal as u64, Relaxed);
+}
+
+pub(crate) fn buffer_created(kind: usize, started: std::time::Instant) {
+    BUFFER_CREATES[kind].record_current(started.elapsed().as_nanos() as u64);
+}
+
+/// CPU time recording each dispatch, not GPU execution time.
+pub(crate) fn card_pass(kind: usize, pieces: u32, started: std::time::Instant) {
+    let submitting = SUBMITTING_THREAD.with(|marked| marked.get());
+    CARD_RECORDING[kind].record(submitting, started.elapsed().as_nanos() as u64);
+    CARD_PIECES[kind][usize::from(!submitting)].fetch_add(u64::from(pieces), Relaxed);
+}
+
+/// Time for an entire card hash/compare list, including its setup.
+pub(crate) fn card_list(kind: usize, started: std::time::Instant) {
+    CARD_LIST_RECORDING[kind].record_current(started.elapsed().as_nanos() as u64);
+}
+
+#[cfg(test)]
+mod thread_counter_tests {
+    use super::*;
+
+    #[test]
+    fn counts_and_time_follow_marked_threads() {
+        let counts = std::sync::Arc::new(ThreadCounters::new());
+        let other = counts.clone();
+        std::thread::spawn(move || {
+            SUBMITTING_THREAD.with(|marked| marked.set(true));
+            other.record_current(30);
+            other.record_current(40);
+        }).join().unwrap();
+        std::thread::spawn({
+            let counts = counts.clone();
+            move || counts.record_current(20)
+        }).join().unwrap();
+        assert_eq!(counts.take(), [2, 70, 1, 20]);
+        assert_eq!(counts.take(), [0; 4]);
+    }
+}
+/// One past the last counter: derived, so a variant added by either side
+/// (this branch's `DestGone`) cannot leave the array short.
+const COUNTERS: usize = C::ViewNarrowed as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -933,6 +1027,8 @@ static SUBMITTERS: Mutex<Vec<(u32, Submitter)>> = Mutex::new(Vec::new());
 static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
+    /// Once this thread has submitted, also attribute work between submissions.
+    static SUBMITTING_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This thread's last submission: when it returned ([`now_us`]) and the
     /// thread's processor time then (user, kernel).
     static LEFT: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
@@ -1015,6 +1111,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
 pub(crate) fn submission_begins() {
+    SUBMITTING_THREAD.with(|marked| marked.set(true));
     let now = now_us();
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -1082,6 +1179,34 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
+    let fetched = FETCH_BYTES.each_ref().map(|v| v.swap(0, Relaxed) as f64 / 1e6 / frames);
+    tracing::info!(
+        "card fetch per frame: {:.3} MB fetched; {:.3} MB in pieces with differences; {:.3} MB equal to CPU side",
+        fetched[0], fetched[1], fetched[2]
+    );
+    for (name, counters) in ["readback", "upload", "shared"].into_iter().zip(&BUFFER_CREATES) {
+        let [submit, submit_ns, other, other_ns] = counters.take();
+        tracing::info!(
+            "buffer create {name} per frame: submit {:.1} {:.3} ms; other {:.1} {:.3} ms (committed creation including implicit residency)",
+            submit as f64 / frames, submit_ns as f64 / 1e6 / frames,
+            other as f64 / frames, other_ns as f64 / 1e6 / frames
+        );
+    }
+    for (kind, name) in ["hash", "compare"].into_iter().enumerate() {
+        let [submit, submit_ns, other, other_ns] = CARD_RECORDING[kind].take();
+        let pieces = CARD_PIECES[kind].each_ref().map(|p| p.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "card {name} dispatch recording per frame: submit {:.1} passes {:.1} pieces {:.3} ms; other {:.1} passes {:.1} pieces {:.3} ms",
+            submit as f64 / frames, pieces[0], submit_ns as f64 / 1e6 / frames,
+            other as f64 / frames, pieces[1], other_ns as f64 / 1e6 / frames
+        );
+        let [submit, submit_ns, other, other_ns] = CARD_LIST_RECORDING[kind].take();
+        tracing::info!(
+            "card {name} list recording per frame: submit {:.1} lists {:.3} ms; other {:.1} lists {:.3} ms",
+            submit as f64 / frames, submit_ns as f64 / 1e6 / frames,
+            other as f64 / frames, other_ns as f64 / 1e6 / frames
+        );
+    }
     let counted = COUNT[C::Frames as usize].swap(0, Relaxed);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -1096,12 +1221,14 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
-         {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
-         unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
+         {:.2} MB unmapped, {:.1} MB of a copy's destination gone; {:.0} copies as bytes {:.1} MB; \
+         {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
+         unchanged; {:.0} guarded askings {:.2} ms over {:.1} MB, {:.0} pages missed; {:.1} fallbacks; \
+         {:.0} guard faults; {} guard refusals, {} shadows marked not watched (total); textures {:.1} MB watched and \
          changed, {:.1} MB hashed, {:.1} MB of them changed, {:.0} written behind the guard; \
          presented textures from title memory {:.0}, of them a submission old {:.0}; \
          put up at the present {:.0}; shown out of order {:.0}, their copy's source \
-         rewritten since {:.0}",
+         rewritten since {:.0}{}",
         c[C::Submissions as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
@@ -1115,13 +1242,22 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::QueryUs as usize]),
         ms(c[C::MoveUs as usize]),
         mb(c[C::Unmapped as usize]),
+        mb(c[C::DestGone as usize]),
+        c[C::Plain as usize],
+        mb(c[C::PlainBytes as usize]),
         faults as f64 / frames,
         c[C::Watches as usize],
         ms(c[C::WatchUs as usize]),
         mb(c[C::Checked as usize]),
         mb(c[C::Unchanged as usize]),
+        c[C::Guarded as usize],
+        ms(c[C::GuardAskUs as usize]),
+        mb(c[C::GuardSpan as usize]),
+        c[C::GuardMissed as usize],
         c[C::Fallbacks as usize],
         c[C::GuardFaults as usize],
+        crate::watch::guard_refusals(),
+        crate::shadow::MARKED_NOT_WATCHED.load(Relaxed),
         mb(c[C::TexWatched as usize]),
         mb(c[C::TexHashed as usize]),
         mb(c[C::TexChanged as usize]),
@@ -1131,6 +1267,9 @@ pub(crate) fn log(frames: f64) {
         c[C::PresentRefilled as usize],
         c[C::PresentReorder as usize],
         c[C::PresentOverwritten as usize],
+        // The resident class's counters, on the same frame line (empty when
+        // the class is off).
+        crate::resident::line().map_or_else(String::new, |line| format!("; {line}")),
     );
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \

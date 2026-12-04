@@ -40,12 +40,15 @@ outside the repository.
 set -eu
 PROTON="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-14-x86_64"   # your folder name; usually ends in -x86_64
 EXE="$HOME/src/Scarlight/target/x86_64-pc-windows-msvc/release/victory.exe"
-GAME_DIR="$HOME/victory-data/game"          # your own legally obtained files
+GAME_DIR="$HOME/victory-data/game"          # local test input authorized for this environment
 GAME_EXE="<the title's exe>"
 
 export WINEPREFIX="$HOME/.local/share/scarlight-prefix"
 export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core,d3dcompiler_47=n,b"
 export VKD3D_CONFIG=ignore_shared_fence
+export MESA_SHADER_CACHE_DIR="$WINEPREFIX/mesa-cache"   # see "Mesa shader cache" below
+export MESA_SHADER_CACHE_DISABLE=false
+export MESA_SHADER_CACHE_MAX_SIZE=8G
 export VICTORY_HOOKS=1   # place the patches your build's profile lists; see title-profiles.md
 export VICTORY_GAME_DIR="$GAME_DIR"
 export VICTORY_LOG="${VICTORY_LOG:-info}"
@@ -56,6 +59,34 @@ exec "$PROTON/files/bin/wine" "$EXE" run "$GAME_DIR/$GAME_EXE" --execute
 Make it executable once with `chmod +x play.sh`. Pass switches in front: `VICTORY_GPU_TIMING=1 ./play.sh`;
 they are listed under [switches](#switches). If you use GE-Proton's own D3D12 DLLs, make sure your
 prefix has them installed or copy them next to the exe.
+
+### Mesa shader cache
+
+Mesa (RADV/ANV) keeps its own on-disk cache of compiled shaders, and it is worth a great deal here:
+building all **751** programs of the fixed scene from cold costs **37,672 ms** of pipeline creation
+in total, and the same run against a warm cache costs **148 ms**. The whole set is **8.7 MB in 253
+files**, so the disk cost is trivial next to the time it buys.
+
+Mesa's default cache limit is 1 GiB and it **evicts** when full — a shader evicted is a full
+recompile on the next boot — so the play script sets the cache explicitly:
+
+| Variable | Value | Why |
+|---|---|---|
+| `MESA_SHADER_CACHE_DIR` | inside the prefix | one place per install; see the per-prefix note below |
+| `MESA_SHADER_CACHE_DISABLE` | `false` | some drivers and wrappers default the cache off |
+| `MESA_SHADER_CACHE_MAX_SIZE` | `8G` | measured to hold the scene with room to spare; 16 GiB is planned and untested |
+
+The directory is **per prefix**: a run started under another `WINEPREFIX` finds an empty cache and
+pays the whole cold cost again, which looks exactly like a code regression and is not one. Keep one
+prefix per install, and point `MESA_SHADER_CACHE_DIR` at the same directory if you want the cache to
+outlive the prefix.
+
+A cache can also be shipped with a build and read instead of written
+(`MESA_SHADER_CACHE_READ_ONLY=1` with `MESA_SHADER_CACHE_DIR` pointing at the shipped directory):
+that is the only way to hand another machine a warm cache without letting anything write to it, and
+it is **not** what this script does. A shipped cache cannot take the shaders a run misses, and one
+that is older than the build recompiles what it lacks, so the play script keeps a writable cache per
+prefix, capped as above.
 
 ## 5. Title profiles (optional)
 
@@ -126,6 +157,74 @@ A gamepad works. Otherwise the keyboard acts as a pad while the title's window h
 | W A S D / I J K L | left / right stick |
 | Q / E, Z / C, F / H | shoulders, triggers, stick clicks |
 
+## Wine's shader compiler
+
+A few host passes are written in HLSL and compiled when the host starts: the indirect-argument
+clamp, the compare of copies in card memory, the depth-plane twins and the in-place probe. Wine's
+builtin `d3dcompiler_47` (vkd3d-shader) does not compile them as written: `RWByteAddressBuffer` has
+no `Load` (`E5005`), and it drops the `[RootSignature]` the shaders ask for. A failed compile costs
+that pass only, and the log says which: `no argument clamp: indirect execution dropped`, or card
+compares switched off.
+
+This build therefore compiles those shaders with DXC (`dxcompiler.dll`) and signs the container with
+`dxil.dll`; under Wine DXC is tried first. Keep `dxcompiler.dll` and `dxil.dll` next to
+`victory.exe` (the Windows SDK ships both), or name them with `VICTORY_DXC` / `VICTORY_DXIL`. With
+neither, `WINEDLLOVERRIDES=d3dcompiler_47=n,b` makes Wine use Microsoft's compiler from the prefix,
+which does compile them.
+
+## Wine copy-back and section-backed memory
+
+On the Wine source revision pinned by GE-Proton11-14, `ReadProcessMemory` with the current-process
+pseudo-handle takes the local path in `NtReadVirtualMemory`. `WriteProcessMemory` queries the
+destination with `VirtualQueryEx` first. Its write goes through `NtWriteVirtualMemory`, which sends
+the bytes to wineserver even for the current process. The native call saves the query and omits
+the Win32 wrapper's temporary protection changes for executable pages and instruction-cache
+handling. It is used here for copy-back into writable data. [Win32 wrapper][wine-wpm]
+· [NT calls][wine-nt] · [Wineserver handler][wine-server].
+
+The copy-back path uses ordinary stores when ScarLight has established that the destination is
+mapped and writable. Otherwise it uses the process-memory API and handles failures in smaller
+pieces. `VICTORY_PLAIN_COPIES=0` selects the API path for all copies. On that path
+`VICTORY_DIRECT_WRITES=0` selects `WriteProcessMemory`. ScarLight's write-watch and remap
+bookkeeping still apply to the copy. The native call itself neither changes the mapping's
+protection nor updates ScarLight's tracking. The server writes into the existing destination
+mapping. Its acknowledgement gives no additional guarantee about write-watch reporting or
+visibility through another view, and a copy-on-write view retains its private-copy semantics.
+An earlier Wine run reported partial-copy failures on freshly write-watched pages.
+[Copy-back implementation][scar-copy] · [Write tracking][scar-watch] · [ScarLight #46][scar-46].
+
+The GE-Proton11-14 benchmark in [ScarLight #100][scar-100] recorded 134 ms for
+`WriteProcessMemory` and 78 ms for `NtWriteVirtualMemory` on a single 174 MiB self-copy.
+That is a copy benchmark. The issue's 1.2–1.9 s per frame was a separate measurement across
+430–800 copy-back pieces in one run.
+
+On the RX 9070 XT with Mesa 26.3.1 RADV and GE-Proton11-14, the committed-section probe recorded
+failed GPU read, write and view-lifetime checks. Private memory passed on the same card.
+The runtime keeps the page-pool section views on the copy path. An opened D3D12 heap alone can
+return success with unrelated backing. Successful sharing requires bytes to be visible through
+both the CPU view and GPU buffer. [Adapter test][scar-149] · [ScarLight fallback][scar-188]
+· [vkd3d-proton import report][vkd3d-3522].
+
+The native Steam wrapper uses `STEAM_COMPAT_DATA_PATH/pfx` and launches the selected Proton's
+Wine directly with ScarLight's staged DLLs. GE-Proton's own launcher manages prefix creation and
+upgrades under its prefix lock. Its `runinprefix` verb skips that prefix update, so it cannot
+serve as the initializer for a fresh prefix. [ScarLight wrapper][scar-steam]
+· [GE-Proton prefix setup][ge-prefix] · [GE-Proton verb dispatch][ge-verbs].
+
+[wine-wpm]: https://github.com/ValveSoftware/wine/blob/a47c73f52fd7b2efafc1c560710f3a5099ae51e0/dlls/kernelbase/memory.c#L648
+[wine-nt]: https://github.com/ValveSoftware/wine/blob/a47c73f52fd7b2efafc1c560710f3a5099ae51e0/dlls/ntdll/unix/virtual.c#L7196-L7263
+[wine-server]: https://github.com/ValveSoftware/wine/blob/a47c73f52fd7b2efafc1c560710f3a5099ae51e0/server/process.c#L1803
+[scar-copy]: ../crates/victory-gpu/src/host.rs
+[scar-watch]: ../crates/victory-gpu/src/watch.rs
+[scar-46]: https://github.com/pablogonz12/ScarLight/pull/46
+[scar-100]: https://github.com/pablogonz12/ScarLight/pull/100
+[scar-149]: https://github.com/pablogonz12/ScarLight/pull/149
+[scar-188]: https://github.com/pablogonz12/ScarLight/pull/188
+[vkd3d-3522]: https://github.com/HansKristian-Work/vkd3d-proton/pull/3522
+[scar-steam]: ../tools/steam-compat/scarlight
+[ge-prefix]: https://github.com/GloriousEggroll/proton-ge-custom/blob/777d72b4ae50b3121ac46df2a7605bb2d6156840/proton#L1285
+[ge-verbs]: https://github.com/GloriousEggroll/proton-ge-custom/blob/777d72b4ae50b3121ac46df2a7605bb2d6156840/proton#L3088-L3147
+
 ## Troubleshooting
 
 | Problem | Try |
@@ -154,7 +253,9 @@ Then point `EXE` in `play.sh` at `target/x86_64-pc-windows-msvc/diag/victory.exe
 |---|---|
 | `VICTORY_HOOKS=1` | Places the code patches the profile for this build lists (see [title profiles](title-profiles.md)). Nothing is patched without a profile, and a patch whose bytes do not match is skipped. `VICTORY_NO_WATCHDOG=1`, the old name, still works |
 | `VICTORY_ASYNC_WRITEBACK=1` | **Experimental**, off by default; has hung the title in our tests |
+| `VICTORY_WINE_EXIT=1` | Under Wine, a host driver compiler crash ends the process as Wine has it. By default it costs only the pipeline being made: its draws are dropped, the name is refused for the rest of the run, and another worker takes the lost one's place (a fault inside a Unix call never reaches a handler of ours; winevulkan's `ExitProcess` is pointed at ours) |
 | `VICTORY_LOG=info` | Normal per-frame log; `VICTORY_LOG=<target>=debug` for debug output from one area |
+| `VICTORY_LOG_FILE=<path>` | Appends the log to that file instead of stderr. A title Steam starts has no terminal, so its stderr goes nowhere; with this, `play.sh` leaves the log where you can read it (`Z:\home\you\victory.log` is the Linux path as Wine sees it). Without it the log stays on stderr |
 | `VICTORY_GPU_TIMING=1` | Diagnostics builds only: runs and waits for each command list on its own, and logs any list over 50 ms with its slowest commands. Serialising the submission changes what you measure; the per-frame copy statistics are logged without it |
 | `VICTORY_SHOW_TARGET=<n>` / `busiest` | Diagnostics builds only: shows the nth texture the frame rendered to or wrote, in first-use order — the index a target dump uses — instead of the title's picture; `busiest` picks the displayable target the most draws wrote. A frame with fewer targets shows the title's own picture |
 
@@ -174,6 +275,8 @@ detail to act on.
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | Diagnostics build only. Omits draws and dispatches, indirect ones included, whose pipeline has a listed 16-digit shader hash; the profile's `skip.shaders` is used when this is unset |
 | `VICTORY_SKIP_WAVE64=mesh,compute` | Diagnostics build only. Omits draws and dispatches whose pipeline has a 64-lane program in a listed stage (diagnostic on 32-lane hosts); the profile's `skip.stages` is used when this is unset |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | Stops translated shader loops after `n` iterations per lane instead of 2^20; a real loop longer than `n` is cut short too, so 32 is a diagnostic value and 256-1024 a safer probe |
+| `VICTORY_FSPX=0` | Leaves the console upscaler's `FSPX` images (`ACCC` parts, no `DXIL` part) refused, as when only a `DXIL` part was known; for telling a translated program from a raw one |
+| `VICTORY_SHADER_LOOP_LIMIT_CS=<n>` | Diagnostics build only. Sets that limit for compute programs alone (unset, they follow `VICTORY_SHADER_LOOP_LIMIT`); a low general limit also cuts genuine compute loops short, since a lane that reaches the limit leaves the program without its writes |
 | `VICTORY_D3D12_DEBUG=1` | Host D3D12 debug layer; `VICTORY_D3D12_GBV=1` adds GPU-based validation (slow) |
 | `VICTORY_D3D12_DRED=1` | On a GPU failure, logs the allocation hit and the commands in flight |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | Records what the title plays, from our process only |
