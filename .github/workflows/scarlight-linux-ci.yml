@@ -1,0 +1,53 @@
+name: ScarLight Linux CI
+
+'on':
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scarlight-linux-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-fixtures:
+    name: Linux adapter (offline fixtures)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Python, fake Steam launches, and archive verification
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Hosted runner only. The tests use synthetic Steam/Niri data and
+          # temporary Git fixtures, never a game, GPU, or installed launcher.
+          isolated="$(mktemp -d "${RUNNER_TEMP:?}/scarlight-linux-ci.XXXXXXXX")"
+          mkdir -m 700 -- "$isolated"/{home,config,cache,data,runtime,tmp}
+          run_python() {
+            env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+              HOME="$isolated/home" XDG_CONFIG_HOME="$isolated/config" \
+              XDG_CACHE_HOME="$isolated/cache" XDG_DATA_HOME="$isolated/data" \
+              XDG_RUNTIME_DIR="$isolated/runtime" TMPDIR="$isolated/tmp" \
+              GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+              python3 -I -S -B "$@"
+          }
+
+          run_python --version
+          run_python -c 'from pathlib import Path; import sys; [compile(Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]' \
+            linux/scarlight-profile.py linux/test_scarlight_profile.py \
+            linux/scarlight-launch.py linux/test_scarlight_launch.py \
+            linux/package_release.py linux/test_package_release.py
+          run_python linux/test_scarlight_profile.py -v
+          run_python linux/test_scarlight_launch.py -v
+          run_python linux/test_package_release.py -v
