@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline tests using invented log lines, with no Steam, runtime or game."""
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
+from io import StringIO
+import json
 from pathlib import Path
 from statistics import mean
+import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 PATH = Path(__file__).with_name("scarlight-present-summary.py")
@@ -145,6 +151,85 @@ class PresentSummary(unittest.TestCase):
             TOOL.parse_utc("2030-01-02T12:00:05")
         with self.assertRaises(ValueError):
             self.report([], start=end, end=start)
+
+    def cli(self, path, *options):
+        with patch.object(sys, "argv", [str(PATH), str(path), *options]), redirect_stdout(StringIO()) as output:
+            code = TOOL.main()
+        return code, json.loads(output.getvalue())
+
+    def test_cli_snapshot_does_not_consume_a_live_append(self):
+        t1 = BASE + timedelta(seconds=5)
+        t2 = t1 + timedelta(seconds=5)
+        with TemporaryDirectory() as root:
+            log = Path(root) / "host.log"
+            log.write_text(present(t1) + host(t1), encoding="utf-8")
+            parse = TOOL.summarize
+
+            def append_after_snapshot(lines, *args, **kwargs):
+                with log.open("a", encoding="utf-8") as writer:
+                    writer.write(present(t2) + host(t2))
+                return parse(lines, *args, **kwargs)
+
+            with patch.object(TOOL, "summarize", append_after_snapshot):
+                code, result = self.cli(log)
+            self.assertEqual(code, 0)
+            self.assertEqual(result["summary"]["windows"], 1)
+            code, result = self.cli(log)
+            self.assertEqual(code, 0)
+            self.assertEqual(result["summary"]["windows"], 2)
+
+    def test_cli_partial_boundary_is_visible_and_retry_can_pair(self):
+        t1 = BASE + timedelta(seconds=5)
+        timing = host(t1)
+        split_at = timing.index(" fps")
+        with TemporaryDirectory() as root:
+            log = Path(root) / "host.log"
+            log.write_text(present(t1) + timing[:split_at], encoding="utf-8")
+            code, result = self.cli(log, "--min-draws", "1000")
+            self.assertEqual(code, 1)
+            self.assertEqual(result["status"], "no_data")
+            self.assertEqual(result["input_issues"]["incomplete_final_lines"], 1)
+            self.assertEqual(result["draw_classes"]["unknown"], 1)
+            with log.open("a", encoding="utf-8") as writer:
+                writer.write(timing[split_at:])
+            code, result = self.cli(log, "--min-draws", "1000")
+            self.assertEqual(code, 0)
+            self.assertEqual(result["input_issues"]["incomplete_final_lines"], 0)
+
+    def test_open_snapshot_stays_on_old_inode_after_rotation(self):
+        t1 = BASE + timedelta(seconds=5)
+        t2 = t1 + timedelta(seconds=5)
+        with TemporaryDirectory() as root:
+            log = Path(root) / "host.log"
+            log.write_text(present(t1) + host(t1), encoding="utf-8")
+            with log.open("rb") as stream:
+                snapshot = TOOL.snapshot_lines(stream)
+                log.rename(log.with_name("old.log"))
+                log.write_text(present(t2) + host(t2), encoding="utf-8")
+                result = self.report(snapshot)
+            self.assertEqual(result["summary"]["last_end_utc"], TOOL.utc_text(t1))
+            _, result = self.cli(log)
+            self.assertEqual(result["summary"]["last_end_utc"], TOOL.utc_text(t2))
+
+    def test_snapshot_rejects_detectable_truncation(self):
+        with TemporaryDirectory() as root:
+            log = Path(root) / "host.log"
+            log.write_text(present(BASE) + host(BASE), encoding="utf-8")
+            with log.open("rb") as stream:
+                snapshot = TOOL.snapshot_lines(stream)
+                log.write_text("", encoding="utf-8")
+                with self.assertRaisesRegex(OSError, "truncated"):
+                    self.report(snapshot)
+
+    def test_cli_empty_file_keeps_no_data_exit_and_no_truncation(self):
+        with TemporaryDirectory() as root:
+            log = Path(root) / "host.log"
+            log.write_bytes(b"")
+            code, result = self.cli(log)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["status"], "no_data")
+        self.assertIsNone(result["summary"])
+        self.assertEqual(result["input_issues"]["incomplete_final_lines"], 0)
 
     def test_empty_is_not_a_zero_fps_measurement(self):
         result = self.report(["unrelated log line\n"])
