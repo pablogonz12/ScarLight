@@ -1,4 +1,4 @@
-# ScarLight launch-time profile adapter (Linux)
+# ScarLight launch-time profile adapter (experimental, Linux)
 
 This optional adapter selects graphics settings for the external VODKA v0.7.6
 core with the sibling profile generator. It uses Python 3.8+ and the standard
@@ -34,10 +34,11 @@ command structure is the documented VODKA core CLI, an example launch-options
 shape is:
 
 ~~~text
-/usr/bin/python3 -B "/path/to/scarlight/linux/scarlight-launch.py" -- %command% run "/path/to/authorized-local-title.exe" --execute
+/usr/bin/python3 -B "/path/to/scarlight/linux/scarlight-launch.py" -- %command% run 'Z:\path\to\authorized-local-title.exe' --execute
 ~~~
 
-The adapter consumes its own arguments before the first separator. It requires a
+Use the title's actual Windows path as mapped by the chosen Proton prefix;
+Z: is only an example. The adapter consumes its own arguments before the first separator. It requires a
 single existing vodka.exe run command with --execute before any title-argument
 separator. It replaces or inserts the console preset in VODKA's arguments and
 preserves the original runner, other arguments and title arguments as separate

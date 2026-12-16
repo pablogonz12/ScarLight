@@ -19,6 +19,26 @@ The adapter must not download or update those files.
   do not prove the Steam path renders. Do not share a prefix between Wine and
   Proton. There is no reason to rebuild the runtime merely to switch profiles.
 
+## Stable direct Steam path
+
+Use the 4K TV profile below. Keep the existing, working VODKA/Proton Steam
+entry and its vendor-runtime paths. For a new entry use the local VODKA
+Windows executable as Target, its directory as Start In, and select your
+installed copy of GE-Proton11-19 in Compatibility. The direct profile is
+the following launch options shape, with the title supplied by the user
+and paths adapted to that installation:
+
+~~~text
+LARP_RESOLUTION=3840x2160 LARP_FRAME_RATE=60 LARP_UPSCALER=fsr LARP_UPSCALER_SCALE=0.5 LARP_FRAME_GENERATION=off VKD3D_CONFIG=pipeline_library_app_cache WINEDLLOVERRIDES=d3dcompiler_47=n %command% run 'Z:\path\to\authorized-local-title.exe' --execute --console series-x
+~~~
+
+Z: is illustrative; use the actual Windows path exposed by Proton and
+retain any existing VODKA paths such as LARP_GAME_DIR, LARP_FSR_PATH,
+LARP_SHADER_REPLACE, data and cache paths. Confirm F9 shows the expected
+render and output sizes. This direct configuration needs neither the Auto
+wrapper nor frame generation. The monitor profile and automatic selection
+remain experimental for this release.
+
 ## Profile contract (v0.7.6)
 
 Select once at startup. Both profiles request FSR upscaling and **60 rendered

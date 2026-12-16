@@ -1,35 +1,33 @@
-# ScarLight Linux Profiles
+# ScarLight 11.19.1
 
-This source-only ScarLight migration candidate provides graphics profiles for a
-separately installed, authorized VODKA v0.7.6 runtime on Linux. It is not a native
-port, a fork hosted here, or an official VODKA release. It does not include VODKA
-sources, executable files, drivers, shaders or title data. Earlier ScarLight
-history is preserved in the legacy branch. This is a review candidate for
-ScarLight 11.19.1, not a stable release or an installer.
+ScarLight is a small Linux/Steam compatibility layer for a separately installed,
+authorized [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6)
+runtime. It does not redistribute the runtime, game content, vendor libraries
+or drivers. The original implementation is maintained on [legacy](https://github.com/pablogonz12/ScarLight/tree/legacy).
 
-- **4K TV:** 3840×2160 output, FSR scale 0.5, 60 FPS cap setting, generation off.
-- **1440p monitor:** 2560×1440 output, FSR scale 0.75, 60 FPS cap setting, FSR 2×.
-- **Unknown or smaller output:** 1920×1080 with generation off.
+## Stable profile: 4K TV, no frame generation
 
-The profile helper only prints settings. The optional launch-time adapter can
-select the focused physical mode in Niri and pass the profile to the existing
-Steam command. In an ambiguous session it defaults to 1080p with generation off.
-Use an explicit profile or supply a verified physical output size as needed. At 150% scaling, pass
-3840×2160 for a 4K monitor even if the desktop reports 2560×1440 logical pixels.
-A virtual 1080p Gamescope output does not prove which monitor is active; use an
-explicit 1440p override when the outer target is known. When two active outputs
-are ambiguous, omit the output size. Do not select the largest by default.
+This is the manual Steam/Proton route tested in play on a Radeon RX 9070 XT
+with GE-Proton11-19: Series X, FSR 4.1.2, 3840×2160 output from a
+1920×1088 context, and a 60 FPS cap with frame generation **off**. A cap
+is not a guarantee of 60 FPS in every scene. The tested session used Steam
+directly; it did not use the experimental Auto adapter.
+
+Keep a working Steam entry if you already have one. For a fresh one, target
+the local VODKA executable under Proton, leave its runtime dependencies in
+your existing installation, and use the explicit 4K profile. This command
+prints the settings without launching anything:
 
 ~~~sh
-python3 -B linux/scarlight-profile.py --display 3840x2160
-python3 -B linux/scarlight-profile.py --profile 1440p --format shell
-python3 -B linux/scarlight-launch.py --preview
-python3 -B -m unittest discover -s linux
+python3 -B linux/scarlight-profile.py --profile 4k --format shell
 ~~~
 
-[Launch adapter](linux/LAUNCH.md) · [Selector options](linux/PROFILE.md) · [Steam/Proton compatibility guide](linux/LINUX-STEAM.md) · [Upstream and license](UPSTREAM.md)
+[Steam setup](linux/LINUX-STEAM.md) · [Profile settings](linux/PROFILE.md) · [Upstream and license](UPSTREAM.md)
 
-Offline tests verify the emitted settings. A separate live Steam check should
-switch 4K → 1440p → 4K and confirm actual output, render scale, generation state,
-controller input and clean exit on each launch. This candidate makes no FPS or
-end-to-end compatibility guarantee.
+## Experimental options
+
+1440p with FSR ×2 and the optional [Auto launch adapter](linux/LAUNCH.md)
+are not part of the stable play-tested path. Their settings and launch
+isolation pass offline fixtures, but 1440p, Auto and Gamescope have not
+been qualified in a real Steam session on both displays. Auto stays opt-in
+and does not modify existing Steam shortcuts or display modes.
