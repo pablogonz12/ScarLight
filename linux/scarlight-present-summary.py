@@ -5,9 +5,11 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from math import isfinite
 from pathlib import Path
 import re
+import stat
 from statistics import median
 from typing import NamedTuple, Optional
 
@@ -121,7 +123,8 @@ def summarize(lines, start=None, end=None, min_draws=None, *, include_windows=Fa
     pending, last_end = None, None
     windows = []
     issues = dict.fromkeys((
-        "invalid_present_records", "invalid_host_records", "unpaired_host_records",
+        "incomplete_final_lines", "invalid_present_records", "invalid_host_records",
+        "unpaired_host_records",
         "misaligned_host_records", "duplicate_overlapping_or_out_of_order_windows",
         "accepted_wall_clock_slop_windows", "outside_utc_bounds_windows",
     ), 0)
@@ -144,6 +147,8 @@ def summarize(lines, start=None, end=None, min_draws=None, *, include_windows=Fa
             windows.append(window)
 
     for line in lines:
+        if not line.endswith("\n"):
+            issues["incomplete_final_lines"] += 1
         record = RECORD.fullmatch(line.rstrip("\r\n"))
         if not record:
             continue
@@ -212,6 +217,29 @@ def summarize(lines, start=None, end=None, min_draws=None, *, include_windows=Fa
     return result
 
 
+def snapshot_lines(stream):
+    """Bound a regular append-only file at its initial size; never follow its path."""
+    initial = os.fstat(stream.fileno())
+    if not stat.S_ISREG(initial.st_mode):
+        raise ValueError("timing input must be a regular log file")
+
+    def read():
+        remaining = initial.st_size
+        while remaining:
+            line = stream.readline(remaining)
+            if not line:
+                raise OSError("timing log truncated while reading; retry")
+            remaining -= len(line)
+            yield line.decode("utf-8", errors="replace")
+        final = os.fstat(stream.fileno())
+        if final.st_size < initial.st_size or (
+            final.st_size == initial.st_size and final.st_mtime_ns != initial.st_mtime_ns
+        ):
+            raise OSError("timing log changed in place while reading; retry")
+
+    return read()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -226,8 +254,8 @@ def main():
     try:
         start = parse_utc(args.start_utc) if args.start_utc else None
         end = parse_utc(args.end_utc) if args.end_utc else None
-        with args.log.open(encoding="utf-8", errors="replace") as stream:
-            result = summarize(stream, start, end, args.min_draws, include_windows=args.windows)
+        with args.log.open("rb") as stream:
+            result = summarize(snapshot_lines(stream), start, end, args.min_draws, include_windows=args.windows)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, allow_nan=False))
