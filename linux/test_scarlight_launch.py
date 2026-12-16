@@ -15,7 +15,7 @@ import unittest
 WRAPPER = Path(__file__).with_name("scarlight-launch.py").resolve()
 CAPTURED = [
     "LARP_FRAME_GENERATION", "LARP_FRAME_GENERATOR", "LARP_FRAME_RATE",
-    "LARP_LOG_FILE", "LARP_RESOLUTION", "LARP_UPSCALER", "LARP_UPSCALER_SCALE",
+    "LARP_LOG", "RUST_LOG", "LARP_LOG_FILE", "LARP_RESOLUTION", "LARP_UPSCALER", "LARP_UPSCALER_SCALE",
     "HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "STEAM_COMPAT_DATA_PATH",
     "LARP_DATA_DIR", "LARP_CACHE_DIR", "WINEDLLOVERRIDES", "VKD3D_CONFIG",
 ]
@@ -223,7 +223,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(env["LARP_LOG_FILE"], "Z:" + str(folder / "vodka.log").replace("/", "\\"))
                 self.assertNotIn(env["LARP_LOG_FILE"], wine_logs)
                 wine_logs.add(env["LARP_LOG_FILE"])
-                for key in CAPTURED[7:]:
+                for key in CAPTURED[9:]:
                     self.assertEqual(env[key], self.env[key], key)
         self.assertEqual(len(sessions), 3)
         self.assertEqual(len(wine_logs), 3)
@@ -233,6 +233,27 @@ class LauncherTests(unittest.TestCase):
         })
         for key in ("HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LARP_DATA_DIR", "LARP_CACHE_DIR"):
             self.assertFalse(Path(self.env[key]).exists(), key)
+
+    def test_log_default_ignores_unrelated_inherited_rust_filter(self):
+        run = self.cli(["--profile", "4k"], env={**self.env, "RUST_LOG": "niri=info"},
+                       command=self.command)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        log, = self.logs.glob("*/runner.log")
+        child = json.loads(log.read_text(encoding="utf-8"))["env"]
+        self.assertEqual(child["LARP_LOG"], "info")
+        self.assertEqual(child["RUST_LOG"], "niri=info")
+
+    def test_explicit_runtime_log_filter_is_preserved(self):
+        for directive in ("warn", "off"):
+            with self.subTest(directive=directive):
+                root = self.logs / directive
+                run = self.cli(["--profile", "4k", "--log-root", str(root)],
+                               env={**self.env, "LARP_LOG": directive},
+                               command=self.command)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                log, = root.glob("*/runner.log")
+                self.assertEqual(json.loads(log.read_text(encoding="utf-8"))["env"]["LARP_LOG"],
+                                 directive)
 
     def test_missing_proton_mapping_disables_shared_runtime_log_and_propagates_child_exit(self):
         env = {**self.env, "STEAM_COMPAT_DATA_PATH": str(self.root / "new-prefix"), "MOCK_RC": "23"}
