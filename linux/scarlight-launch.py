@@ -214,6 +214,8 @@ def session_dir(root_override, profile):
 def start_runner(argv, plan, log_root):
     env = os.environ.copy()
     env.update(plan["env"])
+    # Keep unrelated inherited Rust log filters from silencing VODKA.
+    env.setdefault("LARP_LOG", "info")
     run = session_dir(log_root, plan["profile"])
     # Empty tells VODKA not to write to any previously inherited shared path.
     env["LARP_LOG_FILE"] = windows_log_path(env, run / "vodka.log")
