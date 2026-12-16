@@ -44,10 +44,26 @@ jobs:
           }
 
           run_python --version
-          run_python -c 'from pathlib import Path; import sys; [compile(Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]' \
-            linux/scarlight-profile.py linux/test_scarlight_profile.py \
-            linux/scarlight-launch.py linux/test_scarlight_launch.py \
-            linux/package_release.py linux/test_package_release.py
-          run_python linux/test_scarlight_profile.py -v
-          run_python linux/test_scarlight_launch.py -v
-          run_python linux/test_package_release.py -v
+          export LC_ALL=C
+          shopt -s nullglob
+          sources=(linux/*.py)
+          suites=(linux/test_*.py)
+
+          # Required baseline suites must not disappear silently.
+          for required in linux/test_scarlight_profile.py linux/test_scarlight_launch.py linux/test_package_release.py; do
+            if [[ ! -f "$required" || -L "$required" ]]; then
+              printf 'Missing or linked required suite: %s\n' "$required" >&2
+              exit 1
+            fi
+          done
+          for source in "${sources[@]}"; do
+            if [[ ! -f "$source" || -L "$source" ]]; then
+              printf 'Expected a regular Python source file: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+
+          run_python -c 'from pathlib import Path; import sys; [compile(Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]' "${sources[@]}"
+          for suite in "${suites[@]}"; do
+            run_python "$suite" -v
+          done
