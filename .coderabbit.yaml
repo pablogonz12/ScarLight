@@ -1,4 +1,0 @@
-inheritance: true
-reviews:
-  path_filters:
-    - "**/*.lock"
