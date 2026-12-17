@@ -47,7 +47,9 @@ jobs:
           run_python -c 'from pathlib import Path; import sys; [compile(Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]' \
             linux/scarlight-profile.py linux/test_scarlight_profile.py \
             linux/scarlight-launch.py linux/test_scarlight_launch.py \
-            linux/package_release.py linux/test_package_release.py
+            linux/package_release.py linux/test_package_release.py \
+            linux/runtime_terminal_gate.py linux/test_runtime_terminal_gate.py
           run_python linux/test_scarlight_profile.py -v
           run_python linux/test_scarlight_launch.py -v
           run_python linux/test_package_release.py -v
+          run_python -c 'import unittest; suite = unittest.defaultTestLoader.discover("linux", pattern="test_runtime_terminal_gate.py"); raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())'
