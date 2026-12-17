@@ -41,35 +41,39 @@ def screen(lines, marker, launch, cutoff):
     bound = False
     previous = None
     outcome = Status.NO_TERMINAL_MARKER
+
+    def incomplete():
+        # A definitely attributed terminal event is not cleared by a
+        # later damaged or ambiguous record.
+        return outcome if outcome is not Status.NO_TERMINAL_MARKER else Status.INCONCLUSIVE
+
     for line in lines:
         build = BUILD.search(line)
         loss = LOSS.search(line)
         report = REPORT.search(line)
-        if not (build or loss or report):
-            continue
-        if not line.endswith("\n"):
-            return Status.INCONCLUSIVE
+        prefix = line.split(maxsplit=1)
         try:
-            occurred = utc(line.split(maxsplit=1)[0])
+            occurred = utc(prefix[0])
         except (ValueError, IndexError, OverflowError):
-            return Status.INCONCLUSIVE
-        if occurred < launch:
-            if bound:
-                return Status.INCONCLUSIVE
-            continue
-        if occurred > cutoff:
-            # Keep scanning for a later line whose timestamp returns into
-            # this interval. That ordering cannot safely attest a run.
-            previous = occurred
+            if build or loss or report or (bound and not line.endswith("\n")):
+                return incomplete()
+            # Unstamped continuation lines are not chronology evidence.
             continue
         if previous is not None and occurred < previous:
-            return Status.INCONCLUSIVE
+            if bound or previous >= launch:
+                return incomplete()
         previous = occurred
+        if occurred < launch:
+            continue
+        if occurred > cutoff:
+            # Do not stop scanning: a later record may return inside the interval.
+            continue
+        if not line.endswith("\n"):
+            return incomplete()
         if build:
             if bound:
-                # A second launch within a purported single-run interval
-                # is ambiguous. A nested run's crash cannot be inherited.
-                return outcome if outcome is not Status.NO_TERMINAL_MARKER else Status.INCONCLUSIVE
+                # A nested run's crash cannot be inherited.
+                return incomplete()
             if occurred != launch or build.group(1) != marker:
                 return Status.INCONCLUSIVE
             bound = True
@@ -78,7 +82,7 @@ def screen(lines, marker, launch, cutoff):
                 outcome = Status.GPU_DEVICE_LOSS
             elif report and outcome is Status.NO_TERMINAL_MARKER:
                 outcome = Status.TITLE_CRASH_ATTACHMENT
-        else:
+        elif loss or report:
             return Status.INCONCLUSIVE
     return outcome if bound else Status.INCONCLUSIVE
 
