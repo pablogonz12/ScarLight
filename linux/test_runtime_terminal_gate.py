@@ -81,3 +81,25 @@ class TerminalGateTests(unittest.TestCase):
         self.assertEqual(classify(build(), loss(), loss("2026-01-01T10:00:19Z")),
                          Status.GPU_DEVICE_LOSS)
         self.assertEqual(classify(build(), loss(), "partial"), Status.GPU_DEVICE_LOSS)
+
+    def test_exact_nanosecond_launch(self):
+        launch = "2026-01-01T10:00:00.123456700Z"
+        nearby = "2026-01-01T10:00:00.123456799Z"
+        self.assertEqual(screen((build(nearby),), MARKER, utc(launch), utc(CUTOFF)),
+                         Status.INCONCLUSIVE)
+
+    def test_exact_nanosecond_cutoff_and_normalized_offset(self):
+        cutoff = utc("2026-01-01T11:00:30.123456700+01:00")
+        self.assertEqual(screen((build(), report("2026-01-01T10:00:30.123456799Z")),
+                                MARKER, utc(LAUNCH), cutoff), Status.NO_TERMINAL_MARKER)
+        self.assertEqual(screen((build(), report("2026-01-01T10:00:30.123456700Z")),
+                                MARKER, utc(LAUNCH), cutoff), Status.TITLE_CRASH_ATTACHMENT)
+
+    def test_within_microsecond_reversal(self):
+        later = "2026-01-01T10:00:30.123456799Z  INFO ordinary: next\n"
+        earlier = "2026-01-01T10:00:30.123456700Z  INFO ordinary: out of sequence\n"
+        self.assertEqual(classify(build(), later, earlier), Status.INCONCLUSIVE)
+
+    def test_reject_unsupported_timestamp_precision(self):
+        with self.assertRaises(ValueError):
+            utc("2026-01-01T10:00:00.1234567001Z")
