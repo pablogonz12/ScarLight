@@ -64,3 +64,20 @@ class TerminalGateTests(unittest.TestCase):
 
     def test_no_terminal_marker_is_not_a_pass(self):
         self.assertNotIn("pass", classify(build()).value)
+
+    def test_ordinary_timestamps_reveal_reversal_across_cutoff(self):
+        later = "2026-01-01T10:02:00Z  INFO ordinary: next interval\n"
+        earlier = "2026-01-01T10:00:30Z  INFO ordinary: out of sequence\n"
+        self.assertEqual(classify(build(), later, earlier), Status.INCONCLUSIVE)
+
+    def test_partial_unmatched_suffix_is_not_a_clear_result(self):
+        self.assertEqual(classify(build(), "2026-01-01T10:00:50Z  ERROR runtime: DXGI_ERROR_DEVICE_REM"),
+                         Status.INCONCLUSIVE)
+        self.assertEqual(classify(build(), "partial unknown continuation"), Status.INCONCLUSIVE)
+        self.assertEqual(classify(build(), "2026-01-01T10:02:00Z  INFO post-cutoff partial"),
+                         Status.NO_TERMINAL_MARKER)
+
+    def test_attributed_loss_survives_later_reversal_or_partial_record(self):
+        self.assertEqual(classify(build(), loss(), loss("2026-01-01T10:00:19Z")),
+                         Status.GPU_DEVICE_LOSS)
+        self.assertEqual(classify(build(), loss(), "partial"), Status.GPU_DEVICE_LOSS)
