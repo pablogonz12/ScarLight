@@ -27,11 +27,20 @@ REPORT = re.compile(r"\btitle:.*\bBacktraceBreakpad:.*Added file '(?:crashcontex
 MARKER = re.compile(r'[A-Za-z0-9._-]+')
 
 
+STAMP = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
 def utc(value):
-    stamp = datetime.fromisoformat(value)
-    if stamp.tzinfo is None:
-        raise ValueError("timezone required")
-    return stamp.astimezone(timezone.utc)
+    """Normalize RFC 3339 whole seconds; keep the fractional nanoseconds."""
+    match = STAMP.fullmatch(value)
+    if not match:
+        raise ValueError("RFC 3339 timestamp with at most nine fractional digits required")
+    seconds, digits, offset = match.groups()
+    stamp = datetime.fromisoformat(seconds + ("+00:00" if offset == "Z" else offset))
+    return stamp.astimezone(timezone.utc), int((digits or "").ljust(9, "0"))
 
 
 def screen(lines, marker, launch, cutoff):
