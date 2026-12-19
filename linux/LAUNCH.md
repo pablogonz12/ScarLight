@@ -56,6 +56,42 @@ may still not expose the path; raw runner output remains separate. It does not
 reuse an inherited shared VODKA log path. Logs can contain private paths: don't
 share them without reviewing them. Preview creates no directories or logs.
 
+## Optional RADV sparse-map ordering trial (VODKA v0.8.1 only)
+
+For a known AMD RADV / Wine setup, add **one** option before the launcher's
+`--` separator: `--radv-sparse-maps ordered` (control) or
+`--radv-sparse-maps relaxed` (candidate). The regular launch is unchanged;
+remove the option to restore it. Do not combine this with an existing
+`LARP_TILES_AFTER_COPIES` override. To inspect without starting anything:
+
+~~~sh
+python3 -B linux/scarlight-launch.py --preview --profile 4k --radv-sparse-maps relaxed
+~~~
+
+Both arms require the versioned 4K profile with frame generation off. Only
+`LARP_TILES_AFTER_COPIES` changes: `1` orders new tile mappings after copies;
+`0` omits that extra wait. VODKA still orders unmaps. The same switch also
+controls an early copy-batch publish and an idle-geometry fence; active
+geometry keeps its fence. Concurrent writes to different chunks of a reserved
+resource are why upstream defaults to ordering on AMD: this is **not a stable
+default or a demonstrated speedup**. The switch is excluded from the shader
+warm-cache key; do not clear caches for this experiment.
+
+The profile pin and selection receipt describe the *request*, not the loaded
+runtime, GPU or queue behavior. Confirm v0.8.1, the AMD RADV/Wine adapter and
+`larp_gpu::vendor`'s `quirks=` line for each run: `tiles-after-copies` must be
+present for the control and absent for the candidate. A missing line is not a
+successful readback. With the same Steam entry, save, clocks, output and image
+quality, alternate the arms on the same warm city route for at least three
+pairs. Compare frame times and hitch counts; record crashes for the whole run.
+Inspect streaming textures and geometry on both arms. Reject the candidate on
+new visual faults, device loss, hangs, or a regression in tail frame times.
+
+Source: [upstream experiment #3974](https://github.com/skuza-oss/vodka/pull/3974)
+and v0.8.1's [mapping order](https://github.com/skuza-oss/vodka/blob/da4549a766325faecbd58d7c0b830b1614d2b44b/crates/larp-gpu/src/host.rs#L13235-L13251),
+[copy publishing](https://github.com/skuza-oss/vodka/blob/da4549a766325faecbd58d7c0b830b1614d2b44b/crates/larp-gpu/src/host.rs#L14062-L14070) and
+[geometry fences](https://github.com/skuza-oss/vodka/blob/da4549a766325faecbd58d7c0b830b1614d2b44b/crates/larp-gpu/src/sparse.rs#L562-L570).
+
 ## QA boundary
 
 ~~~sh
