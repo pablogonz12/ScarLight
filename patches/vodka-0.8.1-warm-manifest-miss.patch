@@ -23,7 +23,7 @@ index 801189b8d8d01661761ba47071d5592ce61b8ff0..3f1c24275310beec2c0d0ee7b37e2356
 @@ -376,6 +376,17 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
      }
  }
- 
+
 +/// No mapped blob can warm this pipeline, so its reply does not depend on
 +/// the current manifest generation. A hit still revalidates mode *before*
 +/// consulting the exact on-disk blob, in the same order as Pending::make.
@@ -41,7 +41,7 @@ index 801189b8d8d01661761ba47071d5592ce61b8ff0..3f1c24275310beec2c0d0ee7b37e2356
 @@ -932,6 +943,56 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
  mod tests {
      use super::*;
- 
+
 +    #[test]
 +    fn manifest_miss_never_rechecks_active_mode_or_blob() {
 +        assert_eq!(
