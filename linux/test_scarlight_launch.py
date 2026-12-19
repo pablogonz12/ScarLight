@@ -240,11 +240,11 @@ class LauncherTests(unittest.TestCase):
         flag = "--tested-4k-policy"
         key = "LARP_TILES_AFTER_COPIES"
         opts = ["--profile", "4k", "--target-mode", "3840x2160", flag]
-        _, plan, child = self.checked_child(opts, self.command)
-        self.assertEqual((plan["env"][key], child["tiles_after_copies"]), ("0", "0"))
         for opt in (["--profile", "4k"], ["--target-mode", "2560x1440"],
                     ["--profile", "safe", "--target-mode", "3840x2160"]):
             self.assertNotIn(key, self.preview(*opt, flag)["env"])
+        _, plan, child = self.checked_child(opts, self.command)
+        self.assertEqual((plan["env"][key], child["tiles_after_copies"]), ("0", "0"))
         for opt, env in ((["--frame-generation", "2x"], self.env),
                          (["--radv-sparse-maps", "ordered"], self.env),
                          ([], {**self.env, key: "1"})):

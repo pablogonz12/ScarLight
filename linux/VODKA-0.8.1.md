@@ -11,7 +11,8 @@ test "$(git rev-parse HEAD)" = da4549a766325faecbd58d7c0b830b1614d2b44b
 test -z "$(git status --porcelain --untracked-files=no)"
 patch="$SCARLIGHT_SOURCE/patches/vodka-0.8.1-11.19.3.patch"
 echo "407fc340394759b5ac4059bd04d4929791cea835c06ca55ef95c3f7b98016038  $patch" | sha256sum -c -
-git apply --check "$patch" && git apply "$patch"
+git apply --check "$patch"
+git apply "$patch"
 export VODKA_BUILD_ID=scarlight-v081-binding-pr422-426-407fc3403947
 cargo build --frozen --release --target x86_64-pc-windows-msvc -p larp --bin vodka
 )
