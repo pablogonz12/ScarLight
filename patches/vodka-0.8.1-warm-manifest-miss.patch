@@ -1,0 +1,97 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index c90c19ebc851cca7edb9be6a38051a84e8e853cc..aae5f859dbc43951c7a7021f5ae82ed4ed2fe801 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -564,11 +564,8 @@ impl Pending {
+         #[cfg(feature = "diagnostics")]
+         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
+         let expected = if warming { super::manifest::expected(&self.key) } else { None };
+-        let decision = super::manifest::warm_decision(
+-            super::manifest::mode(),
+-            warming,
+-            expected.is_some(),
+-            expected.as_deref().is_some_and(super::blobs::on_disk),
++        let decision = super::manifest::decision_for_entry(
++            expected.as_deref(), super::manifest::mode, super::blobs::on_disk,
+         );
+         let skip = decision == super::manifest::Warm::Skip;
+         let warmed = warm_or_make(
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 801189b8d8d01661761ba47071d5592ce61b8ff0..3f1c24275310beec2c0d0ee7b37e23563ff6de10 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -376,6 +376,17 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
+     }
+ }
+ 
++/// No mapped blob can warm this pipeline, so its reply does not depend on
++/// the current manifest generation. A hit still revalidates mode *before*
++/// consulting the exact on-disk blob, in the same order as Pending::make.
++pub(crate) fn decision_for_entry(
++    expected: Option<&str>,
++    mode: impl FnOnce() -> Mode,
++    on_disk: impl FnOnce(&str) -> bool,
++) -> Warm {
++    expected.map_or(Warm::Normal, |name| warm_decision(mode(), true, true, on_disk(name)))
++}
++
+ /// Pipelines passed over by the manifest, and entries `verify` found wrong.
+ pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
+@@ -932,6 +943,56 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn manifest_miss_never_rechecks_active_mode_or_blob() {
++        assert_eq!(
++            decision_for_entry(None, || panic!("revalidated an unusable mapping"), |_| panic!("looked up no blob")),
++            Warm::Normal,
++        );
++    }
++
++    #[test]
++    fn manifest_hit_revalidates_mode_before_checking_the_exact_blob() {
++        use std::cell::Cell;
++        for mode in [Mode::Off, Mode::On, Mode::Verify] {
++            for on_disk in [false, true] {
++                let visited = Cell::new(0);
++                assert_eq!(
++                    decision_for_entry(
++                        Some("exact-blob-name"),
++                        || {
++                            assert_eq!(visited.replace(1), 0);
++                            mode
++                        },
++                        |blob| {
++                            assert_eq!(blob, "exact-blob-name");
++                            assert_eq!(visited.replace(2), 1);
++                            on_disk
++                        },
++                    ),
++                    warm_decision(mode, true, true, on_disk),
++                );
++                assert_eq!(visited.get(), 2);
++            }
++        }
++    }
++
++    #[test]
++    fn manifest_short_circuit_matches_legacy_pending_for_all_inputs() {
++        for warming in [false, true] {
++            for has_entry in [false, true] {
++                for mode in [Mode::Off, Mode::On, Mode::Verify] {
++                    for exists in [false, true] {
++                        let expect = (warming && has_entry).then_some("blob");
++                        let old = warm_decision(mode, warming, expect.is_some(), expect.is_some() && exists);
++                        let new = decision_for_entry(expect, || mode, |_| exists);
++                        assert_eq!(old, new);
++                    }
++                }
++            }
++        }
++    }
++
+     fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+         let mut bytes = snapshot(identity, entries.into_iter());
+         finish_snapshot(&mut bytes);

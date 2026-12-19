@@ -33,6 +33,8 @@ STABLE_FILES = BASE_FILES + (
     "linux/VODKA-0.8.1.md",
 )
 STABLE_REPO_ONLY = (".github/workflows/scarlight-linux-ci.yml",)
+# Reviewed preview is source only, never a member of the stable source ZIP.
+STABLE_REPO_ONLY += ("patches/vodka-0.8.1-warm-manifest-miss.patch",)
 MAX_SOURCE_BYTES = 256 * 1024
 CHECKSUM_NAME = "SHA256SUMS.txt"
 MANIFEST_NAME = "RELEASE.json"
