@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or verify the source-only ScarLight 11.19.2 download, offline."""
+"""Build or verify the source-only ScarLight 11.19.3 download, offline."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import hashlib
@@ -11,7 +11,7 @@ import re
 import subprocess
 from zipfile import BadZipFile, ZIP_STORED, ZipFile, ZipInfo
 
-VERSION = "11.19.2"
+VERSION = "11.19.3"
 BASE_FILES = (
     "CREDITS.md",
     "LICENSE",
@@ -30,6 +30,7 @@ STABLE_FILES = BASE_FILES + (
     "linux/package_release.py",
     "linux/test_package_release.py",
     "patches/vodka-0.8.1-binding-needs.patch",
+    "patches/vodka-0.8.1-11.19.3.patch",
     "linux/VODKA-0.8.1.md",
 )
 STABLE_REPO_ONLY = (".github/workflows/scarlight-linux-ci.yml",)

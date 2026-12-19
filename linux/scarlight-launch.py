@@ -182,6 +182,24 @@ def settings_for(args, mode):
     return settings
 
 
+def sparse_maps_plan(plan, arms, inherited):
+    """Select one opt-in v0.8.1 trial; the normal path must not alter this quirk."""
+    if not arms:
+        return plan
+    if len(arms) != 1:
+        raise ValueError("select one --radv-sparse-maps arm per launch")
+    if (plan["upstream"] != "v0.8.1" or plan["profile"] != "4k"
+            or plan["env"]["LARP_FRAME_GENERATION"] != "off"):
+        raise ValueError("the RADV sparse-map trial needs the v0.8.1 4k profile and frame generation off")
+    key = "LARP_TILES_AFTER_COPIES"
+    if key in inherited:
+        raise ValueError("the sparse-map trial conflicts with an inherited " + key)
+    # This is an existing VODKA runtime-only setting, not a shader option.
+    # Record the request, not a claim about the child GPU or measured ordering.
+    value = {"ordered": "1", "relaxed": "0"}[arms[0]]
+    return {**plan, "env": {**plan["env"], key: value}}
+
+
 def windows_log_path(env, destination):
     # Existing Steam prefixes expose Z: via dosdevices. Never assume a mapping
     # when prefix creation has not happened or the sandbox has a different root.
@@ -233,6 +251,10 @@ def cli(argv):
     parser.add_argument("--target-mode", metavar="WIDTHxHEIGHT", help="known physical output mode")
     parser.add_argument("--session", default="auto", choices=("auto", "gamescope"))
     parser.add_argument("--frame-generation", choices=("off", "2x"))
+    parser.add_argument("--tested-4k-policy", action="store_true",
+                        help="use the tested physical-4K RADV policy on confirmed RADV setups")
+    parser.add_argument("--radv-sparse-maps", choices=("ordered", "relaxed"), action="append",
+                        help="opt-in 4k RADV / VODKA v0.8.1 experiment; normal launches leave the setting untouched")
     parser.add_argument("--log-root", metavar="DIR")
     parser.add_argument("--preview", action="store_true", help="print the decision without starting a runner")
     split = argv.index("--") if "--" in argv else len(argv)
@@ -244,6 +266,14 @@ def cli(argv):
     try:
         mode, source = pick_target(args, command, os.environ)
         plan = {**settings_for(args, mode), "source": source, "physical_mode": mode}
+        if args.tested_4k_policy and args.radv_sparse_maps:
+            raise ValueError("the tested policy and explicit sparse map arms are mutually exclusive")
+        arms = args.radv_sparse_maps
+        if args.tested_4k_policy and mode == "3840x2160" and plan["profile"] == "4k":
+            # The played Steam wrapper takes exactly this arm for the physical TV.
+            # sparse_maps_plan also enforces the pin, FG off and no inherited override.
+            arms = ["relaxed"]
+        plan = sparse_maps_plan(plan, arms, os.environ)
         launch = runtime_argv(command, plan["args"][1]) if command else []
         if args.preview:
             print(json.dumps(plan, indent=2))

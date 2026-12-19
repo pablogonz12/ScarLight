@@ -1,0 +1,538 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index fbe11f2..b8df64b 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4846,14 +4846,17 @@ struct Picked<T = crate::shadow::Shadow> {
+ }
+ 
+ impl<T> Picked<T> {
++    fn same_copy(&self, other: &Self) -> bool {
++        match (&self.copy, &other.copy) {
++            (None, None) => true,
++            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
++            _ => false,
++        }
++    }
++
++    #[inline]
+     fn same(&self, other: &Self) -> bool {
+-        self.entry == other.entry
+-            && self.watch == other.watch
+-            && match (&self.copy, &other.copy) {
+-                (None, None) => true,
+-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
+-                _ => false,
+-            }
++        self.entry == other.entry && self.watch == other.watch && self.same_copy(other)
+     }
+ }
+ 
+@@ -5157,6 +5160,32 @@ impl<T> Picks<T> {
+         if let Some(entry) = was.entry {
+             self.by_entry.remove(&(entry, slot));
+         }
++        self.remove_span(&was);
++        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
++            && watch.get_mut().remove(slot)
++        {
++            watch.remove();
++            self.unindex_watch(was.watch);
++        }
++        Some(was)
++    }
++
++    fn put(&mut self, slot: u32, picked: Picked<T>) {
++        if let Some(entry) = picked.entry {
++            self.by_entry.insert((entry, slot));
++        }
++        self.add_span(&picked);
++        match self.by_watch.entry(picked.watch) {
++            HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
++            HashEntry::Vacant(watch) => {
++                watch.insert(WatchSlots::new(slot));
++                self.index_watch(picked.watch);
++            }
++        }
++        self.slots.insert(slot, picked);
++    }
++
++    fn remove_span(&mut self, was: &Picked<T>) {
+         if let Some((shadow, from, to)) = &was.copy {
+             let key = std::sync::Arc::as_ptr(shadow) as usize;
+             if let Some(span) = self.spans.get_mut(&key) {
+@@ -5192,19 +5221,9 @@ impl<T> Picks<T> {
+                 self.views -= 1;
+             }
+         }
+-        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
+-            && watch.get_mut().remove(slot)
+-        {
+-            watch.remove();
+-            self.unindex_watch(was.watch);
+-        }
+-        Some(was)
+     }
+ 
+-    fn put(&mut self, slot: u32, picked: Picked<T>) {
+-        if let Some(entry) = picked.entry {
+-            self.by_entry.insert((entry, slot));
+-        }
++    fn add_span(&mut self, picked: &Picked<T>) {
+         if let Some((shadow, from, to)) = &picked.copy {
+             let key = std::sync::Arc::as_ptr(shadow) as usize;
+             if let Some(span) = self.spans.get_mut(&key) {
+@@ -5231,14 +5250,6 @@ impl<T> Picks<T> {
+             }
+             self.views += 1;
+         }
+-        match self.by_watch.entry(picked.watch) {
+-            HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
+-            HashEntry::Vacant(watch) => {
+-                watch.insert(WatchSlots::new(slot));
+-                self.index_watch(picked.watch);
+-            }
+-        }
+-        self.slots.insert(slot, picked);
+     }
+ 
+     /// A held descriptor still reads its old span. Skip the sweep check
+@@ -5264,8 +5275,28 @@ impl<T> Picks<T> {
+         match (self.slots.get(&slot), now.as_ref()) {
+             (None, None) => return,
+             (Some(was), Some(next)) if was.same(next) => return,
++            (Some(was), Some(next)) if was.watch == next.watch => {
++                if was.entry == next.entry {
++                    // Only the backing changed. Remove before adding to keep
++                    // accounting and outer-endpoint invalidation unchanged.
++                    let old = self.slots.remove(&slot).expect("matched Some");
++                    let picked = now.expect("matched Some");
++                    self.remove_span(&old);
++                    self.add_span(&picked);
++                    self.slots.insert(slot, picked);
++                    return;
++                }
++                if was.same_copy(next) {
++                    // Entry-only changes do not invalidate published spans.
++                    if let Some(old) = was.entry { self.by_entry.remove(&(old, slot)); }
++                    if let Some(new) = next.entry { self.by_entry.insert((new, slot)); }
++                    self.slots.get_mut(&slot).expect("matched Some").entry = next.entry;
++                    return;
++                }
++            }
+             _ => {}
+         }
++        // Keep the original full invalidation for changing or missing watches.
+         self.take(slot);
+         if let Some(now) = now {
+             self.put(slot, now);
+@@ -7237,19 +7268,14 @@ impl State {
+             // The title may release the pipeline before it submits the list.
+             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+         }
+-        // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
+-        // across all stages (VS/MS + PS) instead of repeating it 2-3 times per draw.
+-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
+-            (false, false, false, false);
+-        for s in &p.stages {
+-            any_lists |= s.plan.lists;
+-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
+-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
+-                || s.promoted_bundle.is_some()
+-                || !s.promoted_table_uavs.is_empty()
+-                || s.promoted_uav_bundle.is_some();
+-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
+-        }
++        // Use the finished pipeline's prerequisites, then hoist the dynamic
++        // view-heap, live-serial, and epoch setup across its stages.
++        let crate::pipeline::host::BindNeeds {
++            lists: any_lists,
++            promoted_srvs: any_promoted_srvs,
++            promoted_views: any_promoted_views,
++            promoted_cbvs: any_promoted_cbvs,
++        } = p.bind_needs();
+         let list_ctx = if any_lists || any_promoted_views {
+             match self.heaps[0] {
+                 0 => None,
+@@ -17140,6 +17166,51 @@ mod picks_tests {
+         assert!(picks.large_watches.is_empty());
+     }
+ 
++    #[test]
++    fn stable_watch_entry_changes_publish_only_the_reverse_entry() {
++        let handle = Arc::new(8u32);
++        let mut p = Picks::default();
++        let write = |entry| Some(Picked { entry, watch: (8, 24), copy: Some((handle.clone(), 8, 24)) });
++        p.update(3, write(None));
++        let snapshot = p.published_spans();
++        for entry in [Some(71), Some(13), None, Some(99)] {
++            p.update(3, write(entry));
++            assert_eq!(p.slots[&3].entry, entry);
++            assert_eq!(p.by_entry.iter().copied().collect::<Vec<_>>(), entry.map(|id| (id, 3)).into_iter().collect::<Vec<_>>());
++            assert!(Arc::ptr_eq(&snapshot, &p.published_spans()));
++        }
++        let mut matching = Vec::new();
++        p.slots_meeting(&[(9, 10)], &mut matching);
++        assert_eq!(matching, [3]);
++    }
++
++    #[test]
++    fn stable_watch_backing_replacements_keep_shared_tree_and_view_accounting() {
++        let mut p = Picks::default();
++        let old = Arc::new(1u32);
++        let new = Arc::new(1u32); // Equal value, distinct allocation.
++        let watch = (0, super::WATCH_LARGE + 1);
++        let view = |rc: Option<&Arc<u32>>| Some(Picked {
++            entry: Some(55), watch, copy: rc.map(|c| (c.clone(), 10, 20)),
++        });
++        for id in 0..70 { p.update(id, view(Some(&old))); }
++        let first = p.published_spans();
++        for backing in [Some(&new), None, Some(&new)] {
++            p.update(8, view(backing));
++            let mut ids = Vec::new();
++            p.slots_meeting(&[(3, 5)], &mut ids);
++            assert_eq!(ids, (0..70).collect::<Vec<_>>());
++            assert_eq!(p.by_entry.len(), 70);
++            assert_eq!(p.views, 69 + u32::from(backing.is_some()));
++            assert_eq!(p.published_spans().len(), 1 + usize::from(backing.is_some()));
++        }
++        for id in 0..70 { p.update(id, None); }
++        assert!(p.spans.is_empty() && p.by_watch.is_empty() && p.large_watches.is_empty());
++        assert_eq!(p.views, 0);
++        assert_eq!(first.len(), 1);
++        assert!(Arc::ptr_eq(&first[0].0, &old));
++    }
++
+     #[test]
+     fn picks_cached_spans_match_recomputation_across_churn() {
+         let mut picks = Picks::<u32>::default();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9b57c63..d80d9a1 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -7455,23 +7455,30 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
+ /// still in the air declared it is said (`crate::shadow::RACE` 0), and
+ /// ranges that were released twice are counted (1) either way.
+ fn release(flight: &Flight) {
+-    let mut all: Vec<Declared> = flight.back.clone();
+-    for (shadow, ranges, _) in &flight.closed {
+-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+-            Some((_, list)) => {
+-                for range in ranges {
+-                    if list.contains(range) {
+-                        let number = flight.number;
+-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+-                    } else {
+-                        list.push(*range);
++    let mut merged: Vec<Declared>;
++    let all = if flight.closed.is_empty() {
++        // Flight already owns these declarations through release and diagnostics.
++        flight.back.as_slice()
++    } else {
++        merged = flight.back.clone();
++        for (shadow, ranges, _) in &flight.closed {
++            match merged.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
++                Some((_, list)) => {
++                    for range in ranges {
++                        if list.contains(range) {
++                            let number = flight.number;
++                            crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
++                        } else {
++                            list.push(*range);
++                        }
+                     }
+                 }
++                None => merged.push((shadow.clone(), ranges.clone())),
+             }
+-            None => all.push((shadow.clone(), ranges.clone())),
+         }
+-    }
+-    for (shadow, ranges) in &all {
++        merged.as_slice()
++    };
++    for (shadow, ranges) in all {
+         shadow.copy_back_done(ranges);
+     }
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index 9c92fc8..62f317f 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -2049,6 +2049,18 @@ fn claim_pending(
+     if ready.is_empty() || smallest && active < workers {
+         return None;
+     }
++    // With only one candidate on either side, the size cannot change the
++    // choice. Preserve the worker-first gate above and remove the first match.
++    if smallest {
++        if let [only] = pending {
++            let pos = ready.iter().position(|r| Arc::ptr_eq(r, only))?;
++            return ready.remove(pos);
++        }
++        if ready.len() == 1 {
++            let found = pending.iter().any(|r| Arc::ptr_eq(r, &ready[0]));
++            return if found { ready.pop_front() } else { None };
++        }
++    }
+     // The smallest is usually still queued. Avoid a search of READY
+     // for every larger entry while holding the worker admission lock.
+     if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
+@@ -3873,6 +3885,26 @@ mod scheduler_tests {
+         }
+     }
+ 
++    #[test]
++    fn single_choice_claims_require_membership_and_respect_worker_priority() {
++        let [a, b, outsider] = std::array::from_fn(|_| job(true));
++        let one = std::slice::from_ref(&b);
++        let mut ready = VecDeque::from([a.clone(), b.clone(), b.clone()]);
++        assert!(claim_pending(&mut ready, one, true, 0, 1).is_none());
++        assert!(claim_pending(&mut ready, std::slice::from_ref(&outsider), true, 1, 1).is_none());
++        assert!(Arc::ptr_eq(&claim_pending(&mut ready, one, true, 1, 1).unwrap(), &b));
++        assert_eq!(ready.len(), 2);
++        assert!(Arc::ptr_eq(&ready[0], &a) && Arc::ptr_eq(&ready[1], &b));
++
++        let mut ready = VecDeque::from([b.clone()]);
++        assert!(claim_pending(&mut ready, &[], true, 0, 0).is_none());
++        assert!(claim_pending(&mut ready, &[a.clone(), outsider.clone()], true, 0, 0).is_none());
++        let pending = [a, b.clone(), outsider, b.clone()];
++        assert!(claim_pending(&mut ready, &pending, true, 0, 1).is_none());
++        assert!(Arc::ptr_eq(&claim_pending(&mut ready, &pending, true, 0, 0).unwrap(), &b));
++        assert!(ready.is_empty());
++    }
++
+     #[test]
+     fn simultaneous_worker_and_smallest_steals_have_one_owner_each() {
+         let jobs: Vec<_> = (1..=64).map(|words| {
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index e2203f0..572e9fb 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -939,11 +939,37 @@ pub(crate) struct BuiltPipeline {
+     pub(crate) group_base: Option<(u32, u32)>,
+ }
+ 
++/// Descriptor work required by the pipeline's final stage plans.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct BindNeeds {
++    pub(crate) lists: bool,
++    pub(crate) promoted_srvs: bool,
++    pub(crate) promoted_views: bool,
++    pub(crate) promoted_cbvs: bool,
++}
++
++impl BindNeeds {
++    fn from_stages<'a>(stages: impl IntoIterator<Item = &'a Stage>) -> Self {
++        let mut needs = Self::default();
++        for stage in stages {
++            needs.lists |= stage.plan.lists;
++            needs.promoted_srvs |= !stage.promoted_srvs.is_empty();
++            needs.promoted_views |= !stage.promoted_table_srvs.is_empty()
++                || stage.promoted_bundle.is_some()
++                || !stage.promoted_table_uavs.is_empty()
++                || stage.promoted_uav_bundle.is_some();
++            needs.promoted_cbvs |= !stage.promoted_cbvs.is_empty();
++        }
++        needs
++    }
++}
++
+ /// Runtime metadata belongs to the finished pipeline. The same translation
+ /// (and its Plan) can occur at different root offsets and with a different
+ /// data volatility depending on the other stage.
+ pub(crate) struct HostPipeline {
+     built: BuiltPipeline,
++    bind_needs: BindNeeds,
+     pub(crate) static_data_params: u64,
+     pub(crate) rtas_params: u64,
+ }
+@@ -956,12 +982,6 @@ impl std::ops::Deref for HostPipeline {
+     }
+ }
+ 
+-impl std::ops::DerefMut for HostPipeline {
+-    fn deref_mut(&mut self) -> &mut BuiltPipeline {
+-        &mut self.built
+-    }
+-}
+-
+ #[derive(Default)]
+ struct ParamMasks {
+     data: u64,
+@@ -1135,7 +1155,19 @@ impl HostPipeline {
+             });
+         }
+         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
+-        Some(HostPipeline { built, static_data_params, rtas_params })
++        let bind_needs = BindNeeds::from_stages(&built.stages);
++        Some(HostPipeline { built, bind_needs, static_data_params, rtas_params })
++    }
++
++    pub(crate) fn bind_needs(&self) -> BindNeeds {
++        self.bind_needs
++    }
++
++    /// Keep the prebind trace mutable without exposing the finished stages.
++    pub(super) fn mark_prewarmed(&mut self) {
++        if let Some(trace) = self.built.bind_trace.as_deref_mut() {
++            trace.prewarmed = true;
++        }
+     }
+ }
+ 
+@@ -2608,6 +2640,44 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn binding_needs_matches_legacy() {
++        let masked_stage = |mask: u8| {
++            let mut stage = binding_stage(false);
++            let mut plan = Plan::of(stage.translated());
++            plan.lists = mask & 1 != 0;
++            stage.plan = Arc::new(plan);
++            stage.promoted_srvs.retain(|_| mask & 2 != 0);
++            stage.promoted_table_srvs.retain(|_| mask & 4 != 0);
++            stage.promoted_bundle = stage.promoted_bundle.take().filter(|_| mask & 8 != 0);
++            stage.promoted_table_uavs.retain(|_| mask & 16 != 0);
++            stage.promoted_uav_bundle = stage.promoted_uav_bundle.take().filter(|_| mask & 32 != 0);
++            stage.promoted_cbvs.retain(|_| mask & 64 != 0);
++            stage
++        };
++        let expected = |mask: u8| BindNeeds {
++            lists: mask & 1 != 0,
++            promoted_srvs: mask & 2 != 0,
++            promoted_views: mask & (4 | 8 | 16 | 32) != 0,
++            promoted_cbvs: mask & 64 != 0,
++        };
++
++        // One compute (or vertex-only) stage, or at most two for graphics,
++        // mesh and quad variants, including each single-table/bundle flavor.
++        let stages: Vec<_> = (0u8..128).map(masked_stage).collect();
++        assert_eq!(BindNeeds::from_stages([]), expected(0));
++        for (i, first) in (0u8..128).zip(&stages) {
++            assert_eq!(BindNeeds::from_stages([first]), expected(i));
++            for (j, second) in (0u8..128).zip(&stages) {
++                assert_eq!(
++                    BindNeeds::from_stages([first, second]),
++                    expected(i | j),
++                    "stage metadata {i:#09b} and {j:#09b}",
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn static_param_masks_use_final_indices_and_pipeline_wide_stores() {
+         let read = binding_stage(false);
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index c90c19e..aae5f85 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -564,11 +564,8 @@ impl Pending {
+         #[cfg(feature = "diagnostics")]
+         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
+         let expected = if warming { super::manifest::expected(&self.key) } else { None };
+-        let decision = super::manifest::warm_decision(
+-            super::manifest::mode(),
+-            warming,
+-            expected.is_some(),
+-            expected.as_deref().is_some_and(super::blobs::on_disk),
++        let decision = super::manifest::decision_for_entry(
++            expected.as_deref(), super::manifest::mode, super::blobs::on_disk,
+         );
+         let skip = decision == super::manifest::Warm::Skip;
+         let warmed = warm_or_make(
+diff --git a/crates/larp-gpu/src/pipeline/make/prebind.rs b/crates/larp-gpu/src/pipeline/make/prebind.rs
+index 29c850f..9e5709d 100644
+--- a/crates/larp-gpu/src/pipeline/make/prebind.rs
++++ b/crates/larp-gpu/src/pipeline/make/prebind.rs
+@@ -165,8 +165,8 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
+         tracing::warn!(error = ?error, key = %pending.key(), "PSO prebind: disabling after failure");
+     }
+     if let Some(time) = elapsed {
+-        if success && let Some(trace) = p.bind_trace.as_deref_mut() {
+-            trace.prewarmed = true;
++        if success {
++            p.mark_prewarmed();
+         }
+         if time >= SLOW {
+             tracing::info!(
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 801189b..3f1c242 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -376,6 +376,17 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
+     }
+ }
+ 
++/// No mapped blob can warm this pipeline, so its reply does not depend on
++/// the current manifest generation. A hit still revalidates mode *before*
++/// consulting the exact on-disk blob, in the same order as Pending::make.
++pub(crate) fn decision_for_entry(
++    expected: Option<&str>,
++    mode: impl FnOnce() -> Mode,
++    on_disk: impl FnOnce(&str) -> bool,
++) -> Warm {
++    expected.map_or(Warm::Normal, |name| warm_decision(mode(), true, true, on_disk(name)))
++}
++
+ /// Pipelines passed over by the manifest, and entries `verify` found wrong.
+ pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
+@@ -932,6 +943,56 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn manifest_miss_never_rechecks_active_mode_or_blob() {
++        assert_eq!(
++            decision_for_entry(None, || panic!("revalidated an unusable mapping"), |_| panic!("looked up no blob")),
++            Warm::Normal,
++        );
++    }
++
++    #[test]
++    fn manifest_hit_revalidates_mode_before_checking_the_exact_blob() {
++        use std::cell::Cell;
++        for mode in [Mode::Off, Mode::On, Mode::Verify] {
++            for on_disk in [false, true] {
++                let visited = Cell::new(0);
++                assert_eq!(
++                    decision_for_entry(
++                        Some("exact-blob-name"),
++                        || {
++                            assert_eq!(visited.replace(1), 0);
++                            mode
++                        },
++                        |blob| {
++                            assert_eq!(blob, "exact-blob-name");
++                            assert_eq!(visited.replace(2), 1);
++                            on_disk
++                        },
++                    ),
++                    warm_decision(mode, true, true, on_disk),
++                );
++                assert_eq!(visited.get(), 2);
++            }
++        }
++    }
++
++    #[test]
++    fn manifest_short_circuit_matches_legacy_pending_for_all_inputs() {
++        for warming in [false, true] {
++            for has_entry in [false, true] {
++                for mode in [Mode::Off, Mode::On, Mode::Verify] {
++                    for exists in [false, true] {
++                        let expect = (warming && has_entry).then_some("blob");
++                        let old = warm_decision(mode, warming, expect.is_some(), expect.is_some() && exists);
++                        let new = decision_for_entry(expect, || mode, |_| exists);
++                        assert_eq!(old, new);
++                    }
++                }
++            }
++        }
++    }
++
+     fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+         let mut bytes = snapshot(identity, entries.into_iter());
+         finish_snapshot(&mut bytes);
