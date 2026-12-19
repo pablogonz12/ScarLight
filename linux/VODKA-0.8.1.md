@@ -4,6 +4,9 @@ Upstream: [VODKA v0.8.1 at da4549a766325faecbd58d7c0b830b1614d2b44b](https://git
 
 ~~~sh
 # In an authorized separate VODKA checkout; SCARLIGHT_SOURCE is this source release.
+(
+set -eu
+: "${SCARLIGHT_SOURCE:?Set this to the absolute path of this source release}"
 test "$(git rev-parse HEAD)" = da4549a766325faecbd58d7c0b830b1614d2b44b
 test -z "$(git status --porcelain --untracked-files=no)"
 patch="$SCARLIGHT_SOURCE/patches/vodka-0.8.1-11.19.3.patch"
@@ -11,6 +14,7 @@ echo "407fc340394759b5ac4059bd04d4929791cea835c06ca55ef95c3f7b98016038  $patch" 
 git apply --check "$patch" && git apply "$patch"
 export VODKA_BUILD_ID=scarlight-v081-binding-pr422-426-407fc3403947
 cargo build --frozen --release --target x86_64-pc-windows-msvc -p larp --bin vodka
+)
 ~~~
 
 Use upstream's pinned release prerequisites and matching shaders. The local build used rustc 1.98.1, x86-64-v3, fat LTO, one codegen unit, MSVC target with clang-cl/lld-link and Microsoft DXC 1.10.2611. Those are prerequisites/configuration, not things the shell snippet installs. Seven Rust graphics files changed. The 197 shader assets were byte-identical to the previous local 0.8.1 package. The played PE SHA-256 was `c476815d014ee9b5345be73b65f4209bed762604903b63e3d8e4b1fe2fb4d8a5`; the build ID and digest identify the reference, not a byte-identity guarantee across toolchains.
