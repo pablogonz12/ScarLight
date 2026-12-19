@@ -26,7 +26,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(run.stderr, "")
         self.assertEqual(json.loads(run.stdout), {
             "schema": 1,
-            "upstream": "v0.7.6",
+            "upstream": "v0.8.1",
             "profile": name,
             "reason": reason,
             "env": {
@@ -49,7 +49,7 @@ class ProfileTests(unittest.TestCase):
     def test_auto_qhd(self):
         self.assert_profile(
             ["--display", "2560x1440"], "1440p", "output-mode",
-            "2560x1440", "0.75", "2x", "series-s",
+            "2560x1440", "0.75", "off", "series-s",
         )
 
     def test_no_display_data_uses_safe_profile(self):
@@ -66,13 +66,13 @@ class ProfileTests(unittest.TestCase):
                 )
         self.assert_profile(
             ["--display", "3840x2159"], "1440p", "output-mode",
-            "2560x1440", "0.75", "2x", "series-s",
+            "2560x1440", "0.75", "off", "series-s",
         )
 
     def test_explicit_profile_overrides_display(self):
         self.assert_profile(
             ["--display", "3840x2160", "--profile", "1440p"],
-            "1440p", "explicit", "2560x1440", "0.75", "2x", "series-s",
+            "1440p", "explicit", "2560x1440", "0.75", "off", "series-s",
         )
         self.assert_profile(
             ["--display", "1920x1080", "--profile", "4k"],
@@ -103,7 +103,7 @@ class ProfileTests(unittest.TestCase):
         run = self.run_cli("--profile", "4k", "--format", "shell")
         self.assertEqual(run.returncode, 0, run.stderr)
         comment, *exports = run.stdout.splitlines()
-        self.assertEqual(comment, "# VODKA v0.7.6 arguments: --console series-x")
+        self.assertEqual(comment, "# VODKA v0.8.1 arguments: --console series-x")
         assignments = {}
         for line in exports:
             export, assignment = shlex.split(line)

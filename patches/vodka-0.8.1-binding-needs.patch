@@ -1,0 +1,168 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index fbe11f2..809bc00 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -7237,19 +7237,14 @@ impl State {
+             // The title may release the pipeline before it submits the list.
+             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+         }
+-        // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
+-        // across all stages (VS/MS + PS) instead of repeating it 2-3 times per draw.
+-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
+-            (false, false, false, false);
+-        for s in &p.stages {
+-            any_lists |= s.plan.lists;
+-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
+-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
+-                || s.promoted_bundle.is_some()
+-                || !s.promoted_table_uavs.is_empty()
+-                || s.promoted_uav_bundle.is_some();
+-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
+-        }
++        // Use the finished pipeline's prerequisites, then hoist the dynamic
++        // view-heap, live-serial, and epoch setup across its stages.
++        let crate::pipeline::host::BindNeeds {
++            lists: any_lists,
++            promoted_srvs: any_promoted_srvs,
++            promoted_views: any_promoted_views,
++            promoted_cbvs: any_promoted_cbvs,
++        } = p.bind_needs();
+         let list_ctx = if any_lists || any_promoted_views {
+             match self.heaps[0] {
+                 0 => None,
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index e2203f0..572e9fb 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -939,11 +939,37 @@ pub(crate) struct BuiltPipeline {
+     pub(crate) group_base: Option<(u32, u32)>,
+ }
+ 
++/// Descriptor work required by the pipeline's final stage plans.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct BindNeeds {
++    pub(crate) lists: bool,
++    pub(crate) promoted_srvs: bool,
++    pub(crate) promoted_views: bool,
++    pub(crate) promoted_cbvs: bool,
++}
++
++impl BindNeeds {
++    fn from_stages<'a>(stages: impl IntoIterator<Item = &'a Stage>) -> Self {
++        let mut needs = Self::default();
++        for stage in stages {
++            needs.lists |= stage.plan.lists;
++            needs.promoted_srvs |= !stage.promoted_srvs.is_empty();
++            needs.promoted_views |= !stage.promoted_table_srvs.is_empty()
++                || stage.promoted_bundle.is_some()
++                || !stage.promoted_table_uavs.is_empty()
++                || stage.promoted_uav_bundle.is_some();
++            needs.promoted_cbvs |= !stage.promoted_cbvs.is_empty();
++        }
++        needs
++    }
++}
++
+ /// Runtime metadata belongs to the finished pipeline. The same translation
+ /// (and its Plan) can occur at different root offsets and with a different
+ /// data volatility depending on the other stage.
+ pub(crate) struct HostPipeline {
+     built: BuiltPipeline,
++    bind_needs: BindNeeds,
+     pub(crate) static_data_params: u64,
+     pub(crate) rtas_params: u64,
+ }
+@@ -956,12 +982,6 @@ impl std::ops::Deref for HostPipeline {
+     }
+ }
+ 
+-impl std::ops::DerefMut for HostPipeline {
+-    fn deref_mut(&mut self) -> &mut BuiltPipeline {
+-        &mut self.built
+-    }
+-}
+-
+ #[derive(Default)]
+ struct ParamMasks {
+     data: u64,
+@@ -1135,7 +1155,19 @@ impl HostPipeline {
+             });
+         }
+         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
+-        Some(HostPipeline { built, static_data_params, rtas_params })
++        let bind_needs = BindNeeds::from_stages(&built.stages);
++        Some(HostPipeline { built, bind_needs, static_data_params, rtas_params })
++    }
++
++    pub(crate) fn bind_needs(&self) -> BindNeeds {
++        self.bind_needs
++    }
++
++    /// Keep the prebind trace mutable without exposing the finished stages.
++    pub(super) fn mark_prewarmed(&mut self) {
++        if let Some(trace) = self.built.bind_trace.as_deref_mut() {
++            trace.prewarmed = true;
++        }
+     }
+ }
+ 
+@@ -2608,6 +2640,44 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn binding_needs_matches_legacy() {
++        let masked_stage = |mask: u8| {
++            let mut stage = binding_stage(false);
++            let mut plan = Plan::of(stage.translated());
++            plan.lists = mask & 1 != 0;
++            stage.plan = Arc::new(plan);
++            stage.promoted_srvs.retain(|_| mask & 2 != 0);
++            stage.promoted_table_srvs.retain(|_| mask & 4 != 0);
++            stage.promoted_bundle = stage.promoted_bundle.take().filter(|_| mask & 8 != 0);
++            stage.promoted_table_uavs.retain(|_| mask & 16 != 0);
++            stage.promoted_uav_bundle = stage.promoted_uav_bundle.take().filter(|_| mask & 32 != 0);
++            stage.promoted_cbvs.retain(|_| mask & 64 != 0);
++            stage
++        };
++        let expected = |mask: u8| BindNeeds {
++            lists: mask & 1 != 0,
++            promoted_srvs: mask & 2 != 0,
++            promoted_views: mask & (4 | 8 | 16 | 32) != 0,
++            promoted_cbvs: mask & 64 != 0,
++        };
++
++        // One compute (or vertex-only) stage, or at most two for graphics,
++        // mesh and quad variants, including each single-table/bundle flavor.
++        let stages: Vec<_> = (0u8..128).map(masked_stage).collect();
++        assert_eq!(BindNeeds::from_stages([]), expected(0));
++        for (i, first) in (0u8..128).zip(&stages) {
++            assert_eq!(BindNeeds::from_stages([first]), expected(i));
++            for (j, second) in (0u8..128).zip(&stages) {
++                assert_eq!(
++                    BindNeeds::from_stages([first, second]),
++                    expected(i | j),
++                    "stage metadata {i:#09b} and {j:#09b}",
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn static_param_masks_use_final_indices_and_pipeline_wide_stores() {
+         let read = binding_stage(false);
+diff --git a/crates/larp-gpu/src/pipeline/make/prebind.rs b/crates/larp-gpu/src/pipeline/make/prebind.rs
+index 29c850f..9e5709d 100644
+--- a/crates/larp-gpu/src/pipeline/make/prebind.rs
++++ b/crates/larp-gpu/src/pipeline/make/prebind.rs
+@@ -165,8 +165,8 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
+         tracing::warn!(error = ?error, key = %pending.key(), "PSO prebind: disabling after failure");
+     }
+     if let Some(time) = elapsed {
+-        if success && let Some(trace) = p.bind_trace.as_deref_mut() {
+-            trace.prewarmed = true;
++        if success {
++            p.mark_prewarmed();
+         }
+         if time >= SLOW {
+             tracing::info!(

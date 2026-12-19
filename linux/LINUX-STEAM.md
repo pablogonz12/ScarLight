@@ -39,7 +39,7 @@ render and output sizes. This direct configuration needs neither the Auto
 wrapper nor frame generation. The monitor profile and automatic selection
 remain experimental for this release.
 
-## Profile contract (v0.7.6)
+## Profile contract (v0.8.1)
 
 Select once at startup. Both profiles request FSR upscaling and **60 rendered
 frames/s**. Generated images are not extra simulation frames.
@@ -51,7 +51,7 @@ frames/s**. Generated images are not extra simulation frames.
 | LARP_UPSCALER | fsr | fsr |
 | LARP_UPSCALER_SCALE | 0.5 | 0.75 |
 | LARP_FRAME_RATE | 60 | 60 |
-| LARP_FRAME_GENERATION | off | 2x |
+| LARP_FRAME_GENERATION | off | off (2x opt-in) |
 | LARP_FRAME_GENERATOR | not required | fsr |
 | Console preset | series-x | series-s |
 
@@ -90,7 +90,9 @@ neither rate is guaranteed. Neither profile changes the physical display mode.
    the test and use the untouched manual entry. Do not delete the original
    prefix or saves.
 
-## Evidence boundary
+## Historical v0.7.6 evidence
+
+For the 0.8.1 test and exact source patch, see [the build notes](VODKA-0.8.1.md).
 
 An existing manual Steam setup on a Radeon RX 9070 XT (RADV GFX1201) with
 GE-Proton11-19-x86_64 and runtime v0.7.6 reported an FSR context with

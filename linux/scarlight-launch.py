@@ -171,7 +171,7 @@ def settings_for(args, mode):
         raise ValueError("profile generator rejected the target mode or frame generation")
     settings = json.loads(result.stdout)
     if (
-        settings.get("schema") != 1 or settings.get("upstream") != "v0.7.6"
+        settings.get("schema") != 1 or settings.get("upstream") != "v0.8.1"
         or settings.get("profile") not in PRESETS[1:]
         or settings.get("args") not in [["--console", mode] for mode in CONSOLES]
         or not isinstance(settings.get("env"), dict)

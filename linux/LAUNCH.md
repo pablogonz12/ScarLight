@@ -1,6 +1,6 @@
 # ScarLight launch-time profile adapter (experimental, Linux)
 
-This optional adapter selects graphics settings for the external VODKA v0.7.6
+This optional adapter selects graphics settings for the external VODKA v0.8.1
 core with the sibling profile generator. It uses Python 3.8+ and the standard
 library. It never downloads software, changes a display mode, picks a GPU driver,
 installs a Steam entry, or modifies a Wine prefix or game files.
@@ -70,4 +70,4 @@ controller behavior, or Steam/Gamescope integration. Check the real Steam
 
 References: [Niri IPC](https://github.com/niri-wm/niri/blob/main/niri-ipc/src/lib.rs) ·
 [Gamescope output vs. virtual mode](https://github.com/ValveSoftware/gamescope) ·
-[Upstream VODKA Linux guide](https://github.com/skuza-oss/vodka/blob/v0.7.6/linux/README.md).
+[Upstream VODKA Linux guide](https://github.com/skuza-oss/vodka/blob/v0.8.1/linux/README.md).

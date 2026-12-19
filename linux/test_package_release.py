@@ -62,7 +62,7 @@ class PackageReleaseTests(unittest.TestCase):
 
     def test_exact_content_manifest_order_modes_and_date(self):
         results = self.build()
-        name = "ScarLight-11.19.1-prototype-linux-source.zip"
+        name = "ScarLight-11.19.2-prototype-linux-source.zip"
         data = results[name]
         self.assertEqual(
             results["SHA256SUMS.txt"],
@@ -73,7 +73,7 @@ class PackageReleaseTests(unittest.TestCase):
             names = sorted((*packager.BASE_FILES, "RELEASE.json"))
             self.assertEqual(archive.namelist(), [f"{root}/{n}" for n in names])
             manifest = json.loads(archive.read(f"{root}/RELEASE.json"))
-            self.assertEqual(manifest["version"], "11.19.1-prototype")
+            self.assertEqual(manifest["version"], "11.19.2-prototype")
             self.assertEqual(manifest["source_commit"], self.base)
             for record in manifest["files"]:
                 internal = f"{root}/{record['path']}"
@@ -128,7 +128,7 @@ class PackageReleaseTests(unittest.TestCase):
             file.write_text(f"Local fixture for {name}\n", encoding="utf-8")
         changed = self.commit()
         result = self.build(changed, prototype=False)
-        self.assertIn("ScarLight-11.19.1-linux-source.zip", result)
+        self.assertIn("ScarLight-11.19.2-linux-source.zip", result)
 
     def test_stable_repo_only_ci_allowed_but_not_in_zip(self):
         for name in set(packager.STABLE_FILES) - set(packager.BASE_FILES) | set(packager.STABLE_REPO_ONLY):
@@ -137,7 +137,7 @@ class PackageReleaseTests(unittest.TestCase):
             file.write_text("Synthetic source file.\n", encoding="utf-8")
         changed = self.commit()
         result = self.build(changed, prototype=False)
-        with ZipFile(io.BytesIO(result["ScarLight-11.19.1-linux-source.zip"])) as archive:
+        with ZipFile(io.BytesIO(result["ScarLight-11.19.2-linux-source.zip"])) as archive:
             self.assertFalse(any("/.github/" in path for path in archive.namelist()))
         other = self.repo / ".github" / "workflows" / "unexpected.yml"
         other.write_text("Synthetic unreviewed workflow.\n", encoding="utf-8")
@@ -167,7 +167,7 @@ class PackageReleaseTests(unittest.TestCase):
 
     def test_recomputed_outer_sha_does_not_hide_member_error(self):
         self.assertEqual(self.cli(), 0)
-        name = "ScarLight-11.19.1-prototype-linux-source.zip"
+        name = "ScarLight-11.19.2-prototype-linux-source.zip"
         path = self.out / name
         buf = io.BytesIO()
         with ZipFile(path) as original, ZipFile(buf, "w") as corrupted:

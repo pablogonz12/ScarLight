@@ -1,7 +1,7 @@
 # ScarLight graphics profile generator
 
 This standalone Python 3.8+ helper prints settings for an **external** installation of
-[VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6), by skuza and contributors
+[VODKA v0.8.1](https://github.com/skuza-oss/vodka/releases/tag/v0.8.1), by skuza and contributors
 ([pinned source](https://github.com/skuza-oss/vodka/tree/0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc)).
 The ScarLight helper is original GPL-3.0-or-later code. It includes no upstream source,
 runtimes or game files.
@@ -9,7 +9,7 @@ runtimes or game files.
 | Profile | Output | FSR render scale | Cap setting | FSR frame generation | Console preset |
 | --- | --- | --- | --- | --- | --- |
 | 4k | 3840×2160 | 0.5 | 60 | Off | Series X |
-| 1440p | 2560×1440 | 0.75 | 60 | 2× | Series S |
+| 1440p | 2560×1440 | 0.75 | 60 | Off (2× opt-in) | Series S |
 | safe | 1920×1080 | 0.75 | 60 | Off | Series S |
 
 Both main profiles request roughly 1920×1080 internally. The renderer can align sizes
@@ -38,5 +38,5 @@ the Tauri launcher. The helper does not start anything, read settings, or write
 to disk. Tests verify the printed values, not Steam integration, FSR availability,
 performance, or compositor behavior.
 
-See the pinned [VODKA Linux guide](https://github.com/skuza-oss/vodka/blob/v0.7.6/linux/README.md)
-and [VODKA upstream documentation](https://github.com/skuza-oss/vodka/blob/v0.7.6/README.md).
+See the pinned [VODKA Linux guide](https://github.com/skuza-oss/vodka/blob/v0.8.1/linux/README.md)
+and [VODKA upstream documentation](https://github.com/skuza-oss/vodka/blob/v0.8.1/README.md).

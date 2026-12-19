@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Print a ScarLight graphics profile for the external VODKA v0.7.6 CLI."""
+"""Print a ScarLight graphics profile for the external VODKA v0.8.1 CLI."""
 
 import argparse
 import json
@@ -18,7 +18,7 @@ class Profile(NamedTuple):
 
 PROFILES = {
     "4k": Profile("3840x2160", "0.5", "off", "series-x"),
-    "1440p": Profile("2560x1440", "0.75", "2x", "series-s"),
+    "1440p": Profile("2560x1440", "0.75", "off", "series-s"),
     "safe": Profile("1920x1080", "0.75", "off", "series-s"),
 }
 
@@ -69,14 +69,14 @@ def main(argv=None):
     if args.format == "json":
         print(json.dumps({
             "schema": 1,
-            "upstream": "v0.7.6",
+            "upstream": "v0.8.1",
             "profile": name,
             "reason": reason,
             "env": env,
             "args": options,
         }, indent=2))
     else:
-        print(f"# VODKA v0.7.6 arguments: {shlex.join(options)}")
+        print(f"# VODKA v0.8.1 arguments: {shlex.join(options)}")
         for key, value in env.items():
             print(f"export {key}={shlex.quote(value)}")
 

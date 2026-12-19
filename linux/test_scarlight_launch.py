@@ -175,7 +175,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(plan["source"], "explicit-physical-target")
         self.assertEqual(plan["profile"], "1440p")
         self.assertEqual(plan["env"]["LARP_UPSCALER_SCALE"], "0.75")
-        self.assertEqual(plan["env"]["LARP_FRAME_GENERATION"], "2x")
+        self.assertEqual(plan["env"]["LARP_FRAME_GENERATION"], "off")
         self.assertEqual(plan["args"], ["--console", "series-s"])
         plan = self.preview("--target-mode", "2560x1440", "--profile", "4k", env=env)
         self.assertEqual(plan["source"], "explicit-profile")
@@ -200,7 +200,7 @@ class LauncherTests(unittest.TestCase):
         wine_logs = set()
         for profile, resolution, scale, fg, console in [
             ("4k", "3840x2160", "0.5", "off", "series-x"),
-            ("1440p", "2560x1440", "0.75", "2x", "series-s"),
+            ("1440p", "2560x1440", "0.75", "off", "series-s"),
             ("4k", "3840x2160", "0.5", "off", "series-x"),
         ]:
             with self.subTest(profile=profile):
