@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import runpy
 import socket
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import sys
 print(json.dumps({
     "argv": sys.argv[1:],
     "cwd": os.getcwd(),
+    "tiles_after_copies": os.environ.get("LARP_TILES_AFTER_COPIES"),
     "env": {key: os.environ.get(key) for key in CAPTURED},
 }))
 sys.exit(int(os.environ.get("MOCK_RC", "0")))
@@ -233,6 +235,49 @@ class LauncherTests(unittest.TestCase):
         })
         for key in ("HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LARP_DATA_DIR", "LARP_CACHE_DIR"):
             self.assertFalse(Path(self.env[key]).exists(), key)
+
+    def test_sparse_trial_only_changes_the_sparse_ordering_env(self):
+        key = "LARP_TILES_AFTER_COPIES"
+        normal = self.preview("--profile", "4k")
+        control, candidate = [self.checked_child(
+            ["--profile", "4k", "--radv-sparse-maps", arm], self.command
+        ) for arm in ("ordered", "relaxed")]
+        for (_, receipt, record), value in ((control, "1"), (candidate, "0")):
+            self.assertEqual(receipt["env"], {**normal["env"], key: value})
+            self.assertEqual(record["tiles_after_copies"], value)
+            self.assertEqual(record["cwd"], str(self.root))
+        self.assertEqual(control[2]["argv"], candidate[2]["argv"])
+        for key in CAPTURED:
+            if key != "LARP_LOG_FILE":
+                self.assertEqual(control[2]["env"][key], candidate[2]["env"][key], key)
+
+    def test_no_trial_leaves_an_absent_or_inherited_setting_alone(self):
+        key = "LARP_TILES_AFTER_COPIES"
+        for value in (None, "0", "1", ""):
+            with self.subTest(value=value):
+                env = self.env if value is None else {**self.env, key: value}
+                _, receipt, record = self.checked_child(["--profile", "4k"], self.command, env)
+                self.assertNotIn(key, receipt["env"])
+                self.assertEqual(record["tiles_after_copies"], value)
+
+    def test_sparse_trial_rejects_conflicts_before_launch(self):
+        opts = ["--radv-sparse-maps", "relaxed"]
+        for options, env in (
+            (["--profile", "4k", *opts], {**self.env, "LARP_TILES_AFTER_COPIES": "1"}),
+            (["--profile", "4k", *opts], {**self.env, "LARP_TILES_AFTER_COPIES": ""}),
+            (["--profile", "1440p", *opts], self.env),
+            (["--profile", "4k", "--frame-generation", "2x", *opts], self.env),
+            (["--profile", "4k", "--radv-sparse-maps", "ordered", *opts], self.env),
+            (["--profile", "4k", "--radv-sparse-maps", "auto"], self.env),
+        ):
+            with self.subTest(options=options, inherited=env.get("LARP_TILES_AFTER_COPIES")):
+                result = self.cli(options, env=env, command=self.command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(self.logs.exists())
+        select = runpy.run_path(str(WRAPPER))["sparse_maps_plan"]
+        wrong_pin = {**self.preview("--profile", "4k"), "upstream": "v0.7.6"}
+        with self.assertRaisesRegex(ValueError, "v0.8.1"):
+            select(wrong_pin, ["relaxed"], {})
 
     def test_missing_proton_mapping_disables_shared_runtime_log_and_propagates_child_exit(self):
         env = {**self.env, "STEAM_COMPAT_DATA_PATH": str(self.root / "new-prefix"), "MOCK_RC": "23"}
