@@ -139,6 +139,7 @@ class PackageReleaseTests(unittest.TestCase):
         result = self.build(changed, prototype=False)
         with ZipFile(io.BytesIO(result["ScarLight-11.19.2-linux-source.zip"])) as archive:
             self.assertFalse(any("/.github/" in path for path in archive.namelist()))
+            self.assertFalse(any(path.endswith("/patches/vodka-0.8.1-warm-manifest-miss.patch") for path in archive.namelist()))
         other = self.repo / ".github" / "workflows" / "unexpected.yml"
         other.write_text("Synthetic unreviewed workflow.\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "1 extra tracked"):
