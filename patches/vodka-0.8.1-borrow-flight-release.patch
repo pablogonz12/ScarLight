@@ -1,0 +1,59 @@
+Subject: gpu: borrow declared ranges when a completed flight has no closed ranges
+Base: VODKA v0.8.1 (da4549a766325faecbd58d7c0b830b1614d2b44b)
+Upstream: https://github.com/skuza-oss/vodka/pull/4400 (crcdlixx)
+
+Adapt only the empty-closed path; the existing ordered merge and both
+diagnostic checks stay intact. The optional patch is not applied by
+ScarLight's adapter or packaging.
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -7455,23 +7455,30 @@
+ /// still in the air declared it is said (`crate::shadow::RACE` 0), and
+ /// ranges that were released twice are counted (1) either way.
+ fn release(flight: &Flight) {
+-    let mut all: Vec<Declared> = flight.back.clone();
+-    for (shadow, ranges, _) in &flight.closed {
+-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+-            Some((_, list)) => {
+-                for range in ranges {
+-                    if list.contains(range) {
+-                        let number = flight.number;
+-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+-                    } else {
+-                        list.push(*range);
+-                    }
+-                }
+-            }
+-            None => all.push((shadow.clone(), ranges.clone())),
+-        }
+-    }
+-    for (shadow, ranges) in &all {
++    let mut merged: Vec<Declared>;
++    let all = if flight.closed.is_empty() {
++        // Flight already owns these declarations through release and diagnostics.
++        flight.back.as_slice()
++    } else {
++        merged = flight.back.clone();
++        for (shadow, ranges, _) in &flight.closed {
++            match merged.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
++                Some((_, list)) => {
++                    for range in ranges {
++                        if list.contains(range) {
++                            let number = flight.number;
++                            crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
++                        } else {
++                            list.push(*range);
++                        }
++                    }
++                }
++                None => merged.push((shadow.clone(), ranges.clone())),
++            }
++        }
++        merged.as_slice()
++    };
++    for (shadow, ranges) in all {
+         shadow.copy_back_done(ranges);
+     }
+     #[cfg(feature = "diagnostics")]
