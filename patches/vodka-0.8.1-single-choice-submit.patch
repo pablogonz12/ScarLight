@@ -1,0 +1,50 @@
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index 9c92fc8f310a265591a3bdc5eca0c4e6283aa4d7..62f317f16148a0d49b304bf75ddda06df321b67d 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -2049,6 +2049,18 @@ fn claim_pending(
+     if ready.is_empty() || smallest && active < workers {
+         return None;
+     }
++    // With only one candidate on either side, the size cannot change the
++    // choice. Preserve the worker-first gate above and remove the first match.
++    if smallest {
++        if let [only] = pending {
++            let pos = ready.iter().position(|r| Arc::ptr_eq(r, only))?;
++            return ready.remove(pos);
++        }
++        if ready.len() == 1 {
++            let found = pending.iter().any(|r| Arc::ptr_eq(r, &ready[0]));
++            return if found { ready.pop_front() } else { None };
++        }
++    }
+     // The smallest is usually still queued. Avoid a search of READY
+     // for every larger entry while holding the worker admission lock.
+     if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
+@@ -3873,6 +3885,26 @@ mod scheduler_tests {
+         }
+     }
+ 
++    #[test]
++    fn single_choice_claims_require_membership_and_respect_worker_priority() {
++        let [a, b, outsider] = std::array::from_fn(|_| job(true));
++        let one = std::slice::from_ref(&b);
++        let mut ready = VecDeque::from([a.clone(), b.clone(), b.clone()]);
++        assert!(claim_pending(&mut ready, one, true, 0, 1).is_none());
++        assert!(claim_pending(&mut ready, std::slice::from_ref(&outsider), true, 1, 1).is_none());
++        assert!(Arc::ptr_eq(&claim_pending(&mut ready, one, true, 1, 1).unwrap(), &b));
++        assert_eq!(ready.len(), 2);
++        assert!(Arc::ptr_eq(&ready[0], &a) && Arc::ptr_eq(&ready[1], &b));
++
++        let mut ready = VecDeque::from([b.clone()]);
++        assert!(claim_pending(&mut ready, &[], true, 0, 0).is_none());
++        assert!(claim_pending(&mut ready, &[a.clone(), outsider.clone()], true, 0, 0).is_none());
++        let pending = [a, b.clone(), outsider, b.clone()];
++        assert!(claim_pending(&mut ready, &pending, true, 0, 1).is_none());
++        assert!(Arc::ptr_eq(&claim_pending(&mut ready, &pending, true, 0, 0).unwrap(), &b));
++        assert!(ready.is_empty());
++    }
++
+     #[test]
+     fn simultaneous_worker_and_smallest_steals_have_one_owner_each() {
+         let jobs: Vec<_> = (1..=64).map(|words| {
